@@ -794,3 +794,8 @@ table.tbl select[data-role]:focus { outline: none; border-color: var(--primary);
 /* уведомления на устройство (1.22.0) */
 .wp-accs label { display: flex; gap: 8px; align-items: center; margin: 3px 0; font-weight: normal; }
 .wp-accs input { width: auto; }
+
+/* Службу обновили, а вкладка открыта со старым интерфейсом (1.27.1) */
+.update-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 16px;
+  background:var(--warn-soft);color:var(--warn-text);border-bottom:1px solid var(--warn);font-size:14px}
+.update-bar span{flex:1;min-width:200px}

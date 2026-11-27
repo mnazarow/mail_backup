@@ -112,47 +112,90 @@ async function viewDashboard(c){
   </div>`);
   c.appendChild(grid);
   const addAcc=$('#addAcc', grid); if(addAcc) addAcc.onclick=()=>accountModal();
-  renderAccountMini(s.accounts, $('#accList'));
+  renderAccountMini(s.accounts, $('#accList', grid));
 
   // График активности рисуем тем же движком, что и в разделе «Аналитика»:
   // он сам подгоняет холст под контейнер и учитывает плотность экрана.
   try{
     const st=await api('/stats?days=30');
     const items=(st.series||[]).map(d=>({label:(d.day||'').slice(5), value:d.messages||0}));
-    const draw=()=>chartLine($('#chartBox'), items, {height:220});
+    const box=$('#chartBox', grid);
+    if(!c.isConnected) return;            // ушли из раздела, пока считалась активность
+    const draw=()=>chartLine(box, items, {height:220});
     draw();
     State.redraw=draw;   // перерисовать при смене темы и размера окна
   }catch(e){}
 }
 
+/** Живое обновление «Текущих операций».
+ *
+ *  Строки обновляются на месте: меняются только ход, сообщение и состояние. Раньше весь список
+ *  пересобирался каждые полторы секунды — кнопка «Отменить» заменялась новой прямо под курсором, и щелчок
+ *  по ней мог потеряться (нажали на старую кнопку, отпустили над новой). */
 function updateDashboardLive(d){
   const box=$('#liveJobs'); if(!box) return;
   const active=(d.active_jobs||[]).filter(j=>j.status==='running'||j.status==='queued');
   const dq=$('#dq'); if(dq && d.job_counts) dq.textContent=(d.job_counts.queued||0)+(d.job_counts.running||0);
-  if(!active.length){ box.innerHTML='<div class="empty" style="padding:24px"><div class="big">😴</div>Сейчас нет активных операций</div>'; return; }
-  box.innerHTML='';
+  if(!active.length){
+    if(!box.querySelector(':scope > .empty')) box.innerHTML='<div class="empty" style="padding:24px"><div class="big">😴</div>Сейчас нет активных операций</div>';
+    return;
+  }
+  const empty=box.querySelector(':scope > .empty'); if(empty) empty.remove();
+  const old=new Map([...box.querySelectorAll(':scope > [data-job]')].map(r=>[r.dataset.job, r]));
+  let prev=null;
   active.forEach(j=>{
     const pct=j.percent||0;
-    const row=h(`<div style="padding:10px 0;border-bottom:1px solid var(--border)">
-      <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
-        <span class="badge ${j.status}">${esc(j.status_label)}</span>
-        <strong>${esc(j.type_label)}</strong>
-        <span class="muted small">#${j.id}${(j.account_name||accName(j.account_id))?(' · '+esc(j.account_name||accName(j.account_id))):''}</span>
-        <span class="spacer" style="flex:1"></span>
-        <span class="muted small">${esc(j.progress_message||'')}</span>
-        ${(j.status==='running'||j.status==='queued') && canTouchJob(j)?`<button class="btn danger sm" data-cancel="${j.id}">Отменить</button>`:''}
-      </div>
-      <div class="progress running"><span style="width:${pct}%"></span></div>
-      <div class="muted small" style="margin-top:4px">${pct}% ${j.progress_total?`· ${j.progress_current}/${j.progress_total}`:''} ${j.bytes_done?('· '+esc(j.bytes_done_h)):''} ${j.speed?('· '+esc(j.speed_h)):''}</div>
-    </div>`);
-    box.appendChild(row);
+    const acc=j.account_name||accName(j.account_id);
+    const cancel=(j.status==='running'||j.status==='queued') && canTouchJob(j);
+    // неизменная часть строки: если она та же, строку не трогаем, только ход
+    const sig=[j.status, j.status_label, j.type_label, acc, cancel].join('\u0001');
+    let row=old.get(String(j.id));
+    if(row && row.dataset.sig!==sig){ row.remove(); row=null; }
+    if(!row){
+      row=h(`<div data-job="${j.id}" style="padding:10px 0;border-bottom:1px solid var(--border)">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
+          <span class="badge ${j.status}">${esc(j.status_label)}</span>
+          <strong>${esc(j.type_label)}</strong>
+          <span class="muted small">#${j.id}${acc?(' · '+esc(acc)):''}</span>
+          <span class="spacer" style="flex:1"></span>
+          <span class="muted small" data-msg></span>
+          ${cancel?`<button class="btn danger sm" data-cancel="${j.id}">Отменить</button>`:''}
+        </div>
+        <div class="progress running"><span data-bar style="width:0%"></span></div>
+        <div class="muted small" style="margin-top:4px" data-pct></div>
+      </div>`);
+      row.dataset.sig=sig;
+      const cb=row.querySelector('[data-cancel]');
+      if(cb) cb.onclick=async()=>{ cb.disabled=true; try{ await api(`/jobs/${j.id}/cancel`,{method:'POST'}); toast('Отмена запрошена'); }catch(e){ cb.disabled=false; toastErr(e); } };
+    }
+    old.delete(String(j.id));
+    const msg=String(j.progress_message||'');
+    const pctText=`${pct}% ${j.progress_total?`· ${j.progress_current}/${j.progress_total}`:''} ${j.bytes_done?('· '+j.bytes_done_h):''} ${j.speed?('· '+j.speed_h):''}`;
+    // сравнение — с тем, что записали (а не с текстом на экране: английский интерфейс его переводит)
+    setLiveText(row.querySelector('[data-msg]'), msg);
+    const bar=row.querySelector('[data-bar]'); if(bar.style.width!==pct+'%') bar.style.width=pct+'%';
+    setLiveText(row.querySelector('[data-pct]'), pctText);
+    // порядок — как в снимке
+    const want=prev ? prev.nextElementSibling : box.firstElementChild;
+    if(want!==row) box.insertBefore(row, want);
+    prev=row;
   });
+  old.forEach(r=>r.remove());
   // Ждущих сервер присылает первые 50: когда расписания ставят в очередь сотни ящиков разом, весь список
   // каждые полторы секунды и тормозил вкладку, и не помещался на экран — он есть в «Очереди и заданиях».
+  let more=box.querySelector(':scope > [data-more]');
   if(d.queued_hidden>0){
-    box.appendChild(h(`<div class="kv" style="justify-content:center"><a href="#/jobs" class="muted small">…и ещё ${fmtNum(d.queued_hidden)} ${plural(d.queued_hidden,'задание','задания','заданий')} в очереди — открыть «Очередь и задания»</a></div>`));
-  }
-  box.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{ try{ await api(`/jobs/${b.dataset.cancel}/cancel`,{method:'POST'}); toast('Отмена запрошена'); }catch(e){toastErr(e);} });
+    const text=`…и ещё ${fmtNum(d.queued_hidden)} ${plural(d.queued_hidden,'задание','задания','заданий')} в очереди — открыть «Очередь и задания»`;
+    if(!more){ more=h('<div class="kv" data-more style="justify-content:center"><a href="#/jobs" class="muted small"></a></div>'); }
+    setLiveText(more.querySelector('a'), text);
+    if(box.lastElementChild!==more) box.appendChild(more);
+  }else if(more) more.remove();
+}
+/** Текст, который обновляется живым потоком: записывается, только если изменился (сравнение — с прежним
+ *  записанным значением, а не с экраном: английский интерфейс переводит текст после записи). */
+function setLiveText(el, text){
+  if(!el || el.dataset.raw===text) return;
+  el.dataset.raw=text; el.textContent=text;
 }
 function accName(id){ const a=(State.accounts||[]).find(x=>x.id===id); return a?a.name:''; }
 function renderAccountMini(accounts, box){
@@ -988,10 +1031,20 @@ function checkLoginsModal(accs){
 /** Показывать ход проверки паролей и обновить таблицу, когда она закончится. */
 function watchCheckLogins(jobId){
   clearInterval(State.checkLoginsTimer);
+  // Следующий запрос — только когда пришёл ответ на предыдущий (медленная служба копила их пачками), и
+  // одиночный сбой связи не бросает наблюдение: раньше после него итог проверки так и не показывался.
+  let busy=false, fails=0;
   const tick=async()=>{
+    if(busy) return;
     const box=$('#pwProgress');
     let j;
-    try{ j=await api('/jobs/'+jobId,{bg:true}); }catch(e){ clearInterval(State.checkLoginsTimer); State.checkLoginsJob=null; return; }
+    busy=true;
+    try{ j=await api('/jobs/'+jobId,{bg:true}); fails=0; }
+    catch(e){
+      if(isTransient(e) && ++fails<20) return;
+      clearInterval(State.checkLoginsTimer); State.checkLoginsJob=null; return;
+    }
+    finally{ busy=false; }
     if(box){
       box.style.display='';
       box.textContent = j.status==='queued' ? '🔐 Проверка паролей ждёт своей очереди…'

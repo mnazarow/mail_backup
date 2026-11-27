@@ -43,18 +43,31 @@ async function api(path, opts={}){
   let res;
   try{ res = await fetch('/api'+path, o); }
   catch(e){
+    // запрос отменён самим интерфейсом (ушли из раздела, сменили ящик) — это не сбой связи
+    if(e && e.name==='AbortError') throw e;
     // сеть пропала или сервер перезапускается: у fetch на это английское «Failed to fetch»
     const err=new Error('Нет связи с сервером. Проверьте сеть и повторите.'); err.network=true; err.bg=bg; throw err;
   }
   let data=null; const ct=res.headers.get('content-type')||'';
-  if(ct.includes('application/json')) data=await res.json();
+  if(ct.includes('application/json')){
+    // Ответ оборвался на середине (служба перезапустилась, прокси закрыл соединение): раньше наружу выходило
+    // «Unexpected end of JSON input» — непонятно, что делать.
+    try{ data=await res.json(); }
+    catch(e){
+      if(e && e.name==='AbortError') throw e;
+      const err=new Error('Ответ сервера оборвался. Повторите через несколько секунд.'); err.network=true; err.bg=bg; err.status=res.status; throw err;
+    }
+  }
   // HTTPException с объектом в detail: поднимаем поля наверх (message/code/hint)
   if(data && data.detail && typeof data.detail==='object' && !Array.isArray(data.detail)){
     data = Object.assign({}, data.detail, {detail: data.detail.message||''});
   }
   if(!res.ok){
-    const msg = (data && (data.message||(typeof data.detail==='string'?data.detail:''))) || ('Ошибка '+res.status);
-    const err = new Error(msg); err.data=data; err.status=res.status; err.bg=bg;
+    // 502/503/504 без ответа службы — страница прокси (nginx): служба перезапускается или не успела ответить
+    const gateway = !data && [502,503,504].includes(res.status);
+    const msg = (data && (data.message||(typeof data.detail==='string'?data.detail:'')))
+      || (gateway ? t('Сервер не ответил ({}). Возможно, служба перезапускается — повторите через минуту.', res.status) : t('Ошибка {}', res.status));
+    const err = new Error(msg); err.data=data; err.status=res.status; err.bg=bg; if(gateway) err.network=true;
     if(data && data.code==='2fa_required' && State.user && !State.enrolling2fa){ twoFactorModal({mandatory:true}); }
     if(res.status===401 && State.user && !AUTH_PATHS.has(path.split('?')[0])) sessionGone();
     throw err;
@@ -174,15 +187,53 @@ function confirmDlg(title, message, {okText='Подтвердить', okClass='d
 // ===================================================================
 //  Аутентификация / первичная настройка
 // ===================================================================
+/** Сбой связи или служба недоступна (сеть, 502–504 от прокси, 5xx): такой запрос стоит повторить. */
+function isTransient(e){ return !!e && (e.network || e.status>=500); }
+
+/** Опрашивать задание, пока оно не закончится: следующий запрос — после ответа на предыдущий (медленная служба
+ *  не получает их пачкой), сбой связи опрос не прекращает. alive() — нужен ли ещё опрос (страница на месте). */
+function pollJob(jobId, {every=2500, alive=()=>true, onTick=null, onDone=null}={}){
+  let fails=0;
+  const step=async()=>{
+    if(!alive()) return;
+    let j;
+    try{ j=await api('/jobs/'+jobId, {bg:true}); fails=0; }
+    catch(e){ if(isTransient(e) && ++fails<20) setTimeout(step, every*2); return; }
+    if(!alive()) return;
+    if(onTick) onTick(j);
+    if(['success','failed','cancelled','partial'].includes(j.status)){ if(onDone) onDone(j); return; }
+    setTimeout(step, every);
+  };
+  setTimeout(step, every);
+}
+
+/** Запрос при запуске страницы: пока служба недоступна (перезапуск после обновления, прокси без ответа) —
+ *  повторять с нарастающей паузой и показывать, что происходит. Раньше одна неудача навсегда оставляла
+ *  «Сервис недоступен», а сбой при проверке сеанса показывал форму входа, хотя сеанс был жив. */
+async function bootRequest(path){
+  for(let attempt=0;; attempt++){
+    try{ return await api(path); }
+    catch(e){
+      if(!isTransient(e)) throw e;
+      const wait=Math.min(30, 3+attempt*3);
+      root().innerHTML=`<div class="auth-wrap"><div class="card auth-card"><h2>Сервис недоступен</h2>
+        <p class="muted">${esc(e.message)}</p><p class="muted small">${esc(t('Повторяю через {} с…', wait))}</p>
+        <button class="btn" id="bootRetry">Повторить сейчас</button></div></div>`;
+      await new Promise(res=>{ const tm=setTimeout(res, wait*1000); const b=$('#bootRetry'); if(b) b.onclick=()=>{ clearTimeout(tm); res(); }; });
+    }
+  }
+}
+
 async function boot(){
-  try{
-    const ns = await api('/needs-setup');
-    i18nInit(ns.ui_language);
-    if(ns.needs_setup) return renderSetup();
-    if(!ns.auth_enabled){ try{ State.user=await api('/me'); }catch(_){ State.user={username:'admin',role:'admin'}; } return startApp(); }
-    try{ State.user = await api('/me'); startApp(); }
-    catch(e){ State.sso={oidc:ns.oidc||{}, saml:ns.saml||{}}; renderLogin(State.sso); }
-  }catch(e){ root().innerHTML=`<div class="auth-wrap"><div class="card auth-card"><h2>Сервис недоступен</h2><p class="muted">${esc(e.message)}</p></div></div>`; }
+  let ns;
+  try{ ns = await bootRequest('/needs-setup'); }
+  catch(e){ root().innerHTML=`<div class="auth-wrap"><div class="card auth-card"><h2>Сервис недоступен</h2><p class="muted">${esc(e.message)}</p></div></div>`; return; }
+  i18nInit(ns.ui_language);
+  if(ns.needs_setup) return renderSetup();
+  if(!ns.auth_enabled){ try{ State.user=await bootRequest('/me'); }catch(_){ State.user={username:'admin',role:'admin'}; } return startApp(); }
+  try{ State.user = await bootRequest('/me'); }
+  catch(e){ State.sso={oidc:ns.oidc||{}, saml:ns.saml||{}}; return renderLogin(State.sso); }
+  startApp();
 }
 
 function renderLogin(sso){
@@ -480,6 +531,10 @@ document.addEventListener('keydown', (e)=>{
 });
 
 async function startApp(){
+  // Оболочка собирается один раз: повторный вызов добавил бы второй обработчик переходов, и каждый раздел
+  // рисовался бы дважды наперегонки.
+  if(State.started) return;
+  State.started=true;
   try{ State.help = await api('/help'); }catch(e){ State.help={params:{},account:{},export:{},restore:{},schedule:{}}; }
   root().innerHTML='';
   const shell=h(`<div class="app-shell">
@@ -563,8 +618,13 @@ function route(){
     if(warn && !window.confirm(t(warn))){ history.replaceState(null, '', '#/'+State.view); setActiveNav(State.view); return; }
   }
   State.leaveGuard=null;
+  // счёт повторов загрузки раздела (viewFailed) — только для повторов, обычный переход начинает заново
+  if(!State.retrying) State.viewRetry=null;
+  State.retrying=false;
   State.view=view; setActiveNav(view); State.redraw=null;
-  if(view!=='mail') mailResetTitle();
+  // справка держала ссылку на свой документ (смена темы) — после ухода из неё он оставался в памяти
+  if(view!=='docs') State.docTheme=null;
+  if(view!=='mail'){ mailResetTitle(); mailPushStop(); }
   const content=$('#content');
   // почтовому клиенту нужна вся ширина экрана — три колонки в 1240px тесно
   content.classList.toggle('wide', view==='mail' || view==='docs');
@@ -575,8 +635,36 @@ function route(){
   const c=h('<div class="view-host"><div class="empty"><div class="spinner"></div></div></div>');
   content.appendChild(c);
   State.routeSeq=(State.routeSeq||0)+1;
+  const seq=State.routeSeq;
   const map={dashboard:viewDashboard,analytics:viewAnalytics,mailanalytics:viewMailAnalytics,replies:viewReplies,cases:viewCases,mail:viewMail,accounts:viewAccounts,employees:viewEmployees,jobs:viewJobs,exports:viewExports,schedules:viewSchedules,axigen:viewAxigen,mailservers:viewMailservers,server:viewServer,logs:viewLogs,settings:viewSettings,users:viewUsers,security:viewSecurity,audit:viewAudit,docs:viewDocs};
-  (map[view]||viewDashboard)(c).catch(toastErr);
+  const fn=map[view]||viewDashboard;
+  Promise.resolve().then(()=>fn(c)).catch(e=>viewFailed(c, seq, e));
+}
+
+/** Раздел не загрузился. Раньше при любом сбое (502 от прокси, перезапуск службы, обрыв связи) в разделе
+ *  навсегда оставался спиннер, а сообщение исчезало через 6 секунд. Теперь — объяснение и «Повторить»;
+ *  при сбое связи раздел сам повторяет загрузку, пока человек в нём. Ошибки раздела, из которого уже ушли
+ *  (медленный ответ пришёл после перехода), не показываются: раньше они всплывали в чужом разделе как
+ *  «Cannot set properties of null». */
+function viewFailed(c, seq, e){
+  if(seq!==State.routeSeq || !c.isConnected) return;
+  if(!e || e.name==='AbortError' || State.sessionGone || e.status===401) return;
+  // раздел уже что-то показал — его не трогаем, только сообщение
+  const blank = !c.firstElementChild || (c.childElementCount===1 && c.firstElementChild.matches('.empty') && c.querySelector('.spinner'));
+  if(!blank){ toastErr(e); return; }
+  const transient=isTransient(e);
+  const tries=(State.viewRetry && State.viewRetry.view===State.view) ? State.viewRetry.n : 0;
+  const wait=transient && tries<20 ? Math.min(30, 5+tries*5) : 0;
+  c.innerHTML='';
+  const box=h(`<div class="card"><div class="empty"><div class="big">⚠️</div>
+    <div><b>Раздел не загрузился</b></div><div class="muted small" style="margin:6px 0 12px">${esc(e.message||String(e))}</div>
+    ${wait?`<div class="muted small" data-wait>${esc(t('Повторю через {} с.', wait))}</div>`:''}
+    <button class="btn primary" data-retry style="margin-top:10px">Повторить</button></div></div>`);
+  c.appendChild(box);
+  const hint=e.data && e.data.hint; if(hint) box.querySelector('.empty').appendChild(h(`<div class="hint" style="margin-top:10px">${esc(hint)}</div>`));
+  const again=()=>{ if(seq===State.routeSeq && c.isConnected){ State.viewRetry={view:State.view, n:tries+1}; State.retrying=true; route(); } };
+  box.querySelector('[data-retry]').onclick=again;
+  if(wait) setTimeout(again, wait*1000);
 }
 
 // ---------- Живое обновление (WebSocket + запасной опрос) ----------
@@ -604,10 +692,27 @@ function startLive(){
     ws.onerror=()=>{ try{ws.close();}catch(e){} };
   }catch(e){ if(!State.wsTimer) State.wsTimer=setInterval(pollLive,3500); }
 }
+/** Службу обновили, а вкладка открыта со старым интерфейсом: старый код разговаривает с новой службой
+ *  и ломается в неожиданных местах. Показываем полосу «обновите страницу» (один раз). */
+function liveVersionCheck(v){
+  if(!v || !State.user || !State.user.version || v===State.user.version || State.versionBanner) return;
+  State.versionBanner=true;
+  const bar=h(`<div class="update-bar" role="alert"><span>🔄 ${esc(t('Программа на сервере обновлена до версии {}. Обновите страницу, чтобы интерфейс работал правильно.', v))}</span>
+    <button class="btn sm primary" data-reload>Обновить страницу</button></div>`);
+  bar.querySelector('[data-reload]').onclick=()=>location.reload();
+  const main=$('.main'); if(main) main.insertBefore(bar, main.firstChild); else document.body.prepend(bar);
+}
 // Запасной опрос: лёгкий /live (задания, счётчики, журнал), а не вся сводка /state.
 async function pollLive(){ if(State.sessionGone) return; try{ onLive(await api('/live',{bg:true})); }catch(e){} }
 function onLive(d){
-  const ind=$('#schedInd'); if(ind) ind.innerHTML = d.scheduler_running ? '<span class="status-dot on"></span> Планировщик активен' : '<span class="status-dot off"></span> Планировщик выключен';
+  // Перерисовываем, только когда состояние поменялось: снимок приходит каждые полторы секунды, и запись
+  // той же разметки каждый раз будила наблюдателей страницы (перевод, подписи полей).
+  const ind=$('#schedInd');
+  if(ind && ind.dataset.on!==String(!!d.scheduler_running)){
+    ind.dataset.on=String(!!d.scheduler_running);
+    ind.innerHTML = d.scheduler_running ? '<span class="status-dot on"></span> Планировщик активен' : '<span class="status-dot off"></span> Планировщик выключен';
+  }
+  liveVersionCheck(d.version);
   if(State.view==='dashboard') updateDashboardLive(d);
   if(State.view==='jobs') updateJobsLive(d);
   // Живой поток отдаёт последние 40 строк ВСЕХ уровней: при выбранном фильтре

@@ -33,9 +33,27 @@ async function viewJobs(c){
   syncMore(jobs.length);
 }
 function renderJobsRows(jobs){
-  const tb=$('#jobsBody'); if(!tb) return; tb.innerHTML='';
+  const tb=$('#jobsBody'); if(!tb) return;
   if(!jobs.length){ tb.innerHTML=`<tr><td colspan="7" class="empty">${JobsView.status?'Таких заданий нет':'Заданий пока нет'}</td></tr>`; return; }
+  // Строки, которые не изменились, остаются те же: список перечитывается каждые 10 секунд, и раньше
+  // кнопки «Детали» и «Отмена» пересоздавались прямо под курсором — щелчок по ним мог пропасть.
+  const old=new Map([...tb.querySelectorAll(':scope > tr[data-job]')].map(r=>[r.dataset.job, r]));
+  tb.querySelectorAll(':scope > tr:not([data-job])').forEach(r=>r.remove());
+  let prev=null;
   jobs.forEach(j=>{
+    const sig=JSON.stringify([j.status, j.status_label, j.type_label, j.account_name||accName(j.account_id), j.created_at, canTouchJob(j)]);
+    let tr=old.get(String(j.id));
+    if(tr && tr.dataset.sig!==sig){ tr.remove(); tr=null; }
+    if(!tr){ tr=jobRow(j); tr.dataset.sig=sig; }
+    else{ const cell=tr.querySelector('[data-prog]'); const p=jobProgressHtml(j); if(cell && cell.dataset.raw!==p){ cell.dataset.raw=p; cell.innerHTML=p; } }
+    old.delete(String(j.id));
+    const want=prev ? prev.nextElementSibling : tb.firstElementChild;
+    if(want!==tr) tb.insertBefore(tr, want);
+    prev=tr;
+  });
+  old.forEach(r=>r.remove());
+}
+function jobRow(j){
     const prog=jobProgressHtml(j);
     const tr=h(`<tr data-job="${j.id}">
       <td class="muted nowrap">${j.id}</td>
@@ -52,8 +70,7 @@ function renderJobsRows(jobs){
     tr.querySelector('[data-info]').onclick=()=>jobDetails(j.id);
     const cb=tr.querySelector('[data-cancel]'); if(cb) cb.onclick=async()=>{try{await api(`/jobs/${j.id}/cancel`,{method:'POST'});toast('Отмена запрошена');}catch(e){toastErr(e);}};
     const rb=tr.querySelector('[data-retry]'); if(rb) rb.onclick=async()=>{try{await api(`/jobs/${j.id}/retry`,{method:'POST'});toast('Возвращено в очередь');route();}catch(e){toastErr(e);}};
-    tb.appendChild(tr);
-  });
+    return tr;
 }
 let jobsRefreshAt = 0;
 let jobsMissingSeen = new Set();   // активные задания, которых нет среди последних 80 (уже перезапрашивали)
@@ -77,9 +94,10 @@ async function updateJobsLive(d){
       const row=tb.querySelector(`tr[data-job="${j.id}"]`);
       if(!row) { missing.add(j.id); return; }
       const cell=row.querySelector('[data-prog]');
-      if(cell) cell.innerHTML = jobProgressHtml(j);
+      const p=jobProgressHtml(j);
+      if(cell && cell.dataset.raw!==p){ cell.dataset.raw=p; cell.innerHTML=p; }
       const badge=row.querySelector('.badge');
-      if(badge){ badge.className='badge '+j.status; badge.textContent=j.status_label; }
+      if(badge && (badge.className!=='badge '+j.status || badge.dataset.raw!==j.status_label)){ badge.className='badge '+j.status; badge.dataset.raw=j.status_label; badge.textContent=j.status_label; }
     });
     const fresh=[...missing].some(id=>!jobsMissingSeen.has(id));
     jobsMissingSeen=missing;

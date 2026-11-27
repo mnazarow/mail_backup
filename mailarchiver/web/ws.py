@@ -19,6 +19,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from .. import roles
 from ..logging_setup import get_logger, memory_handler, visible_to
+from ..version import __version__
 from .api import cap_active_jobs, redact_job_for, serialize_job, visible_author
 from .proxy import check_origin, host_is_trusted
 from . import auth as auth_mod
@@ -210,6 +211,8 @@ def _collect_snapshot(services) -> dict:
         "job_counts": services.db.count_jobs_by_status(active_only=True),
         "scheduler_running": services.scheduler.running(),
         "logs": memory_handler.tail(limit=40),
+        # версия службы: открытая до обновления вкладка видит, что её интерфейс устарел (1.27.1)
+        "version": __version__,
     }
 
 

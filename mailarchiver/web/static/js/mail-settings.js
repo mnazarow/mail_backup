@@ -374,18 +374,51 @@ function mailPushListen(){
 mailPushListen();
 
 // ---------- Почтовый клиент 1.19.0: новая почта сразу, поиски, квота, подлинность, фишинг, Sieve ----------
+/** Ожидание новой почты (долгий запрос /webmail/wait) — одно на вкладку.
+ *
+ *  Раньше прежнее ожидание не прерывалось: каждая смена ящика и каждый возврат в «Почту» добавляли ещё один
+ *  запрос, висящий до 25 секунд. Одинаковые запросы браузер выполняет по очереди, поэтому через несколько
+ *  переходов новая почта появлялась с опозданием в минуты, а у вкладки было занято до шести соединений с
+ *  сервером — остальные запросы (открыть письмо, перейти в раздел) ждали своей очереди. Теперь прежнее
+ *  ожидание прерывается сразу, а в скрытой вкладке ожидания нет вовсе (соединения нужны видимой вкладке). */
+const MailPush={ctl:null, wake:null};
+function mailPushStop(){
+  Mail.pushSeq++;
+  if(MailPush.ctl){ try{ MailPush.ctl.abort(); }catch(_){} MailPush.ctl=null; }
+  if(MailPush.wake){ const w=MailPush.wake; MailPush.wake=null; w(); }
+}
+document.addEventListener('visibilitychange', ()=>{
+  // вкладку скрыли — ожидание прерываем (цикл дождётся, пока её снова покажут); показали — будим цикл
+  if(document.hidden){ if(MailPush.ctl){ try{ MailPush.ctl.abort(); }catch(_){} } }
+  else if(MailPush.wake){ const w=MailPush.wake; MailPush.wake=null; w(); }
+});
+/** Ждать, пока вкладку покажут (или цикл не остановят). */
+function mailPushUntilVisible(){ return new Promise(res=>{ MailPush.wake=res; }); }
+/** Пауза, которую прерывает остановка цикла. */
+function mailPushPause(ms){ return new Promise(res=>{ const tm=setTimeout(()=>{ MailPush.wake=null; res(); }, ms); MailPush.wake=()=>{ clearTimeout(tm); res(); }; }); }
+
 /** Ждать новую почту: сервер держит IMAP IDLE и отвечает, как только письмо пришло (или через 25 с). */
 async function mailPushLoop(accId){
+  mailPushStop();                                   // прежний цикл (другой ящик, прежний заход) — прервать сразу
   if(!Mail.st || !Mail.st.push || !mailOnline()) return;
   const token=++Mail.pushSeq, seq=State.routeSeq;
+  const alive=()=>token===Mail.pushSeq && seq===State.routeSeq && State.view==='mail' && Mail.acc===accId;
   let since=-1, fails=0;
-  while(token===Mail.pushSeq && seq===State.routeSeq && State.view==='mail' && Mail.acc===accId){
+  while(alive()){
+    // вкладку снова показали — сразу проверить открытую папку: пока она была скрыта, новое письмо могло прийти
+    if(document.hidden){ await mailPushUntilVisible(); if(alive()) mailSync(false); continue; }
+    const ctl=new AbortController(); MailPush.ctl=ctl;
     let r;
-    try{ r=await api(`/webmail/wait?account_id=${accId}&since=${since}`, {bg:true}); fails=0; }
-    catch(e){ if(++fails>5 || e.status===401 || e.status===403) return; await new Promise(res=>setTimeout(res, 10000)); continue; }
-    if(token!==Mail.pushSeq || Mail.acc!==accId) return;
+    try{ r=await api(`/webmail/wait?account_id=${accId}&since=${since}`, {bg:true, signal:ctl.signal}); fails=0; }
+    catch(e){
+      if(e && e.name==='AbortError') continue;      // прервали: цикл остановлен или вкладку скрыли
+      if(++fails>5 || e.status===401 || e.status===403) return;
+      await mailPushPause(10000); continue;
+    }
+    finally{ if(MailPush.ctl===ctl) MailPush.ctl=null; }
+    if(!alive()) return;
     if(['off','unsupported','limit'].includes(r.push)) return;      // остаётся проверка по таймеру
-    if(r.push==='error'){ await new Promise(res=>setTimeout(res, 30000)); }
+    if(r.push==='error'){ await mailPushPause(30000); if(!alive()) return; }
     if(r.changed && since>=0){
       await loadMailFolders(accId, {quiet:true});
       const inbox=Mail.special.inbox;

@@ -103,17 +103,11 @@ function msCard(x, types){
 async function refreshFeatures(){ try{ const me=await api('/me',{bg:true}); if(State.user) State.user.features=me.features||State.user.features; }catch(e){} }
 
 function msWatchJob(jobId){
-  let n=0;
-  const tick=async()=>{
-    n++;
-    try{ const j=await api(`/jobs/${jobId}`,{bg:true});
-      if(['success','partial','failed','cancelled'].includes(j.status)){
-        toast(j.status==='failed'?'Сверка не удалась':'Сверка закончена', (j.result&&j.result.summary)||j.error||'', j.status==='failed'?'error':(j.status==='partial'?'warn':'success'), 9000);
-        if(['mailservers','server'].includes(State.view)) route(); return; }
-    }catch(e){ return; }
-    if(n<400) setTimeout(tick, 3000);
-  };
-  setTimeout(tick, 2000);
+  // одиночный сбой связи наблюдение не прекращает (раньше итог сверки после него не показывался)
+  pollJob(jobId, {every:3000, onDone:(j)=>{
+    toast(j.status==='failed'?'Сверка не удалась':'Сверка закончена', (j.result&&j.result.summary)||j.error||'', j.status==='failed'?'error':(j.status==='partial'?'warn':'success'), 9000);
+    if(['mailservers','server'].includes(State.view)) route();
+  }});
 }
 
 function msFieldHtml(f, conn){

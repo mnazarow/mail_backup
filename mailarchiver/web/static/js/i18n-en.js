@@ -6861,5 +6861,14 @@ const I18N_EN = {
 "Письмо #{}: вложения не прочитаны: {}": "Message #{}: attachments were not read: {}",
 "Письмо #{} не перечитано (в индексе остаётся прежняя запись): {}": "Message #{} was not re-read (the previous record stays in the index): {}",
 "{} → {}: псевдоним добавлен": "{} → {}: alias added",
-"Запуск по расписанию №{} (согласие на выполнение без проверки перед запуском: {}).": "Run by schedule #{} (consent to run without the pre-run check: {})."
+"Запуск по расписанию №{} (согласие на выполнение без проверки перед запуском: {}).": "Run by schedule #{} (consent to run without the pre-run check: {}).",
+"Ответ сервера оборвался. Повторите через несколько секунд.": "The server response was cut off. Try again in a few seconds.",
+"Сервер не ответил ({}). Возможно, служба перезапускается — повторите через минуту.": "The server did not respond ({}). The service may be restarting — try again in a minute.",
+"Ошибка {}": "Error {}",
+"Повторяю через {} с…": "Retrying in {} s…",
+"Повторить сейчас": "Retry now",
+"Повторю через {} с.": "Will retry in {} s.",
+"Раздел не загрузился": "The section did not load",
+"Программа на сервере обновлена до версии {}. Обновите страницу, чтобы интерфейс работал правильно.": "The program on the server has been updated to version {}. Reload the page for the interface to work correctly.",
+"Обновить страницу": "Reload the page"
 };

@@ -255,14 +255,21 @@ function t(s, ...args){
 
 function i18nSkip(el){ return !!(el && el.closest && el.closest(I18N_SKIP)); }
 
+//: Что перевод уже записал в узел (текст) и в атрибуты элемента. Перевод с именем внутри («Mailbox “Иванов”»)
+//: остаётся с русскими буквами, и его запись снова будила наблюдатель: строку переводили ещё раз — а если
+//: шаблон подходил и к переводу, каждый раз получалась новая строка, и вкладка зацикливалась (1.27.1).
+const I18N_WROTE = new WeakMap();
+
 function i18nText(node){
   const v=node.nodeValue;
-  if(!v || !I18N_CYR.test(v) || i18nSkip(node.parentElement)) return;
+  if(!v || !I18N_CYR.test(v) || I18N_WROTE.get(node)===v || i18nSkip(node.parentElement)) return;
   const core=v.replace(/\s+/g, ' ').trim();
   const tr=i18nLookup(core);
   if(tr==null || tr===core) return;
   const lead=v.match(/^\s*/)[0], trail=v.match(/\s*$/)[0];
-  node.nodeValue=lead+tr+trail;
+  const out=lead+tr+trail;
+  I18N_WROTE.set(node, out);
+  node.nodeValue=out;
 }
 
 function i18nAttrs(el){
@@ -270,9 +277,14 @@ function i18nAttrs(el){
   for(const a of I18N_ATTRS){
     const v=el.getAttribute(a);
     if(!v || !I18N_CYR.test(v)) continue;
+    const done=I18N_WROTE.get(el);
+    if(done && done[a]===v) continue;
     if(el.closest(I18N_ATTR_SKIP) || (el.parentElement && el.parentElement.closest('[contenteditable="true"],[contenteditable=""]'))) continue;
     const tr=i18nLookup(v.replace(/\s+/g, ' ').trim());
-    if(tr!=null && tr!==v) el.setAttribute(a, tr);
+    if(tr!=null && tr!==v){
+      const d=done||{}; d[a]=tr; if(!done) I18N_WROTE.set(el, d);
+      el.setAttribute(a, tr);
+    }
   }
 }
 

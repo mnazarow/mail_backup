@@ -64,6 +64,7 @@ function mailFolderDepth(f){
 function mailIsOutFolder(name){ const f=mailFolderInfo(name); return !!(f && (f.special==='sent' || f.special==='drafts')); }
 
 async function viewMail(c){
+  mailPushStop();                // ожидание новой почты прежнего ящика — прервать сразу, а не через 25 с
   c.innerHTML='';
   // щелчок по уведомлению о новой почте: «#/mail?open=ящик.письмо»
   const po=/[?&]open=(\d+)\.(\d+)/.exec(location.hash);
@@ -458,7 +459,13 @@ async function loadMailFolders(accId, {refresh=false, quiet=false}={}){
   if(seq!==Mail.seqFolders || Mail.acc!==accId) return;
   Mail.folders=data.folders||[]; Mail.special=data.special||{};
   mailNotifyNew();
-  if(data.error && !quiet && mailOnline()) toast('Список папок с сервера не получен', data.error.message+(data.error.hint?' '+data.error.hint:''), 'warn', 7000);
+  // Одно и то же предупреждение — не чаще раза в 10 минут на ящик: раньше оно всплывало при каждом заходе
+  // в «Почту» и каждом переключении ящика, пока сервер недоступен.
+  if(data.error && !quiet && mailOnline()){
+    const key=accId+':'+data.error.message, now=Date.now();
+    Mail.warned=Mail.warned||new Map();
+    if(!(Mail.warned.get(key)>now-600000)){ Mail.warned.set(key, now); toast('Список папок с сервера не получен', t(data.error.message)+(data.error.hint?' '+t(data.error.hint):''), 'warn', 7000); }
+  }
   try{ const d=await api(`/webmail/drafts?account_id=${accId}`, {bg:true}); Mail.drafts=d.items||[]; }catch(e){ Mail.drafts=[]; }
   if(!quiet){ await mailLoadSearches(); if(!Mail.quota || Mail.quota._acc!==accId){ Mail.quota={_acc:accId}; mailLoadQuota(accId); } }
   if(seq!==Mail.seqFolders) return;
@@ -620,8 +627,12 @@ async function loadSearchResults(accId, append){
   const qs=new URLSearchParams({q:S.q, scope:S.scope, offset:String(S.offset||0), limit:'50'});
   if(S.scope!=='all') qs.set('account_id', String(accId));
   if(S.attach) qs.set('attach','true');
+  // Тот же счётчик, что у списка папки: ответ на прежний поиск (или на список папки, открытой до поиска)
+  // не перерисовывает то, что уже показано по новому запросу.
+  const seq=++Mail.seqList;
   try{ data=await api('/search?'+qs.toString()); }
-  catch(e){ box.innerHTML=`<div class="empty small">${esc(e.message)}</div>`; return; }
+  catch(e){ if(seq===Mail.seqList) box.innerHTML=`<div class="empty small">${esc(e.message)}</div>`; return; }
+  if(seq!==Mail.seqList || Mail.search!==S || !box.isConnected) return;
   if(!append){
     box.innerHTML='';
     box.appendChild(h(`<div class="mail-list-bar muted">
@@ -1109,7 +1120,9 @@ async function composeWindow(draft){
     dirty=false;
     state.textContent='Сохраняю…';
     const body=fields(); if(toServer && serverDirty){ body.to_server=true; serverDirty=false; }
-    saving=api(`/webmail/drafts/${draft.id}`, {method:'PUT', body, bg:!manual})
+    // Автосохранение — следствие набора текста, то есть работа человека: оно продлевает сеанс (раньше шло
+    // фоновым запросом, и за час набора длинного письма без других действий сеанс истекал).
+    saving=api(`/webmail/drafts/${draft.id}`, {method:'PUT', body})
       .then(d=>{ const srv=d.server; delete d.server; Object.assign(draft, d); state.textContent='Сохранено '+new Date().toLocaleTimeString(UI_LOCALE,{hour:'2-digit',minute:'2-digit'})+(srv&&srv.saved?' (и на сервере)':'');
         if(srv && srv.warning && manual) toast('Черновик сохранён только здесь', srv.warning, 'warn', 7000); })
       .catch(e=>{ dirty=true; state.textContent='Не сохранено'; if(manual) toastErr(e); });

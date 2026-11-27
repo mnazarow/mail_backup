@@ -274,12 +274,18 @@ async function loadDedup(wrap, redraws){
   };
   if(job){
     drawProgress(st);
-    const t=setInterval(async()=>{
-      if(!wrap.isConnected || State.view!=='analytics'){ clearInterval(t); return; }
-      let x; try{ x=await api('/analytics/dedup',{bg:true}); }catch(e){ clearInterval(t); return; }
-      if(!(x.running||[]).length){ clearInterval(t); loadDedup(wrap, redraws); return; }
+    // следующий запрос — после ответа на предыдущий; одиночный сбой связи опрос не прекращает
+    let fails=0;
+    const step=async()=>{
+      if(!wrap.isConnected || State.view!=='analytics') return;
+      let x; try{ x=await api('/analytics/dedup',{bg:true}); fails=0; }
+      catch(e){ if(isTransient(e) && ++fails<20) setTimeout(step, 8000); return; }
+      if(!wrap.isConnected || State.view!=='analytics') return;
+      if(!(x.running||[]).length){ loadDedup(wrap, redraws); return; }
       drawProgress(x.status);
-    }, 4000);
+      setTimeout(step, 4000);
+    };
+    setTimeout(step, 4000);
   }
   const body=$('#ddBody',card);
   if(!r){
@@ -904,12 +910,10 @@ async function loadDeep(wrap, scope, redraws){
   if(dd.available && dd.data) renderDeep(wrap, dd.data, redraws);
 }
 function pollDeep(wrap, scope, redraws, jobId){
-  let n=0;
-  const t=setInterval(async()=>{
-    n++; if(n>120){ clearInterval(t); return; }
-    if(State.view!=='mailanalytics'){ clearInterval(t); return; }
-    try{ const j=await api('/jobs/'+jobId,{bg:true}); if(j.status && ['success','failed','cancelled','partial'].includes(j.status)){ clearInterval(t); if(State.view==='mailanalytics') loadDeep(wrap, scope, redraws); } }catch(e){ clearInterval(t); }
-  }, 2500);
+  // Раньше опрос бросался через 5 минут (разбор большого архива идёт дольше — итог так и не появлялся) и
+  // после первого сбоя связи; при возврате в раздел мог идти второй опрос по уже убранной странице.
+  pollJob(jobId, {every:2500, alive:()=>wrap.isConnected && State.view==='mailanalytics',
+                  onDone:()=>loadDeep(wrap, scope, redraws)});
 }
 function renderDeep(wrap, dp, redraws){
   const at=dp.attachments, rc=dp.recipients, bd=dp.body;
