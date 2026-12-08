@@ -424,6 +424,7 @@ scan_data_owner_early(){
     info "Проверка владельца файлов в каталоге данных (на большом архиве — несколько минут)…"
   fi
   fix_data_owner
+  # shellcheck disable=SC2034  # читают install.sh и update.sh
   OWNER_SCANNED=1
 }
 
@@ -891,6 +892,7 @@ check_data_dir(){
   fi
   if [ "$state" != "notdir" ]; then mp="$(unmounted_fstab_mount "$DATA_DIR")"; fi
   if [ "$state" = "empty" ] && [ -z "$mp" ]; then return 0; fi
+  # shellcheck disable=SC2034  # читают install.sh и update.sh
   DATA_DIR_BAD=1
   real="$(readlink -m -- "$DATA_DIR" 2>/dev/null || true)"      # куда путь ведёт на самом деле
   shown="$DATA_DIR"
@@ -1524,10 +1526,10 @@ _svc_activity(){   # _svc_activity PID
 
 # «; служба прочитала 2,1 ГБ, записала 310,4 МБ» — для строки о ходе ожидания.
 _svc_activity_note(){   # _svc_activity_note PID
-  local act cpu r w
+  local act r w
   act="$(_svc_activity "$1")"
   [ -n "$act" ] || return 0
-  read -r cpu r w <<< "$act"
+  read -r _ r w <<< "$act"
   printf '; служба прочитала %s, записала %s' "$(_human_bytes "$r")" "$(_human_bytes "$w")"
 }
 

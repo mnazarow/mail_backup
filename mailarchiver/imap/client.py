@@ -911,14 +911,14 @@ class ImapConnection:
     # глазом, но сервер считает такое имя ДРУГИМ именем. Ради них и печатается
     # имя папки посимвольно, когда открыть её не удаётся ничем.
     _INVISIBLE_CHARS = {
-        " ": "NBSP (неразрывный пробел)",
-        " ": "figure space",
-        "​": "zero-width space",
-        "‌": "zero-width non-joiner",
-        "‍": "zero-width joiner",
-        " ": "line separator",
-        " ": "paragraph separator",
-        "﻿": "BOM",
+        "\u00a0": "NBSP (неразрывный пробел)",
+        "\u2007": "figure space",
+        "\u200b": "zero-width space",
+        "\u200c": "zero-width non-joiner",
+        "\u200d": "zero-width joiner",
+        "\u2028": "line separator",
+        "\u2029": "paragraph separator",
+        "\ufeff": "BOM",
     }
 
     def _name_warnings(self, folder: str) -> List[str]:

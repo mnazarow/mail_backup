@@ -757,7 +757,6 @@ def match_ids(db, query: str) -> set:
 #: для неё индекс GIN.
 _PG_WINDOW = 50_000
 _PG_CANDIDATES = 300_000
-_PG_BATCH = 2_000
 
 
 def _pg_newest(db, fcols: str, match: str, where: List[str], args: List, ids: Optional[List[int]],
@@ -781,17 +780,13 @@ def _pg_newest(db, fcols: str, match: str, where: List[str], args: List, ids: Op
                     f"ORDER BY f.rowid DESC LIMIT ?", (lo, match, *args, need))
     if len(rows) >= need or lo <= 0:
         return rows
-    # Дальше — по индексу GIN: сначала номера писем под запрос (в SQL с ними планировщик опять брал бы перебор
-    # с конца или слияние со всей таблицей), затем сами письма — порциями номеров, новые первыми.
-    found = sorted((int(r[0]) for r in db.query(f"SELECT rowid FROM {FTS_TABLE} WHERE tsv @@ CAST(? AS tsquery)",
-                                                 (match,)) if int(r[0]) <= lo), reverse=True)
-    for start in range(0, len(found), _PG_BATCH):
-        if len(rows) >= need:
-            break
-        part = "{" + ",".join(str(i) for i in found[start:start + _PG_BATCH]) + "}"
-        rows += db.query(f"SELECT {fcols} FROM {FTS_TABLE} f {joins} WHERE f.rowid = ANY(CAST(? AS BIGINT[])){filt} "
-                         f"ORDER BY f.rowid DESC LIMIT ?", (part, *args, need - len(rows)))
-    return rows
+    # Дальше — по индексу GIN. Номера писем под запрос собираются и упорядочиваются на сервере (MATERIALIZED — чтобы
+    # планировщик не взял перебор с конца), с отбором, и в службу уходят только первые (1.27.2: раньше все номера
+    # под запрос шли в память службы и порциями по 2000 обратно — на частом слове с отбором по дате это сотни
+    # тысяч чисел и сотни запросов: 2,3 с против 0,14 с на 400 000 письмах).
+    return rows + db.query(f"WITH hits AS MATERIALIZED (SELECT rowid FROM {FTS_TABLE} WHERE tsv @@ CAST(? AS tsquery) "
+                           f"AND rowid <= ?) SELECT {fcols} FROM hits h JOIN {FTS_TABLE} f ON f.rowid = h.rowid {joins} "
+                           f"WHERE 1 = 1{filt} ORDER BY h.rowid DESC LIMIT ?", (match, lo, *args, need - len(rows)))
 
 
 def search(svc, query: str, *, account_ids: Optional[Iterable[int]] = None, folder: str = "",

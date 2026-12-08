@@ -250,8 +250,7 @@ def test_newest_first_paths_agree(services, monkeypatch):
     monkeypatch.setattr(S, "_PG_WINDOW", 10 ** 9)
     want = run()                                   # одно окно на весь индекс — как прежний запрос
     assert want[0][0] and want[0][1]
-    monkeypatch.setattr(S, "_PG_WINDOW", 5)        # окно мало — остальное по индексу GIN, порциями номеров
-    monkeypatch.setattr(S, "_PG_BATCH", 3)
+    monkeypatch.setattr(S, "_PG_WINDOW", 5)        # окно мало — остальное по индексу GIN (отбор на сервере, 1.27.2)
     assert run() == want
     monkeypatch.setattr(S, "_PG_WINDOW", 0)
     assert run() == want

@@ -145,7 +145,7 @@ def test_db_migrate_sqlite_to_postgres(tmp_path, monkeypatch):
 
 
 @needs_pg
-@pytest.mark.skipif(not shutil.which("pg_dump") or not shutil.which("psql"), reason="нет pg_dump/psql")
+@pytest.mark.skipif(not shutil.which("pg_dump"), reason="нет pg_dump")
 def test_pg_snapshot_and_restore(services, tmp_path):
     from mailarchiver import models
     from mailarchiver.replica import snapshots
@@ -168,13 +168,13 @@ def test_pg_snapshot_and_restore(services, tmp_path):
         snapshots.restore_pg_snapshot(info["path"], url, None)
     with pytest.raises(StorageError, match="оборван"):
         snapshots.restore_pg_snapshot(str(broken), url, None, keep_as=keep)
-    # подложенная выгрузка с командой psql — отказ до выполнения
+    # подложенная выгрузка с командой psql — отказ до выполнения (с 1.27.2 psql не запускается вовсе)
     marker = tmp_path / "pwned"
     evil = tmp_path / "evil.sql.gz"
     with gzip.open(info["path"], "rb") as src, gzip.open(evil, "wb") as dst:
         text = src.read()
         dst.write(text.replace(b"SET client_encoding", b"\\! touch " + str(marker).encode() + b"\nSET client_encoding", 1))
-    with pytest.raises(StorageError, match="команда psql"):
+    with pytest.raises(StorageError, match="обратная косая черта"):
         snapshots.restore_pg_snapshot(str(evil), url, None, keep_as=keep)
     assert not marker.exists()
     from mailarchiver.database import Database

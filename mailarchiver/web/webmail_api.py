@@ -1149,6 +1149,9 @@ def webmail_attachments_zip(request: Request, account_id: int, id: int, user: di
     svc = _svc(request)
     acc = _account(svc, user, account_id)
     fh, name = _zip_call(wt.zip_attachments, svc, acc, _message_row(svc, acc, id), who=_actor(user))
+    # чужое письмо — в аудит, как одиночное вложение и исходный файл (1.27.2)
+    from .api_accounts import _audit_view
+    _audit_view(svc, user, int(acc.id), int(id), "все вложения архивом .zip")
     return _file_response(fh, name)
 
 

@@ -23,7 +23,7 @@ function uesc(s, fallback){
   const v=String(s==null?'':s);
   return v ? `<span translate="no">${esc(v)}</span>` : esc(fallback==null?'':fallback);
 }
-function fmtDate(iso){ if(!iso) return '—'; try{ const d=new Date(iso); return d.toLocaleString(UI_LOCALE,{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}); }catch(e){ return iso; } }
+function fmtDate(iso){ if(!iso) return '—'; try{ const d=new Date(iso); return d.toLocaleString(UI_LOCALE,{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}); }catch(e){ return esc(String(iso)); } }
 function fmtBytes(n){ n=Number(n||0); const u=['Б','КБ','МБ','ГБ','ТБ'].map(x=>t(x)); let i=0; while(n>=1024&&i<u.length-1){n/=1024;i++;} return (i===0?n:n.toFixed(1))+' '+u[i]; }
 
 const State = { user:null, help:null, view:null, ws:null, wsTimer:null, engines:[], accounts:[], logLevel:'' };

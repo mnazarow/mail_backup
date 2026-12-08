@@ -297,7 +297,8 @@ async function settingsBackupDlg(unsaved){
     const out=q('#sb-result');
     const rows=Object.values(r.tables||{}).filter(t=>t.added||t.updated||t.kept||t.skipped||t.same);
     const src=r.source||{};
-    const head=`<div class="small">Копия от <b>${fmtDate(r.created_at)}</b>, версия ${esc(r.app_version||'?')}${src.host?`, сервер <span class="mono">${esc(src.host)}</span>`:''} · ${r.secrets?'с паролем (с секретами)':'без пароля (без секретов)'} · режим «${r.mode==='update'?'добавить и обновить':'только недостающее'}»</div>`;
+    const head=`<div class="small">Копия от <b>${fmtDate(r.created_at)}</b>, версия ${esc(r.app_version||'?')}${src.host?`, сервер <span class="mono">${esc(src.host)}</span>`:''} · ${r.secrets?'с паролем (с секретами)':'без пароля (без секретов)'} · режим «${r.mode==='update'?'добавить и обновить':'только недостающее'}»</div>`
+      + (r.secrets?'':'<div class="hint small" style="margin-top:6px;border-color:var(--warn)">⚠️ Копия без пароля: изменить её мог кто угодно. Проверьте, что изменится, — особенно адреса серверов. Пароли и другие секреты из такой копии не применяются.</div>');
     const secs=(r.available||[]).filter(n=>n!=='config');
     const pick=!done && secs.length>1 ? `<div style="margin:8px 0">${secChecks('res', info.sections.filter(s=>secs.includes(s.name)), s=>(r.sections||[]).includes(s.name))}</div>` : '';
     const table=rows.length?`<div class="table-wrap" style="margin-top:8px"><table class="tbl"><thead><tr><th>Что</th>${SB_COLS.map(c=>`<th style="text-align:right">${c[1]}</th>`).join('')}</tr></thead><tbody>

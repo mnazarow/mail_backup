@@ -11,7 +11,9 @@
 2. проверяется, что снимок базы и копия вне сервера (если включены) свежие;
 3. самый свежий снимок базы разворачивается на пробу (1.26.0, ``drill.snapshot``): проверяется подпись,
    SQLite — распаковка во временный файл, ``PRAGMA quick_check`` и число ящиков и писем; PostgreSQL — выгрузка
-   читается целиком той же проверкой, что перед ``psql`` (без разворачивания), и считаются строки таблиц;
+   читается целиком той же проверкой, что перед разворачиванием, и разворачивается во временную базу (1.27.0).
+   Снимок без подписи (и без шифрования) на пробу не разворачивается — это проблема (1.27.2): такой файл мог
+   прийти из копии вне сервера (``replica-pull``), а разворачивание выполняет его содержимое;
 4. итог — в событиях задания и аудите (``restore_drill``); при любой проблеме — уведомление.
 """
 from __future__ import annotations
@@ -61,12 +63,17 @@ def _snapshot_drill(svc, event=None) -> Dict:
         return out
     snap = snaps[0]
     name = out["name"] = snap["name"]
+    if snap.get("future"):
+        out["notes"].append(f"снимок {name}: дата в имени впереди часов сервера — других снимков нет")
     sig = snapshots.verify_signature(svc.db.secret, snap["path"])
-    if sig["status"] == "missing":
-        if not snap["encrypted"]:
-            out["notes"].append(f"снимок {name}: без подписи (снят до 1.26.0) — restore-snapshot попросит "
-                                f"--allow-unsigned")
-    elif sig["status"] != "ok":
+    if sig["status"] == "missing" and not snap["encrypted"]:
+        # 1.27.2: раньше — только заметка, и снимок всё равно разворачивался; файл без подписи мог прийти из
+        # копии вне сервера (replica-pull), а разворачивание выполняет его содержимое
+        out["problems"].append(f"снимок {name}: без подписи (.sig) и без шифрования — на пробу не развёрнут. "
+                               f"Если он снят до 1.26.0, снимите новый («Настройки → Копия вне сервера → Снять снимок "
+                               f"базы»); если появился сам — удалите его")
+        return out
+    if sig["status"] not in ("ok", "missing"):
         out["problems"].append(f"снимок {name}: {sig['message']}")
         return out
     cipher = None
@@ -83,12 +90,12 @@ def _snapshot_drill(svc, event=None) -> Dict:
             out["problems"].append(f"снимок {name} не читается: {getattr(exc, 'message', None) or exc}")
             return out
         accounts, messages = rows.get("accounts", 0), rows.get("messages", 0)
-        out["info"] = (f"снимок {name} прочитан целиком (выгрузка PostgreSQL, проверка как перед psql): ящиков "
+        out["info"] = (f"снимок {name} прочитан целиком (выгрузка PostgreSQL, проверка как перед разворачиванием): ящиков "
                        f"{accounts}, писем {messages}")
         # и разворачивается во временную базу на том же сервере (1.27.0), как restore-snapshot
         try:
             trial = snapshots.trial_pg_restore(svc.cfg.db_url, snap["path"], cipher)
-        except Exception as exc:  # noqa: BLE001 - psql или сервер базы не приняли снимок
+        except Exception as exc:  # noqa: BLE001 - проверка или сервер базы не приняли снимок
             out["problems"].append(f"снимок {name} не разворачивается во временную базу: "
                                    f"{getattr(exc, 'message', None) or exc}")
             return out
@@ -99,7 +106,7 @@ def _snapshot_drill(svc, event=None) -> Dict:
                 out["problems"].append(f"снимок {name}: в выгрузке ящиков {accounts} и писем {messages}, а "
                                        f"развёрнуто {trial['accounts']} и {trial['messages']}")
                 return out
-            out["info"] = (f"снимок {name} развёрнут на пробу во временную базу PostgreSQL (psql, база удалена): "
+            out["info"] = (f"снимок {name} развёрнут на пробу во временную базу PostgreSQL (база удалена): "
                            f"ящиков {accounts}, писем {messages}")
     else:
         tmp_dir = svc.cfg.tmp_dir

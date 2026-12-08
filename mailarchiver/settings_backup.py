@@ -54,7 +54,8 @@ FORMAT_VERSION = 1
 #: Предел файла копии (загрузка в интерфейсе) и распакованного содержимого (защита от «бомбы»).
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_PAYLOAD_BYTES = 512 * 1024 * 1024
-MIN_PASSWORD = 10
+#: Не короче (1.27.2: было 10 — копия с паролем уходит в копию вне сервера и перебирается там без ограничений).
+MIN_PASSWORD = 12
 #: Копии, которые служба делает сама перед восстановлением: каталог в каталоге данных и сколько хранить.
 AUTO_DIR = "settings-backups"
 AUTO_KEEP = 10
@@ -64,8 +65,9 @@ _AUTO_RE = re.compile(r"^(before-restore|daily-local|daily)-(\d{8}-\d{6})(?:-(\d
 DAILY_KINDS = ("daily", "daily-local")
 #: Ежедневная копия — не чаще, чем раз в столько секунд (её делают снимок базы и копия вне сервера).
 DAILY_EVERY_S = 20 * 3600
-#: scrypt: ~32 МБ памяти и доля секунды на попытку — перебор паролей дорог.
-_SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1}
+#: scrypt новых копий: 2^17 × 8 — около 128 МБ памяти и полсекунды на попытку (1.27.2: было 2^15 — «интерактивные»
+#: параметры для того, что лежит в копии вне сервера годами). Читаются копии с n от 2^14 до 2^17.
+_SCRYPT = {"n": 2 ** 17, "r": 8, "p": 1}
 NOTES_LIMIT = 40
 
 SECTIONS: Dict[str, str] = {
@@ -485,7 +487,8 @@ def _aad(head: Dict[str, Any]) -> bytes:
 def _password_key(password: str, kdf: Dict[str, Any]) -> bytes:
     from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
     n, r, p = int(kdf["n"]), int(kdf["r"]), int(kdf["p"])
-    if n not in (2 ** 14, 2 ** 15, 2 ** 16, 2 ** 17) or not 1 <= r <= 16 or not 1 <= p <= 4:
+    # память scrypt — 128·n·r: не больше 128 МБ (параметры берутся из файла копии)
+    if n not in (2 ** 14, 2 ** 15, 2 ** 16, 2 ** 17) or not 1 <= r <= 8 or not 1 <= p <= 4:
         raise BackupError("Копия повреждена: недопустимые параметры шифрования.")
     salt = base64.b64decode(kdf["salt"])
     return Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(password.encode("utf-8"))
@@ -503,12 +506,13 @@ def _source(svc) -> Dict[str, Any]:
     return {"host": socket.gethostname(), "database": "postgresql" if getattr(svc.db, "is_pg", False) else "sqlite"}
 
 
-def build(svc, *, password: str = "", sections: Optional[Iterable[str]] = None, local: bool = False
-          ) -> Tuple[bytes, Dict[str, Any]]:
+def build(svc, *, password: str = "", sections: Optional[Iterable[str]] = None, local: bool = False,
+          allow_short: bool = False) -> Tuple[bytes, Dict[str, Any]]:
     """Файл копии (байты JSON) и сводка. ``password`` — копия с паролем (всё, с секретами); ``local`` —
-    зашифрована ключом из secret.key (копия перед восстановлением)."""
+    зашифрована ключом из secret.key (копия перед восстановлением). ``allow_short`` — пароль короче
+    :data:`MIN_PASSWORD` допустим (ежедневная копия с паролем, заданным до 1.27.2)."""
     protected = bool(password) or local
-    if password and len(password) < MIN_PASSWORD:
+    if password and len(password) < MIN_PASSWORD and not allow_short:
         raise ValidationError(f"Пароль копии — не короче {MIN_PASSWORD} символов.",
                               hint="Без пароля не сохранить ни паролей, ни учётных записей; запишите пароль "
                                    "отдельно от копии.")
@@ -802,6 +806,8 @@ class _Restorer:
             if values is None:
                 t.skipped += 1
                 continue
+            if not self._clean(spec, form, values, t):
+                continue
             label = _label(spec, form)
             if key in existing:
                 old, where = existing[key]
@@ -851,6 +857,52 @@ class _Restorer:
                                  {c: values.get(c) for c in spec.pk})
                 if spec.table == "webmail_tags":
                     self.tags_seeded.add(values.get("account_id"))
+
+    def _clean(self, spec: Spec, form, values: Dict[str, Any], t: _Tally) -> bool:
+        """Строка копии — через те же проверки, что при сохранении в интерфейсе (1.27.2: раньше подпись, шаблоны,
+        автоответ, цвет метки, сервер отправки и правила записывались как в файле). False — строку пропустить."""
+        from . import webmail as wm, webmail_tools as wt
+        try:
+            if spec.table == "webmail_identities":
+                wm.clean_identity(values)
+            elif spec.table == "webmail_templates":
+                if "name" in values:
+                    values["name"] = wt._clip(values["name"], 100)  # noqa: SLF001
+                if "subject" in values:
+                    values["subject"] = wt._clip(values["subject"], wm.MAX_SUBJECT)  # noqa: SLF001
+                if "body" in values:
+                    values["body"] = wm.sanitize_html(str(values["body"] or ""))
+                    if len(values["body"]) > 2_000_000:
+                        raise ValidationError("Шаблон слишком большой (картинки в шаблоне — до 1 МБ).")
+            elif spec.table == "webmail_autoreply":
+                for key in ("date_from", "date_to"):
+                    if key in values and values[key] and not wt._DATE_RE.fullmatch(str(values[key])):  # noqa: SLF001
+                        raise ValidationError("Даты автоответа — в виде ГГГГ-ММ-ДД.")
+                if "subject" in values:
+                    values["subject"] = wt._clip(values["subject"], 300)  # noqa: SLF001
+                if "body" in values:
+                    values["body"] = wm.sanitize_html(str(values["body"] or ""))
+                    if len(values["body"]) > 300_000:
+                        raise ValidationError("Текст автоответа слишком большой.")
+                if "days" in values:
+                    try:
+                        values["days"] = max(1, min(30, int(values["days"] or 4)))
+                    except (TypeError, ValueError):
+                        values["days"] = 4
+            elif spec.table == "webmail_tags":
+                if "keyword" in values:
+                    values["keyword"] = wm._norm_flag(values["keyword"])  # noqa: SLF001
+                if "name" in values:
+                    values["name"] = wt._clip(values["name"], 40)  # noqa: SLF001
+                if "color" in values and not wt._COLOR_RE.fullmatch(str(values["color"] or "")):  # noqa: SLF001
+                    values["color"] = "#2563eb"
+            elif spec.table == "webmail_rules":
+                _clean_rule(values)
+        except ValidationError as exc:
+            t.skipped += 1
+            t.note(f"«{_label(spec, form)}»: {exc.message} — пропущено.")
+            return False
+        return True
 
     def _before_insert(self, spec: Spec, form, values, t: _Tally) -> bool:
         if spec.table == "users" and not values.get("password_hash"):
@@ -986,6 +1038,52 @@ class _Restorer:
                               (int(acc_id), "tags_seeded", "1"))
 
 
+def _clean_rule(values: Dict[str, Any]) -> None:
+    """Правило из копии: условия и действия — только известные (как в «Почте»; папки не сверяются — их на этом
+    сервере может ещё не быть, правило с незнакомой папкой просто ничего не переносит). Ошибка — ValidationError."""
+    from . import webmail_tools as wt
+    if "name" in values:
+        values["name"] = wt._clip(values["name"], 100) or "Правило"  # noqa: SLF001
+    if "match" in values and values["match"] not in ("all", "any"):
+        values["match"] = "all"
+    for key, limit, check in (("conditions", wt.MAX_CONDITIONS, _rule_condition),
+                              ("actions", wt.MAX_ACTIONS, _rule_action)):
+        if key not in values:
+            continue
+        try:
+            items = json.loads(values[key] or "[]")
+        except (TypeError, ValueError):
+            items = None
+        if not isinstance(items, list) or not items or len(items) > limit:
+            raise ValidationError("Условия или действия правила не разбираются.")
+        cleaned = [check(item) for item in items]
+        if cleaned != items:                    # то же самое — текст как был (повторное восстановление — «без изменений»)
+            values[key] = json.dumps(cleaned, ensure_ascii=False)
+
+
+def _rule_condition(c) -> Dict[str, str]:
+    from . import webmail_tools as wt
+    if not isinstance(c, dict) or str(c.get("field") or "") not in wt.RULE_FIELDS:
+        raise ValidationError("Неизвестное условие правила.")
+    op = str(c.get("op") or "")
+    if op not in wt.TEXT_OPS + ("yes", "no", "gt", "lt"):
+        raise ValidationError(f"Неизвестное сравнение: {op[:40]}.")
+    return {"field": str(c["field"]), "op": op, "value": str(c.get("value") or "")[:300]}
+
+
+def _rule_action(a) -> Dict[str, str]:
+    from . import webmail_tools as wt
+    if not isinstance(a, dict) or str(a.get("type") or "") not in wt.ACTION_TYPES:
+        raise ValidationError("Неизвестное действие правила.")
+    item = {"type": str(a["type"])}
+    if item["type"] == "move":
+        item["folder"] = str(a.get("folder") or "")[:500]
+    elif item["type"] == "tag":
+        from . import webmail as wm
+        item["keyword"] = wm._norm_flag(str(a.get("keyword") or ""))  # noqa: SLF001
+    return item
+
+
 def _schedule_problem(values: Dict[str, Any]) -> str:
     """Расписание из копии — те же проверки, что при создании в интерфейсе ('' — в порядке). Параметры
     задания приводятся к проверенным."""
@@ -1016,8 +1114,11 @@ _CRON_KEYS = ("employees.cron", "employees.account_schedule_cron", "retention.cr
               "notifications.summary_cron", "axigen.sync_cron", "drill.cron")
 
 
-def plan_settings(svc, values: Dict[str, Any], *, mode: str) -> Tuple[Dict[str, Any], _Tally]:
-    """Какие параметры поменять: ``({ключ: значение}, сводка)``. Проверки — как при сохранении в интерфейсе."""
+def plan_settings(svc, values: Dict[str, Any], *, mode: str, secrets: bool = True
+                  ) -> Tuple[Dict[str, Any], _Tally]:
+    """Какие параметры поменять: ``({ключ: значение}, сводка)``. Проверки — как при сохранении в интерфейсе.
+    ``secrets=False`` — копия без пароля: секретных параметров в ней не бывает, и они не применяются (1.27.2:
+    иначе подправленный открытый файл менял бы адрес LDAP или копии вне сервера вместе с паролем к нему)."""
     from .config import DEFAULTS, FILE_ONLY_SETTINGS, UNSUPPORTED_SETTINGS, coerce_setting
     t = _Tally(SECTIONS["settings"])
     rt = _rt(svc)
@@ -1054,6 +1155,11 @@ def plan_settings(svc, values: Dict[str, Any], *, mode: str) -> Tuple[Dict[str, 
         current = rt(section, key)
         if full in secret_keys:
             if not coerced:
+                continue
+            if not secrets:
+                t.skipped += 1
+                t.note(f"«{full}»: секрет в копии без пароля — не применён (такие копии секретов не содержат; "
+                       f"файл мог быть изменён).")
                 continue
         if coerced == current or (full in secret_keys and coerced == (current or "")):
             t.same += 1
@@ -1139,14 +1245,16 @@ def restore(svc, data: Dict[str, Any], *, mode: str = "add", sections: Optional[
         raise ValidationError("В копии нет выбранных разделов.",
                               hint="В копии есть: " + (", ".join(SECTIONS[s] for s in available) or "ничего") + ".")
     body = data["sections"]
+    head = data.get("head") if isinstance(data.get("head"), dict) else {}
     report: Dict[str, Any] = {"mode": mode, "dry_run": dry_run, "sections": chosen, "tables": {},
-                              "created_at": (data.get("head") or {}).get("created_at", ""),
-                              "app_version": (data.get("head") or {}).get("app_version", ""),
-                              "source": data.get("source") or {}, "secrets": bool(data.get("secrets")),
+                              "created_at": str(head.get("created_at") or "")[:40],
+                              "app_version": str(head.get("app_version") or "")[:40],
+                              "source": data.get("source") if isinstance(data.get("source"), dict) else {},
+                              "secrets": bool(data.get("secrets")),
                               "has_config": "config" in body}
     plan: Dict[str, Any] = {}
     if "settings" in chosen:
-        plan, tally = plan_settings(svc, body.get("settings") or {}, mode=mode)
+        plan, tally = plan_settings(svc, body.get("settings") or {}, mode=mode, secrets=bool(data.get("secrets")))
         report["tables"]["settings"] = tally.as_dict()
     if not dry_run and auto_backup:
         report["auto_backup"] = save_auto_backup(svc)
@@ -1268,7 +1376,10 @@ def save_daily(svc) -> Dict[str, Any]:
     """Ежедневная копия настроек (1.27.0): с паролем копий настроек (``settings_backup.password``) — читается
     им и без secret.key, поэтому годится для копии вне сервера; без пароля — ключом из secret.key."""
     password = _daily_password(svc)
-    data, summary = build(svc, password=password) if password else build(svc, local=True)
+    if password and len(password) < MIN_PASSWORD:
+        log.warning("Пароль копий настроек короче %s символов (задан до 1.27.2) — задайте длиннее: копия с ним уходит "
+                    "в копию вне сервера.", MIN_PASSWORD)
+    data, summary = (build(svc, password=password, allow_short=True) if password else build(svc, local=True))
     try:
         keep = int(_rt(svc)("settings_backup", "keep") or 14)
     except (TypeError, ValueError):
@@ -1284,11 +1395,9 @@ def maybe_daily(svc, *, max_age_s: float = DAILY_EVERY_S) -> Optional[Dict[str, 
     try:
         if not bool(_rt(svc)("settings_backup", "enabled")):
             return None
-        last = next((a for a in list_auto(svc.cfg) if a["kind"] in DAILY_KINDS), None)
-        if last is not None:
-            age = (datetime.now(timezone.utc) - datetime.fromisoformat(last["created_at"])).total_seconds()
-            if age < max_age_s:
-                return None
+        age = daily_age_s(svc.cfg)
+        if age is not None and age < max_age_s:
+            return None
         return save_daily(svc)
     except Exception as exc:  # noqa: BLE001
         log.exception("Ежедневная копия настроек не сделана")
@@ -1296,14 +1405,20 @@ def maybe_daily(svc, *, max_age_s: float = DAILY_EVERY_S) -> Optional[Dict[str, 
 
 
 def daily_age_s(cfg) -> Optional[float]:
-    last = next((a for a in list_auto(cfg) if a["kind"] in DAILY_KINDS), None)
+    """Возраст последней ежедневной копии, с; None — нет ни одной (копии «из будущего» не в счёт, 1.27.2)."""
+    last = next((a for a in list_auto(cfg) if a["kind"] in DAILY_KINDS and not a["future"]), None)
     if last is None:
         return None
     return (datetime.now(timezone.utc) - datetime.fromisoformat(last["created_at"])).total_seconds()
 
 
 def list_auto(cfg) -> List[Dict[str, Any]]:
+    """Копии в каталоге службы, самые свежие первыми. Дата в имени впереди часов сервера больше чем на час
+    (``future``) — в конце списка, как самые старые (1.27.2): такая копия не считается свежей (иначе ежедневные
+    копии не делались бы до её даты) и при обрезке удаляется первой."""
+    from .replica.snapshots import FUTURE_SKEW_S
     folder = auto_dir(cfg)
+    now = datetime.now(timezone.utc)
     out = []
     try:
         names = os.listdir(folder)
@@ -1318,9 +1433,13 @@ def list_auto(cfg) -> List[Dict[str, Any]]:
             size = os.path.getsize(path)
         except OSError:
             continue
-        created = datetime.strptime(m.group(2), "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
+        try:
+            created = datetime.strptime(m.group(2), "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        future = (created - now).total_seconds() > FUTURE_SKEW_S
         out.append({"name": name, "path": path, "size": size, "created_at": created.isoformat(),
-                    "kind": m.group(1), "_o": (m.group(2), int(m.group(3) or 0))})
+                    "kind": m.group(1), "future": future, "_o": (not future, m.group(2), int(m.group(3) or 0))})
     out.sort(key=lambda x: x["_o"], reverse=True)
     for item in out:
         del item["_o"]
@@ -1328,14 +1447,23 @@ def list_auto(cfg) -> List[Dict[str, Any]]:
 
 
 def read_auto(cfg, name: str) -> bytes:
+    """Копия из каталога службы. Открытая (без шифрования) — отказ (1.27.2): служба таких туда не пишет
+    (ежедневные — паролем копий или ключом secret.key, перед восстановлением — ключом), значит, файл положили
+    вручную или он пришёл из копии вне сервера (``replica-pull``), и изменить его мог кто угодно."""
     if not _AUTO_RE.match(str(name or "")):
         raise ValidationError("Нет такой копии.")
     path = os.path.join(auto_dir(cfg), name)
     try:
         with open(path, "rb") as fh:
-            return fh.read(MAX_FILE_BYTES + 1)
+            data = fh.read(MAX_FILE_BYTES + 1)
     except OSError:
         raise ValidationError("Нет такой копии.") from None
+    if not _parse(data).get("encrypted"):
+        raise ValidationError(f"Копия «{name}» не зашифрована, а служба такие копии не делает: её положили в "
+                              f"каталог вручную или она пришла из копии вне сервера, и изменить её мог кто угодно.",
+                              hint="Если файл точно ваш, восстановите его как файл («Восстановить из копии») и "
+                                   "проверьте, что изменится.")
+    return data
 
 
 def report_text(report: Dict[str, Any]) -> str:

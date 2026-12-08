@@ -23,6 +23,7 @@ import getpass
 import os
 import shlex
 import sys
+from typing import Optional
 
 from .config import load_config
 from .errors import MailArchiverError
@@ -330,9 +331,7 @@ def cmd_replica_pull(args) -> int:
 
 def cmd_restore_snapshot(args) -> int:
     """Развернуть снимок базы в каталог данных."""
-    import time as _time
     from .replica import snapshots
-    from .storage import crypto
     cfg = load_config(args.config, create_dirs=False)
     _data_dir_must_be_usable(cfg)
     path = args.snapshot
@@ -341,18 +340,66 @@ def cmd_restore_snapshot(args) -> int:
         if os.path.exists(candidate):
             path = candidate
     path = os.path.abspath(path)
-    _check_snapshot_signature(cfg, args, path)
+    # Снимок не из каталога снимков службы (смонтированная копия вне сервера, флешка) — сначала во временную
+    # копию в каталоге данных: подпись проверяется и снимок разворачивается из одного и того же файла, а не
+    # из двух прочтений, между которыми сервер копии мог подменить содержимое (1.27.2).
+    work = _private_snapshot_copy(cfg, path)
+    try:
+        return _restore_snapshot_file(cfg, args, path, work)
+    finally:
+        if work != path:
+            try:
+                os.unlink(work)
+            except OSError:
+                pass
+
+
+def _private_snapshot_copy(cfg, path: str) -> str:
+    """Путь, из которого разворачивать: сам ``path``, если он в каталоге снимков службы, иначе — его копия
+    (0600) во временном каталоге службы. Имя копии кончается так же (``….sql.gz.enc``)."""
+    import shutil
+    import uuid
+    from .replica import snapshots
+    if not os.path.isfile(path):
+        raise MailArchiverError(f"Файл снимка не найден: {path}")
+    own = os.path.realpath(snapshots.snapshot_dir(cfg))
+    if os.path.dirname(os.path.realpath(path)) == own:
+        return path
+    os.makedirs(cfg.tmp_dir, exist_ok=True)
+    work = os.path.join(cfg.tmp_dir, f"restore-{uuid.uuid4().hex[:8]}-{os.path.basename(path)}")
+    print(f"Снимок копируется в {work} — проверяется и разворачивается эта копия.")
+    try:
+        fd = os.open(work, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+    except OSError as exc:
+        try:
+            os.unlink(work)
+        except OSError:
+            pass
+        raise MailArchiverError(f"Снимок не скопирован в {cfg.tmp_dir}: {exc}",
+                                hint="Нужно свободное место размером со снимок; или положите снимок в каталог "
+                                     "snapshots каталога данных.") from None
+    return work
+
+
+def _restore_snapshot_file(cfg, args, path: str, work: str) -> int:
+    """Проверить подпись и развернуть снимок ``work`` (``path`` — исходный файл: рядом с ним подпись)."""
+    import time as _time
+    from .replica import snapshots
+    from .storage import crypto
+    _check_snapshot_signature(cfg, args, work, sig_path=path + snapshots.SIG_SUFFIX)
     cipher = None
-    if path.endswith(".enc"):
+    if work.endswith(".enc"):
         key_path = args.key
         if not key_path:
             raw = str(cfg.get("storage", "encryption_key_file") or "").strip()
             key_path = os.path.abspath(raw) if raw else os.path.join(cfg.data_dir, "storage.key")
         cipher = crypto.StorageCipher(crypto.load_key_file(key_path))
         print(f"Снимок зашифрован; ключ: {key_path} (отпечаток {cipher.key_id_hex}).")
-    is_sql = ".sql.gz" in os.path.basename(path)
+    is_sql = ".sql.gz" in os.path.basename(work)
     if cfg.db_url or is_sql:
-        return _restore_pg(cfg, args, path, cipher, is_sql)
+        return _restore_pg(cfg, args, work, cipher, is_sql, shown=path)
     dest = cfg.db_path
     keep_as = None
     if os.path.exists(dest):
@@ -363,7 +410,7 @@ def cmd_restore_snapshot(args) -> int:
         keep_as = f"{dest}.before-restore-{_time.strftime('%Y%m%d-%H%M%S')}"
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     # прежняя база откладывается только после того, как снимок распакован и проверен (1.25.0)
-    size = snapshots.restore_snapshot(path, dest, cipher, keep_as=keep_as)
+    size = snapshots.restore_snapshot(work, dest, cipher, keep_as=keep_as)
     from .util import human_size
     if keep_as:
         print(f"Прежняя база сохранена как {keep_as}")
@@ -372,8 +419,9 @@ def cmd_restore_snapshot(args) -> int:
     return 0
 
 
-def _check_snapshot_signature(cfg, args, path: str) -> None:
-    """Подпись снимка (1.26.0) — до разворачивания. Ключ — secret.key (не создаётся, если его нет)."""
+def _check_snapshot_signature(cfg, args, path: str, sig_path: Optional[str] = None) -> None:
+    """Подпись снимка (1.26.0) — до разворачивания. Ключ — secret.key (не создаётся, если его нет). ``sig_path`` —
+    подпись, если ``path`` — копия снимка (1.27.2)."""
     from .replica import snapshots
     from .security import SecretBox
     if not os.path.isfile(path):
@@ -387,7 +435,7 @@ def _check_snapshot_signature(cfg, args, path: str) -> None:
             box = SecretBox(raw)
     elif args.secret_key:
         raise MailArchiverError(f"Файл ключа не найден: {key_path}")
-    res = snapshots.verify_signature(box, path)
+    res = snapshots.verify_signature(box, path, sig_path)
     status = res["status"]
     if status == "ok":
         print(f"Подпись снимка верна (ключ {key_path}).")
@@ -399,8 +447,9 @@ def _check_snapshot_signature(cfg, args, path: str) -> None:
         print(f"ВНИМАНИЕ: {res['message']} Продолжаю без проверки (--allow-unsigned).", file=sys.stderr)
         return
     hints = {
-        "missing": "Снимки до 1.26.0 не подписаны. Если файл точно ваш (снят этим сервером, лежал в надёжном "
-                   "месте) — повторите с --allow-unsigned.",
+        "missing": "Снимки до 1.26.0 не подписаны. Разворачивание выполняет содержимое снимка, поэтому без подписи — "
+                   "только если файл точно ваш (снят этим сервером и не покидал его; не из копии вне сервера): "
+                   "тогда повторите с --allow-unsigned.",
         "no_key": f"Верните secret.key в каталог данных ({cfg.secret_key_path}) — он нужен и для паролей ящиков — "
                   f"или укажите его: --secret-key ФАЙЛ. Без проверки — --allow-unsigned.",
         "other_key": "Укажите ключ того сервера, где снят снимок: --secret-key ФАЙЛ. Без проверки — --allow-unsigned.",
@@ -410,8 +459,9 @@ def _check_snapshot_signature(cfg, args, path: str) -> None:
     raise MailArchiverError(res["message"] + " База не изменена.", hint=hints.get(status))
 
 
-def _restore_pg(cfg, args, path: str, cipher, is_sql: bool) -> int:
-    """Снимок PostgreSQL (``….sql.gz``) — в схему службы; текущая схема переименовывается и остаётся."""
+def _restore_pg(cfg, args, path: str, cipher, is_sql: bool, shown: str = "") -> int:
+    """Снимок PostgreSQL (``….sql.gz``) — в схему службы; текущая схема переименовывается и остаётся. ``shown`` —
+    исходный файл, если ``path`` — его копия."""
     import time as _time
     from . import pgcompat
     from .replica import snapshots
@@ -444,7 +494,8 @@ def _restore_pg(cfg, args, path: str, cipher, is_sql: bool) -> int:
     from .util import human_size
     if backup:
         print(f"Прежняя схема сохранена как {backup} (удалить: DROP SCHEMA {backup} CASCADE).")
-    print(f"База восстановлена из {os.path.basename(path)} в схему «{schema}» ({human_size(size)} выгрузки).")
+    print(f"База восстановлена из {os.path.basename(shown or path)} в схему «{schema}» ({human_size(size)} "
+          f"выгрузки).")
     print("Проверьте, что на месте secret.key (пароли ящиков) и ключ шифрования писем, затем запустите службу.")
     return 0
 
@@ -735,7 +786,8 @@ def main(argv=None) -> int:
     p.add_argument("--secret-key", metavar="ФАЙЛ", help="ключ secret.key для проверки подписи снимка "
                                                         "(по умолчанию — из каталога данных)")
     p.add_argument("--allow-unsigned", action="store_true",
-                   help="развернуть снимок без подписи или с неверной подписью (снимки до 1.26.0)")
+                   help="развернуть снимок без подписи или с неверной подписью (снимки до 1.26.0); только для "
+                        "файла, который точно не менялся: разворачивание выполняет его содержимое")
     p.set_defaults(func=cmd_restore_snapshot)
 
     p = sub.add_parser("settings-backup", help="резервная копия настроек в файл")

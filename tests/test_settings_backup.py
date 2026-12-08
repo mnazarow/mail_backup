@@ -371,9 +371,9 @@ def test_drill_restores_snapshot_on_trial(services):
         fh.write(b"\0" * 10)
     res = drill.run(svc)
     assert not res["ok"] and res["bad"] == 1 and "Подпись не совпадает" in res["summary"]
-    os.unlink(info["path"] + ".sig")                     # без подписи — снимок всё равно разворачивается
+    os.unlink(info["path"] + ".sig")                     # без подписи — на пробу не разворачивается (1.27.2)
     res = drill.run(svc)
-    assert not res["ok"] and ("не разворачивается" in res["summary"] or "не читается" in res["summary"])
+    assert not res["ok"] and "без подписи" in res["summary"] and "не развёрнут" in res["summary"]
     svc.set_rt("drill", "snapshot", False)
     res = drill.run(svc)
     assert res["ok"] and "Снимок базы" not in res["summary"]
@@ -422,9 +422,9 @@ def test_daily_settings_copy(services, tmp_path):
     assert made and not made["password"] and made["name"].startswith("daily-local-")
     assert sb.maybe_daily(svc) is None
     assert sb.open_backup(sb.read_auto(svc.cfg, made["name"]), box=svc.db.secret)["secrets"]
-    # пароль короче 10 символов не принимается
+    # пароль короче 12 символов не принимается (1.27.2; было 10)
     from mailarchiver.config import coerce_setting
-    with pytest.raises(ValueError, match="не короче 10"):
+    with pytest.raises(ValueError, match="не короче 12"):
         coerce_setting("settings_backup.password", "short")
     svc.set_rt("settings_backup", "password", "daily copy password")
     assert svc.db.scalar("SELECT value FROM settings WHERE key='settings_backup.password'").count("daily") == 0

@@ -1594,42 +1594,7 @@ def save_identity(svc, account: Account, data: Dict, *, admin: bool) -> Dict:
         if "smtp_password" in data and data["smtp_password"] is not None:
             pw = str(data["smtp_password"])
             vals["smtp_password"] = svc.secret_box.encrypt(pw) if pw else ""
-    vals["display_name"] = _one_line(vals["display_name"], 200)
-    vals["reply_to"] = _one_line(vals["reply_to"], 300)
-    if vals["reply_to"]:
-        _addresses(vals["reply_to"], what="«Ответ на»", limit=5)
-    vals["signature"] = sanitize_html(vals["signature"])
-    if len(vals["signature"]) > 200_000:
-        raise ValidationError("Подпись слишком большая (картинки в подписи — до 100 КБ).")
-    vals["address"] = _one_line(str(vals["address"] or ""), 300).strip()
-    if vals["address"] and not _EMAIL_RE.fullmatch(vals["address"]):
-        raise ValidationError(f"Адрес отправителя «{vals['address']}» — не адрес электронной почты.")
-    vals["smtp_host"] = _one_line(str(vals["smtp_host"] or ""), 255).strip().lower()
-    if vals["smtp_host"] and not re.fullmatch(r"[a-z0-9.\-]+|\[[0-9a-f:.]+\]", vals["smtp_host"]):
-        raise ValidationError(f"Сервер отправки «{vals['smtp_host']}» — не имя сервера.")
-    try:
-        vals["smtp_port"] = int(vals["smtp_port"] or 0)
-    except (TypeError, ValueError):
-        raise ValidationError("Порт сервера отправки — число от 1 до 65535.") from None
-    if vals["smtp_port"] and not 1 <= vals["smtp_port"] <= 65535:
-        raise ValidationError("Порт сервера отправки — число от 1 до 65535.")
-    if vals["smtp_security"] not in ("", "ssl", "starttls", "none"):
-        raise ValidationError("Защита соединения: ssl, starttls или none.")
-    if vals["smtp_auth"] not in ("account", "custom", "none"):
-        raise ValidationError("Вход на сервер отправки: account, custom или none.")
-    if vals["save_sent"] not in ("", "auto", "always", "never"):
-        raise ValidationError("Копия в «Отправленные»: auto, always или never.")
-    vals["smtp_username"] = _one_line(str(vals["smtp_username"] or ""), 300)
-    aliases = vals["aliases"]
-    if isinstance(aliases, (list, tuple)):
-        aliases = ",".join(str(a) for a in aliases)
-    aliases = [a.strip() for a in re.split(r"[\s,;]+", str(aliases or "")) if a.strip()]
-    for a in aliases:
-        if not _EMAIL_RE.fullmatch(a):
-            raise ValidationError(f"Псевдоним «{a}» — не адрес электронной почты.")
-    if len(aliases) > 20:
-        raise ValidationError("Псевдонимов — не больше 20.")
-    vals["aliases"] = ", ".join(dict.fromkeys(aliases))
+    clean_identity(vals)
     svc.db.execute(
         "INSERT INTO webmail_identities(account_id, display_name, address, signature, reply_to, smtp_host, smtp_port, "
         "smtp_security, smtp_auth, smtp_username, smtp_password, save_sent, updated_at) "
@@ -1643,6 +1608,63 @@ def save_identity(svc, account: Account, data: Dict, *, admin: bool) -> Dict:
          vals["smtp_password"], vals["save_sent"], utcnow_iso()))
     svc.db.execute("UPDATE webmail_identities SET aliases=? WHERE account_id=?", (vals["aliases"], int(account.id)))
     return get_identity(svc, account)
+
+
+def clean_identity(vals: Dict) -> Dict:
+    """Проверить и привести поля отправителя (на месте) — при сохранении в «Почте» и при восстановлении копии
+    настроек (1.27.2: копия раньше писала подпись и сервер отправки как в файле). Проверяются только поля,
+    которые есть в ``vals``. Ошибка — :class:`ValidationError`."""
+    if "display_name" in vals:
+        vals["display_name"] = _one_line(vals["display_name"], 200)
+    if "reply_to" in vals:
+        vals["reply_to"] = _one_line(vals["reply_to"], 300)
+        if vals["reply_to"]:
+            _addresses(vals["reply_to"], what="«Ответ на»", limit=5)
+    if "signature" in vals:
+        vals["signature"] = sanitize_html(str(vals["signature"] or ""))
+        if len(vals["signature"]) > 200_000:
+            raise ValidationError("Подпись слишком большая (картинки в подписи — до 100 КБ).")
+    if "address" in vals:
+        vals["address"] = _one_line(str(vals["address"] or ""), 300).strip()
+        if vals["address"] and not _EMAIL_RE.fullmatch(vals["address"]):
+            raise ValidationError(f"Адрес отправителя «{vals['address']}» — не адрес электронной почты.")
+    if "smtp_host" in vals:
+        vals["smtp_host"] = _one_line(str(vals["smtp_host"] or ""), 255).strip().lower()
+        if vals["smtp_host"] and not re.fullmatch(r"[a-z0-9.\-]+|\[[0-9a-f:.]+\]", vals["smtp_host"]):
+            raise ValidationError(f"Сервер отправки «{vals['smtp_host']}» — не имя сервера.")
+    if "smtp_port" in vals:
+        try:
+            vals["smtp_port"] = int(vals["smtp_port"] or 0)
+        except (TypeError, ValueError):
+            raise ValidationError("Порт сервера отправки — число от 1 до 65535.") from None
+        if vals["smtp_port"] and not 1 <= vals["smtp_port"] <= 65535:
+            raise ValidationError("Порт сервера отправки — число от 1 до 65535.")
+    if "smtp_security" in vals:
+        vals["smtp_security"] = vals["smtp_security"] or ""
+        if vals["smtp_security"] not in ("", "ssl", "starttls", "none"):
+            raise ValidationError("Защита соединения: ssl, starttls или none.")
+    if "smtp_auth" in vals:
+        vals["smtp_auth"] = vals["smtp_auth"] or "account"
+        if vals["smtp_auth"] not in ("account", "custom", "none"):
+            raise ValidationError("Вход на сервер отправки: account, custom или none.")
+    if "save_sent" in vals:
+        vals["save_sent"] = vals["save_sent"] or ""
+        if vals["save_sent"] not in ("", "auto", "always", "never"):
+            raise ValidationError("Копия в «Отправленные»: auto, always или never.")
+    if "smtp_username" in vals:
+        vals["smtp_username"] = _one_line(str(vals["smtp_username"] or ""), 300)
+    if "aliases" in vals:
+        aliases = vals["aliases"]
+        if isinstance(aliases, (list, tuple)):
+            aliases = ",".join(str(a) for a in aliases)
+        aliases = [a.strip() for a in re.split(r"[\s,;]+", str(aliases or "")) if a.strip()]
+        for a in aliases:
+            if not _EMAIL_RE.fullmatch(a):
+                raise ValidationError(f"Псевдоним «{a}» — не адрес электронной почты.")
+        if len(aliases) > 20:
+            raise ValidationError("Псевдонимов — не больше 20.")
+        vals["aliases"] = ", ".join(dict.fromkeys(aliases))
+    return vals
 
 
 def _one_line(value: str, limit: int) -> str:

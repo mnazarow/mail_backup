@@ -14,8 +14,9 @@ gzip; если включено шифрование копии, снимок д
 
 База на PostgreSQL (1.24.0): снимок — выгрузка схемы службы программой ``pg_dump``
 (SQL, ``mailarchiver-….sql.gz[.enc]``), тоже согласованная на момент начала;
-восстанавливается командой ``mailarchiver restore-snapshot`` (нужен ``psql``). Перед ``psql`` выгрузка
-проверяется (:class:`_DumpGuard`, 1.25.0): команды psql и операторы, которых pg_dump не пишет, — отказ.
+восстанавливается командой ``mailarchiver restore-snapshot``. С 1.27.2 выгрузку выполняет сама служба (psycopg,
+по одному оператору), а не ``psql``: команды ``psql`` не выполняются никогда. Перед выполнением выгрузка
+проверяется (:class:`_DumpGuard`, 1.25.0): операторы, которых pg_dump не пишет, — отказ.
 
 Подпись (1.26.0): рядом со снимком — ``….sig``: SHA-256 файла и HMAC от неё ключом, производным от
 secret.key (:func:`write_signature`). ``restore-snapshot`` проверяет подпись до разворачивания: подложенный в
@@ -61,9 +62,18 @@ def snapshot_dir(cfg) -> str:
     return os.path.join(cfg.data_dir, SNAP_DIRNAME)
 
 
+#: Насколько дата в имени файла может опережать часы сервера (1.27.2). Дальше — файл «из будущего»: часы сервера
+#: когда-то убегали вперёд или файл пришёл извне (``replica-pull``). Такой файл не считается самым свежим (иначе
+#: снимки перестали бы сниматься до его даты) и при обрезке удаляется первым.
+FUTURE_SKEW_S = 3600
+_FUTURE_WARNED: set = set()
+
+
 def list_snapshots(cfg) -> List[Dict]:
-    """Снимки, самые свежие первыми: имя, путь, размер, время (UTC), зашифрован ли."""
+    """Снимки, самые свежие первыми: имя, путь, размер, время (UTC), зашифрован ли, подписан ли. Снимки с датой
+    «из будущего» (``future``) — в конце списка, как самые старые (1.27.2)."""
     folder = snapshot_dir(cfg)
+    now = datetime.now(timezone.utc)
     out = []
     try:
         names = os.listdir(folder)
@@ -78,10 +88,15 @@ def list_snapshots(cfg) -> List[Dict]:
             size = os.path.getsize(path)
         except OSError:
             continue
-        created = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        try:
+            created = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:                  # 20261399T… — не дата
+            continue
+        future = (created - now).total_seconds() > FUTURE_SKEW_S
         out.append({"name": name, "path": path, "size": size, "created_at": created.isoformat(),
                     "encrypted": bool(match.group(4)), "signed": os.path.exists(path + SIG_SUFFIX),
-                    "kind": "postgresql" if match.group(3) == "sql" else "sqlite", "_order": (match.group(1), int(match.group(2) or 0))})
+                    "kind": "postgresql" if match.group(3) == "sql" else "sqlite", "future": future,
+                    "_order": (not future, match.group(1), int(match.group(2) or 0))})
     out.sort(key=lambda item: item["_order"], reverse=True)
     for item in out:
         del item["_order"]
@@ -89,8 +104,14 @@ def list_snapshots(cfg) -> List[Dict]:
 
 
 def newest_age_s(cfg) -> Optional[float]:
+    """Возраст самого свежего снимка, с; None — снимков нет (снимки «из будущего» не в счёт, 1.27.2)."""
     snaps = list_snapshots(cfg)
-    if not snaps:
+    for snap in snaps:
+        if snap["future"] and snap["name"] not in _FUTURE_WARNED:
+            _FUTURE_WARNED.add(snap["name"])
+            log.warning("Снимок базы %s датирован будущим (часы сервера убегали вперёд или файл положен извне) — "
+                        "свежим не считается и при обрезке удаляется первым.", snap["name"])
+    if not snaps or snaps[0]["future"]:
         return None
     created = datetime.fromisoformat(snaps[0]["created_at"])
     return (datetime.now(timezone.utc) - created).total_seconds()
@@ -169,9 +190,10 @@ def write_signature(box, path: str, sig_path: Optional[str] = None) -> str:
     return sig_path
 
 
-def verify_signature(box, path: str) -> Dict:
-    """Проверить подпись снимка: ``{"status": ok | missing | no_key | other_key | bad, "message": …}``."""
-    sig_path = path + SIG_SUFFIX
+def verify_signature(box, path: str, sig_path: Optional[str] = None) -> Dict:
+    """Проверить подпись снимка: ``{"status": ok | missing | no_key | other_key | bad, "message": …}``.
+    ``sig_path`` — файл подписи, если снимок проверяется в копии (по умолчанию — рядом со снимком)."""
+    sig_path = sig_path or path + SIG_SUFFIX
     if not os.path.exists(sig_path):
         return {"status": "missing", "message": "Подписи снимка (.sig) нет — снимок сделан до 1.26.0 или подпись "
                                                 "не скопирована."}
@@ -205,10 +227,10 @@ def _clean_leftovers(folder: str) -> None:
 
 
 def pg_tool(name: str) -> str:
-    """Путь к ``pg_dump``/``psql`` или понятная ошибка."""
+    """Путь к ``pg_dump`` или понятная ошибка (разворачивает снимок с 1.27.2 сама служба, без ``psql``)."""
     found = shutil.which(name)
     if not found:
-        raise StorageError(f"Не найдена программа {name}: без неё снимок базы PostgreSQL не снять и не развернуть.",
+        raise StorageError(f"Не найдена программа {name}: без неё снимок базы PostgreSQL не снять.",
                            hint="Установите клиент PostgreSQL той же или более новой версии, что и сервер базы "
                                 "(Debian/Ubuntu: apt install postgresql-client-16).")
     return found
@@ -428,14 +450,34 @@ def restore_snapshot(snapshot_path: str, dest_db: str, cipher=None, *, keep_as: 
                 pass
 
 
+def _ident_char(ch: str) -> bool:
+    """Символ, который у лексера PostgreSQL продолжает слово: латиница, цифры, ``_``, ``$`` и любые байты
+    выше ASCII (scan.l: ``ident_cont``)."""
+    return bool(ch) and (not ch.isascii() or ch.isalnum() or ch in "_$")
+
+
+#: Кодировки клиента, допустимые в выгрузке. Служба работает только с базой в UTF-8 (так создаёт базы и учебное
+#: разворачивание); клиентские кодировки SJIS, BIG5, GBK, UHC, GB18030 прятали бы «\» и кавычки во втором байте
+#: символа (1.27.2).
+_DUMP_ENCODINGS = ("utf8", "unicode")
+
+
 class _DumpGuard:
-    r"""Проверка выгрузки перед ``psql`` (1.25.0): ``psql`` выполняет не только SQL, но и свои команды
-    (``\! команда`` — команда оболочки), а снимок мог подменить тот, кто может писать в копию вне сервера.
+    r"""Разбор и проверка выгрузки PostgreSQL перед разворачиванием (1.25.0; с 1.27.2 — без ``psql``).
+
+    Выгрузка не отдаётся ``psql``: тот выполняет и свои команды (``\! команда`` — команда оболочки), а повторить
+    его разбор точно нельзя — в 1.25.0–1.27.1 проверку обходили смена кодировки клиента и запись ``a$E'…'``.
+    Теперь выгрузка выполняется самой службой через psycopg: :meth:`feed` режет её на операторы, каждый
+    уходит на сервер отдельно расширенным протоколом (сервер выполнит ровно один оператор — «склеить» в него
+    второй нельзя), данные ``COPY … FROM stdin`` — через ``cursor.copy()``. Метакоманд ``psql`` при этом нет
+    как класса.
 
     Пропускается только то, что пишет ``pg_dump`` для схемы службы: команды SET, создание и изменение таблиц,
-    индексов, функций на sql/plpgsql, триггеров, ``COPY … FROM stdin`` с данными, ``setval``. Обратная косая черта
-    вне строк и данных COPY — отказ (строки ``\restrict``/``\unrestrict`` новых pg_dump убираются: старый psql
-    их не знает). Строки и идентификаторы в кавычках, строки в долларах и комментарии разбираются как в psql.
+    индексов, функций на sql/plpgsql, триггеров, ``COPY … FROM stdin`` с данными, ``setval``. Обратная косая
+    черта вне строк и данных COPY — отказ (строки ``\restrict``/``\unrestrict`` новых pg_dump убираются).
+    Строки и идентификаторы в кавычках, E-строки, строки в долларах и комментарии разбираются как в лексере
+    PostgreSQL. Подложенная выгрузка всё равно может выполнить SQL (функции на plpgsql, триггеры) — от этого
+    защищают подпись и шифрование снимка, а не эта проверка.
     """
 
     _SET_OK = {"statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout", "transaction_timeout",
@@ -452,17 +494,21 @@ class _DumpGuard:
     _SET = re.compile(r"^SET\s+(\w+)\s*(?:=|TO)\s*(.+)$", re.I | re.S)
     _LANG = re.compile(r'\bLANGUAGE\s+"?(\w+)"?', re.I)
     _RESTRICT = re.compile(rb"^\\(?:un)?restrict [A-Za-z0-9]{1,128}\r?\n?$")
-    _DOLLAR = re.compile(r"\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$")
+    #: начало строки в долларах: ``$$`` или ``$тег$`` (тег — как в scan.l: буквы, в том числе не латинские, _)
+    _DOLLAR = re.compile(r"\$(?:[A-Za-z_\u0080-\U0010ffff][A-Za-z_0-9\u0080-\U0010ffff]*)?\$")
     MAX_STMT = 1 << 20
 
-    def __init__(self):
+    def __init__(self, record: bool = True):
+        self.record = record       # копить ли то, что выполнить (False — только проверка)
         self.copy = False
         self.copy_table = ""
         self.rows: Dict[str, int] = {}   # строк данных COPY по таблицам (для учебной проверки, 1.26.0)
         self.quote = None          # None | "'" | "e'" | '"' | "$тег$"
         self.block = 0             # вложенность /* */
-        self.raw: List[str] = []   # текст оператора целиком (для проверки SET и setval)
+        self.raw: List[str] = []   # текст оператора без комментариев (для проверки SET и setval)
         self.code: List[str] = []  # текст оператора без строк и комментариев
+        self.orig: List[str] = []  # текст оператора как в выгрузке (уходит на сервер)
+        self.events: List[tuple] = []
         self.size = 0
         self.line_no = 0
 
@@ -471,20 +517,34 @@ class _DumpGuard:
                            f"быть изменён.", hint="База не изменена. Восстанавливайте снимки только из своей "
                                                   "копии; зашифрованные снимки (.enc) подделать без ключа нельзя.")
 
-    def feed(self, line: bytes) -> bytes:
-        """Строка выгрузки → что передать psql (b'' — убрать строку)."""
+    def feed(self, line: bytes) -> None:
+        """Строка выгрузки. Что выполнить — :meth:`take`: ``("sql", оператор)``, ``("copy", COPY … FROM stdin)``,
+        ``("data", строка данных)``, ``("copy_end", None)``."""
         self.line_no += 1
         if self.copy:
             if line.rstrip(b"\r\n") == b"\\.":
                 self.copy = False
+                self._emit("copy_end", None)
             else:
                 self.rows[self.copy_table] = self.rows.get(self.copy_table, 0) + 1
-            return line
+                self._emit("data", line)
+            return
         if (self._RESTRICT.match(line) and self.quote is None and not self.block
                 and not "".join(self.code).strip()):
-            return b""
-        self._lex(line.decode("utf-8", "replace"))
-        return line
+            return
+        try:
+            text = line.decode("utf-8")
+        except UnicodeDecodeError:
+            self._fail("текст не в UTF-8")
+        self._lex(text)
+
+    def _emit(self, kind: str, payload) -> None:
+        if self.record:
+            self.events.append((kind, payload))
+
+    def take(self) -> List[tuple]:
+        out, self.events = self.events, []
+        return out
 
     def finish(self) -> None:
         if self.copy or self.quote or self.block or "".join(self.code).strip():
@@ -494,7 +554,8 @@ class _DumpGuard:
     def _end(self) -> None:
         code = re.sub(r"\s+", " ", "".join(self.code)).strip()
         raw = re.sub(r"\s+", " ", "".join(self.raw)).strip()
-        self.code, self.raw, self.size = [], [], 0
+        orig = "".join(self.orig)
+        self.code, self.raw, self.orig, self.size = [], [], [], 0
         if not code:
             return
         head = code.split(" ", 1)[0].upper()
@@ -503,12 +564,17 @@ class _DumpGuard:
             name = (m.group(1).lower() if m else "")
             if not m or name not in self._SET_OK:
                 self._fail(f"команда «{raw[:80]}»")
-            if name == "standard_conforming_strings" and m.group(2).strip().strip("'").lower() != "on":
+            value = m.group(2).strip().strip("'").strip().lower()
+            if name == "standard_conforming_strings" and value != "on":
                 self._fail("standard_conforming_strings — только on")
+            if name == "client_encoding" and value.replace("-", "").replace("_", "") not in _DUMP_ENCODINGS:
+                self._fail(f"кодировка клиента «{value[:40]}» — только UTF8")
+            self._emit("sql", orig)
             return
         if head == "SELECT":
             if not (self._SETVAL.match(raw) or self._SET_CONFIG.match(raw)):
                 self._fail(f"запрос «{raw[:80]}»")
+            self._emit("sql", orig)
             return
         if head == "COPY":
             if not self._COPY.match(code):
@@ -516,6 +582,8 @@ class _DumpGuard:
             name = re.match(r'^COPY\s+((?:"[^"]+"|\w+)(?:\.(?:"[^"]+"|\w+))?)', code).group(1)
             self.copy_table = name.split(".")[-1].strip('"')
             self.copy = True
+            # на сервер — ровно проверенный текст (без строк и комментариев): COPY в простом протоколе
+            self._emit("copy", code)
             return
         if not self._STMT_OK.match(code):
             self._fail(f"оператор «{code[:80]}»")
@@ -523,6 +591,7 @@ class _DumpGuard:
             lang = self._LANG.search(code)
             if not lang or lang.group(1).lower() not in ("sql", "plpgsql"):
                 self._fail("функция не на sql/plpgsql")
+        self._emit("sql", orig)
 
     def _add(self, raw: str, code: Optional[str] = None) -> None:
         """В текст оператора: ``raw`` — как есть, ``code`` — в текст без строк (по умолчанию то же)."""
@@ -532,8 +601,17 @@ class _DumpGuard:
         self.raw.append(raw)
         self.code.append(raw if code is None else code)
 
+    def _tail(self, k: int) -> str:
+        """Последние ``k`` знаков текста оператора без строк и комментариев (строка в нём — ``''``)."""
+        out = ""
+        for piece in reversed(self.code):
+            out = piece + out
+            if len(out) >= k:
+                break
+        return out[-k:]
+
     def _lex(self, text: str) -> None:
-        i, n = 0, len(text)
+        i, n, seg = 0, len(text), 0
         while i < n:
             c = text[i]
             q = self.quote
@@ -541,6 +619,8 @@ class _DumpGuard:
                 if text.startswith("*/", i):
                     self.block -= 1
                     i += 2
+                    if not self.block:
+                        self._add(" ")                  # комментарий разделяет слова, как пробел
                 elif text.startswith("/*", i):
                     self.block += 1
                     i += 2
@@ -562,14 +642,16 @@ class _DumpGuard:
                 i += 1
                 continue
             if text.startswith("--", i):
+                self._add(" ")
                 break                                   # комментарий до конца строки
             if text.startswith("/*", i):
                 self.block = 1
                 i += 2
                 continue
             if c == "'":
-                tail = "".join(self.code[-3:])[-2:]
-                e_string = tail[-1:] in ("E", "e") and not (tail[:-1].isalnum() or tail[:-1] == "_")
+                # E-строка — только если E начинает слово: «a$E'…'» для PostgreSQL — слово a$E и обычная строка
+                tail = self._tail(2)
+                e_string = tail[-1:] in ("E", "e") and not _ident_char(tail[-2:-1])
                 self.quote = "e'" if e_string else "'"
                 self._add(c, "''")
                 i += 1
@@ -581,16 +663,17 @@ class _DumpGuard:
                 continue
             if c == "$":
                 m = self._DOLLAR.match(text, i)
-                prev = text[i - 1] if i else " "
-                if m and not (prev.isalnum() or prev == "_"):
+                if m and not _ident_char(self._tail(1)):
                     self.quote = m.group(0)
                     self._add(m.group(0), " $$ ")
                     i = m.end()
                     continue
             if c == "\\":
-                self._fail("команда psql (обратная косая черта вне строки)")
+                self._fail("обратная косая черта вне строки (команды psql в выгрузке не бывает)")
             if c == ";":
                 rest = text[i + 1:]
+                self.orig.append(text[seg:i + 1])
+                seg = i + 1
                 self._end()
                 if self.copy and rest.strip():
                     self._fail("после COPY … FROM stdin на той же строке что-то есть")
@@ -598,22 +681,28 @@ class _DumpGuard:
                 continue
             self._add(c)
             i += 1
+        self.orig.append(text[seg:])
+
+
+def _open_dump(snapshot_path: str, raw, cipher):
+    """Поток выгрузки (с расшифровкой ``.enc``) → (поток, читатель шифра или None)."""
+    if snapshot_path.endswith(".enc"):
+        if cipher is None:
+            raise StorageError("Снимок зашифрован, а ключ шифрования не загружен.",
+                               hint="Укажите файл ключа (--key) — тот, которым шифровался архив.")
+        reader = cipher.open_reader(raw)
+        return reader, reader
+    return raw, None
 
 
 def check_pg_snapshot(snapshot_path: str, cipher=None) -> Dict[str, int]:
-    """Прочитать выгрузку PostgreSQL целиком, как перед ``psql``, но никуда не разворачивая (учебная проверка,
-    1.26.0): расшифровка, распаковка, проверка :class:`_DumpGuard`, последняя строка pg_dump. → строк данных по
-    таблицам. Ошибка — :class:`StorageError`."""
-    guard = _DumpGuard()
+    """Прочитать выгрузку PostgreSQL целиком той же проверкой, что перед разворачиванием, но никуда не
+    разворачивая (учебная проверка, 1.26.0): расшифровка, распаковка, проверка :class:`_DumpGuard`, последняя
+    строка pg_dump. → строк данных по таблицам. Ошибка — :class:`StorageError`."""
+    guard = _DumpGuard(record=False)
     tail = b""
     with open(snapshot_path, "rb") as raw:
-        stream = raw
-        reader = None
-        if snapshot_path.endswith(".enc"):
-            if cipher is None:
-                raise StorageError("Снимок зашифрован, а ключ шифрования не загружен.")
-            reader = cipher.open_reader(raw)
-            stream = reader
+        stream, reader = _open_dump(snapshot_path, raw, cipher)
         try:
             with gzip.GzipFile(fileobj=stream, mode="rb") as gz:
                 for line in gz:
@@ -632,8 +721,8 @@ def check_pg_snapshot(snapshot_path: str, cipher=None) -> Dict[str, int]:
 
 def trial_pg_restore(url: str, snapshot_path: str, cipher=None) -> Dict:
     """Учебное разворачивание выгрузки (1.27.0): во временную базу на том же сервере PostgreSQL — так же, как
-    ``restore-snapshot`` (``psql``, проверка выгрузки), — подсчёт ящиков и писем, затем база удаляется.
-    → ``{"accounts", "messages", "database"}`` или ``{"skipped": причина}`` (нет права CREATEDB)."""
+    ``restore-snapshot`` (проверка выгрузки, выполнение службой), — подсчёт ящиков и писем, затем база
+    удаляется. → ``{"accounts", "messages", "database"}`` или ``{"skipped": причина}`` (нет права CREATEDB)."""
     import urllib.parse
     import uuid
 
@@ -674,18 +763,56 @@ def trial_pg_restore(url: str, snapshot_path: str, cipher=None) -> Dict:
                         tmp, exc, tmp)
 
 
+def _quiet_rollback(conn) -> None:
+    try:
+        conn.rollback()
+    except Exception as exc:  # noqa: BLE001 - соединение уже оборвано: сервер откатит сам
+        log.debug("Откат разворачивания снимка: %s", exc)
+
+
+def _run_dump(cur, lines, guard: "_DumpGuard", state: Dict) -> None:
+    """Выполнить выгрузку оператор за оператором на курсоре ``cur`` (транзакция уже открыта).
+
+    Оператор уходит расширенным протоколом (``binary=True`` → PQsendQueryParams): сервер выполнит ровно
+    один оператор, даже если наш разбор и разбор сервера в чём-то разошлись. ``COPY`` — проверенным текстом
+    без строк и комментариев, данные — :meth:`psycopg.Cursor.copy`."""
+    for line in lines:
+        state["total"] += len(line)
+        state["tail"] = (state["tail"] + line)[-4096:]
+        guard.feed(line)
+        for kind, payload in guard.take():
+            if kind == "sql":
+                cur.execute(payload, binary=True)
+            elif kind == "copy":
+                with cur.copy(payload) as copy:
+                    for data in lines:
+                        state["total"] += len(data)
+                        state["tail"] = (state["tail"] + data)[-4096:]
+                        guard.feed(data)
+                        events = guard.take()
+                        if events and events[0][0] == "copy_end":
+                            break
+                        for _kind, row in events:
+                            copy.write(row)
+                    else:
+                        raise StorageError("Снимок оборван: выгрузка закончилась посреди данных COPY.",
+                                           hint="База не изменена.")
+
+
 def restore_pg_snapshot(snapshot_path: str, url: str, cipher=None, *, keep_as: Optional[str] = None) -> int:
     """Развернуть выгрузку PostgreSQL (``….sql.gz[.enc]``) в схему службы из адреса ``url``.
 
-    Всё — одной транзакцией ``psql``, вместе с тем, что делается с прежней схемой службы: она
-    переименовывается в ``keep_as`` (если в ней есть таблицы — без ``keep_as`` отказ) или удаляется (пустая).
-    Ошибка, оборванная или подозрительная выгрузка (см. :class:`_DumpGuard`) — ничего не меняется, прежняя
-    схема на месте под своим именем (1.25.0). Снимок другой схемы разворачивается под именем схемы службы.
+    Всё — одной транзакцией, вместе с тем, что делается с прежней схемой службы: она переименовывается в
+    ``keep_as`` (если в ней есть таблицы — без ``keep_as`` отказ) или удаляется (пустая). Ошибка, оборванная или
+    подозрительная выгрузка (см. :class:`_DumpGuard`) — ничего не меняется, прежняя схема на месте под своим
+    именем (1.25.0). Снимок другой схемы разворачивается под именем схемы службы. С 1.27.2 выгрузку выполняет
+    сама служба (psycopg), а не ``psql``: команды ``psql``, в том числе команды оболочки, не выполняются никогда.
     Возвращает размер выгрузки (байт)."""
+    import psycopg
+
     from .. import pgcompat
     if not os.path.isfile(snapshot_path):
         raise StorageError(f"Файл снимка не найден: {snapshot_path}")
-    psql = pg_tool("psql")
     conninfo, schema = pgcompat.split_url(url)
     engine = pgcompat.Engine(url, 2)
     try:
@@ -699,24 +826,16 @@ def restore_pg_snapshot(snapshot_path: str, url: str, cipher=None, *, keep_as: O
         raise StorageError(f"В схеме «{schema}» уже есть база службы.", hint="База не изменена.")
     if keep_as and not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", keep_as):
         raise StorageError(f"Недопустимое имя схемы: {keep_as}")
-    dbname, env = pgcompat.libpq_env(conninfo)
-    total = 0
     guard = _DumpGuard()
-    refused: Optional[StorageError] = None
+    state: Dict = {"total": 0, "tail": b""}
     with open(snapshot_path, "rb") as raw:
-        stream = raw
-        reader = None
-        if snapshot_path.endswith(".enc"):
-            if cipher is None:
-                raise StorageError("Снимок зашифрован, а ключ шифрования не загружен.",
-                                   hint="Укажите файл ключа (--key) — тот, которым шифровался архив.")
-            reader = cipher.open_reader(raw)
-            stream = reader
+        stream, reader = _open_dump(snapshot_path, raw, cipher)
         try:
-            with gzip.GzipFile(fileobj=stream, mode="rb") as gz, tempfile.TemporaryFile() as err:
+            with gzip.GzipFile(fileobj=stream, mode="rb") as gz:
+                lines = iter(gz)
                 head: List[bytes] = []
                 source, seen = "", 0
-                for line in gz:                         # схема выгрузки — в первых строках
+                for line in lines:                      # схема выгрузки — в первых строках
                     head.append(line)
                     seen += len(line)
                     found = re.match(rb'CREATE SCHEMA "([a-z_][a-z0-9_]{0,62})";', line)
@@ -727,52 +846,39 @@ def restore_pg_snapshot(snapshot_path: str, url: str, cipher=None, *, keep_as: O
                         break
                 if not source:
                     raise StorageError("Это не снимок базы службы: в выгрузке нет схемы.", hint="База не изменена.")
-                proc = subprocess.Popen([psql, "--quiet", "--no-psqlrc", "--single-transaction", "-v", "ON_ERROR_STOP=1",
-                                         f"--dbname={dbname}"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                        stderr=err, env=env)
-                tail = b""
                 try:
-                    prelude = "SET standard_conforming_strings = on;\n"
-                    if tables:
-                        prelude += f'ALTER SCHEMA "{schema}" RENAME TO "{keep_as}";\n'
-                    else:
-                        prelude += f'DROP SCHEMA IF EXISTS "{schema}" CASCADE;\n'
-                    proc.stdin.write(prelude.encode())
-                    try:
-                        for line in itertools.chain(head, gz):
-                            total += len(line)
-                            tail = (tail + line)[-4096:]
-                            out = guard.feed(line)
-                            if out:
-                                proc.stdin.write(out)
+                    conn = psycopg.connect(conninfo, autocommit=False)
+                except psycopg.Error as exc:
+                    raise StorageError(f"Нет подключения к базе PostgreSQL: {exc}", hint="База не изменена.") from exc
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute("SET client_encoding = 'UTF8'")
+                        if tables:
+                            cur.execute(f'ALTER SCHEMA "{schema}" RENAME TO "{keep_as}"')
+                        else:
+                            cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                        _run_dump(cur, itertools.chain(head, lines), guard, state)
                         guard.finish()
-                    except StorageError as exc:
-                        refused = exc
-                        proc.kill()                     # транзакция не завершена — откат
-                        try:
-                            proc.stdin.close()
-                        except OSError:
-                            pass
-                    if refused is None:
-                        if _PG_DUMP_END not in tail:
-                            proc.stdin.write(b"\nSELECT 'dump is truncated'::int;\n")   # ошибка → откат
-                        elif source != schema:
-                            proc.stdin.write(f'\nALTER SCHEMA "{source}" RENAME TO "{schema}";\n'.encode())
-                        proc.stdin.close()
-                except BrokenPipeError:
-                    pass
-                code = proc.wait()
-                err.seek(0)
-                message = err.read().decode("utf-8", "replace").strip()
+                        if _PG_DUMP_END not in state["tail"]:
+                            raise StorageError("Снимок оборван (нет последней строки pg_dump).",
+                                               hint="База не изменена.")
+                        if source != schema:
+                            cur.execute(f'ALTER SCHEMA "{source}" RENAME TO "{schema}"')
+                    conn.commit()
+                except psycopg.Error as exc:
+                    _quiet_rollback(conn)
+                    raise StorageError(f"Сервер базы не принял выгрузку (строка {guard.line_no}): "
+                                       f"{str(exc).strip()[-500:]}",
+                                       hint="База не изменена (всё в одной транзакции). Если схема с именем из "
+                                            "снимка уже есть в базе — переименуйте или удалите её.") from exc
+                except BaseException:
+                    _quiet_rollback(conn)
+                    raise
+                finally:
+                    conn.close()
+        except (OSError, EOFError, gzip.BadGzipFile) as exc:
+            raise StorageError(f"Снимок не читается: {exc}", hint="База не изменена.") from exc
         finally:
             if reader is not None:
                 reader.close()
-    if refused is not None:
-        raise refused
-    if _PG_DUMP_END not in tail and (code == 0 or "dump is truncated" in message):
-        raise StorageError("Снимок оборван (нет последней строки pg_dump).", hint="База не изменена.")
-    if code != 0:
-        raise StorageError(f"psql завершился с ошибкой ({code}): {message[-500:]}",
-                           hint="База не изменена (всё в одной транзакции). Если схема с именем из снимка уже "
-                                "есть в базе — переименуйте или удалите её.")
-    return total
+    return state["total"]

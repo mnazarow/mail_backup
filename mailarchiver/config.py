@@ -717,8 +717,8 @@ def coerce_setting(full_key: str, value):
         parse_work_hours(out, strict=True)
     if full_key == "storage.encryption_key_file" and out and not os.path.isabs(out):
         raise ValueError("Путь к файлу ключа должен быть абсолютным (например /etc/mailarchiver/storage.key).")
-    if full_key == "settings_backup.password" and out and len(out) < 10:
-        raise ValueError("Пароль копий настроек — не короче 10 символов.")
+    if full_key == "settings_backup.password" and out and len(out) < 12:
+        raise ValueError("Пароль копий настроек — не короче 12 символов.")
     if full_key == "server.public_url" and out and not out.lower().startswith(("http://", "https://")):
         raise ValueError("Внешний URL должен начинаться с http:// или https://.")
     if full_key in ("replica.dir_path", "replica.ssh_key_file") and out and not os.path.isabs(out):
