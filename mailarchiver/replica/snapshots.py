@@ -38,7 +38,9 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from ..errors import StorageError
@@ -69,7 +71,7 @@ FUTURE_SKEW_S = 3600
 _FUTURE_WARNED: set = set()
 
 
-def list_snapshots(cfg) -> List[Dict]:
+def list_snapshots(cfg, *, strict: bool = False) -> List[Dict]:
     """Снимки, самые свежие первыми: имя, путь, размер, время (UTC), зашифрован ли, подписан ли. Снимки с датой
     «из будущего» (``future``) — в конце списка, как самые старые (1.27.2)."""
     folder = snapshot_dir(cfg)
@@ -87,6 +89,8 @@ def list_snapshots(cfg) -> List[Dict]:
         try:
             size = os.path.getsize(path)
         except OSError:
+            if strict:
+                raise
             continue
         try:
             created = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
@@ -269,6 +273,15 @@ def _pg_dump(svc, gz_path: str) -> None:
                            hint="Повторите снимок; если ошибка повторяется — проверьте журнал сервера базы.")
 
 
+def snapshot_cipher(svc):
+    """Не подменять требуемое шифрование открытым снимком при недоступном ключе."""
+    cipher = svc.store.cipher if svc.store.encrypt else None
+    if svc.store.encryption_blocked or (svc.rt("storage", "encrypt") and cipher is None):
+        raise StorageError(svc.store.encryption_blocked or "Ключ шифрования снимка недоступен.",
+                           hint="Восстановите ключ и повторите снимок. Прежние снимки сохранены.")
+    return cipher
+
+
 def make_snapshot(svc, *, keep: Optional[int] = None) -> Dict:
     """Снять снимок базы. Возвращает описание снимка.
 
@@ -281,7 +294,13 @@ def make_snapshot(svc, *, keep: Optional[int] = None) -> Dict:
     folder = ensure_dir(snapshot_dir(cfg), 0o700)
     pg = bool(getattr(svc.db, "is_pg", False))
     with _LOCK:
+        cipher = snapshot_cipher(svc)
         _clean_leftovers(folder)
+        if not pg:
+            try:
+                os.stat(cfg.db_path)
+            except OSError as exc:
+                raise StorageError(f"Исходная база недоступна: {exc}") from exc
         db_size = svc.db.size_bytes() if pg else 0
         for suffix in (() if pg else ("", "-wal")):
             try:
@@ -306,8 +325,7 @@ def make_snapshot(svc, *, keep: Optional[int] = None) -> Dict:
             if pg:
                 _pg_dump(svc, gz_tmp)
             else:
-                _sqlite_snapshot(cfg, raw_tmp, gz_tmp)
-            cipher = svc.store.cipher if svc.store.encrypt else None
+                _sqlite_snapshot(cfg, raw_tmp, gz_tmp, svc.db.get_meta("replica_marker_id"))
             if cipher is not None:
                 size = os.path.getsize(gz_tmp)
                 with open(gz_tmp, "rb") as fin, open(enc_tmp, "wb") as fout:
@@ -320,14 +338,15 @@ def make_snapshot(svc, *, keep: Optional[int] = None) -> Dict:
                 with open(gz_tmp, "rb") as fh:
                     os.fsync(fh.fileno())
                 final_tmp, final_name = gz_tmp, f"mailarchiver-{stamp}.{ext}.gz"
+            if cipher is not snapshot_cipher(svc):
+                raise StorageError("Режим шифрования изменился во время снятия снимка. Повторите операцию.")
+            # Смена режима шифрования или типа БД не должна обнулять порядковый
+            # номер внутри секунды. Иначе prune(keep=1) может стереть новый снимок.
+            used = [int(m.group(2) or 1) for m in map(_NAME_RE.match, os.listdir(folder))
+                    if m and m.group(1) == stamp]
+            if used:
+                final_name = final_name.replace(stamp, f"{stamp}-{max(used) + 1}", 1)
             final = os.path.join(folder, final_name)
-            counter = 1
-            while os.path.exists(final):
-                # Два снимка в одну секунду (кнопка нажата дважды) — не затираем прежний.
-                counter += 1
-                final_name = final_name.replace(stamp, f"{stamp}-{counter}", 1) if counter == 2 \
-                    else final_name.replace(f"{stamp}-{counter - 1}", f"{stamp}-{counter}", 1)
-                final = os.path.join(folder, final_name)
             box = getattr(svc.db, "secret", None)
             if box is not None and hasattr(box, "derive"):
                 # подпись — раньше снимка: снимка без подписи в каталоге не бывает
@@ -357,22 +376,32 @@ def make_snapshot(svc, *, keep: Optional[int] = None) -> Dict:
         return info
 
 
-def _sqlite_snapshot(cfg, raw_tmp: str, gz_tmp: str) -> None:
+def _read_sqlite(path: str, *, immutable: bool = False):
+    # immutable применимо только к закрытой копии. Основную БД обязательно читать с WAL.
+    uri = Path(path).resolve().as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
+    return sqlite3.connect(uri, uri=True, timeout=60)
+
+
+def _check_sqlite(db, marker: Optional[str] = None) -> None:
+    verdict = db.execute("PRAGMA quick_check").fetchone()
+    if not verdict or verdict[0] != "ok":
+        raise StorageError(f"Проверка целостности снимка базы нашла повреждения: {str(verdict)[:300]}")
+    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"accounts", "messages", "meta"}.issubset(tables):
+        raise StorageError("Снимок не содержит обязательных таблиц MailArchiver.")
+    if marker and db.execute("SELECT value FROM meta WHERE key='replica_marker_id'").fetchone() != (marker,):
+        raise StorageError("Идентификатор архива в снимке не совпадает с действующим.")
+
+
+def _sqlite_snapshot(cfg, raw_tmp: str, gz_tmp: str, marker: Optional[str] = None) -> None:
     """Копия файла SQLite через backup API, проверка, gzip."""
-    src = sqlite3.connect(cfg.db_path, timeout=60)
-    dst = sqlite3.connect(raw_tmp)
     try:
-        src.backup(dst)                     # одним шагом: согласованная копия на момент начала
-        check = dst.execute("PRAGMA quick_check").fetchone()
-        verdict = str(check[0]) if check else "?"
-    finally:
-        dst.close()
-        src.close()
-    if verdict.lower() != "ok":
-        raise StorageError(
-            f"Проверка целостности снимка базы нашла повреждения: {verdict[:300]}",
-            hint="База данных службы повреждена. Остановите службу и проверьте её: "
-                 "sqlite3 mailarchiver.db 'PRAGMA integrity_check'. Прежние снимки не удалены.")
+        with closing(_read_sqlite(cfg.db_path)) as src, closing(sqlite3.connect(raw_tmp)) as dst:
+            src.backup(dst)
+            _check_sqlite(dst, marker)
+    except sqlite3.Error as exc:
+        raise StorageError(f"Не удалось прочитать базу для снимка: {exc}",
+                           hint="Проверьте путь и целостность базы. Прежние снимки не удалены.") from exc
     with open(raw_tmp, "rb") as fin, gzip.open(gz_tmp, "wb", compresslevel=6) as fout:
         shutil.copyfileobj(fin, fout, _COPY_CHUNK)
     os.unlink(raw_tmp)
@@ -380,9 +409,13 @@ def _sqlite_snapshot(cfg, raw_tmp: str, gz_tmp: str) -> None:
 
 def ensure_fresh(svc, max_age_s: float) -> Optional[Dict]:
     """Снять снимок, если самый свежий старше ``max_age_s`` (или снимков нет)."""
+    encrypted = snapshot_cipher(svc) is not None
+    kind = "postgresql" if svc.db.is_pg else "sqlite"
     age = newest_age_s(svc.cfg)
     if age is not None and age < max_age_s:
-        return None
+        snaps = list_snapshots(svc.cfg, strict=True)
+        if snaps and snaps[0]["encrypted"] == encrypted and snaps[0]["kind"] == kind and snaps[0]["signed"]:
+            return None
     return make_snapshot(svc)
 
 
@@ -397,6 +430,73 @@ def maybe_daily_snapshot(svc) -> Optional[Dict]:
     return ensure_fresh(svc, 23 * 3600)
 
 
+def _publish_sqlite(tmp: str, dest: str, keep_as: Optional[str]) -> None:
+    """Публикация при остановленной службе. Старый файл остаётся на месте до атомарной замены."""
+    backup = keep_as or tmp + ".previous"
+    suffixes = ("", "-wal", "-shm", "-journal")
+    def present(path):
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return False
+        return True
+
+    if any(present(backup + suffix) for suffix in suffixes):
+        raise StorageError(f"Резервная база {backup} уже существует. Укажите другое имя.")
+    moved = []
+    published = False
+    try:
+        if present(dest):
+            # Для отката после повторного открытия достаточно второй ссылки на прежний файл.
+            try:
+                os.link(dest, backup)
+            except OSError:
+                # Например, на сетевом диске нет поддержки жёстких ссылок.
+                with open(dest, "rb") as src, open(backup, "xb") as out:
+                    moved.append("")
+                    os.chmod(backup, 0o600)
+                    shutil.copyfileobj(src, out, _COPY_CHUNK)
+                    out.flush()
+                    os.fsync(out.fileno())
+            else:
+                moved.append("")
+        for suffix in suffixes[1:]:
+            try:
+                os.replace(dest + suffix, backup + suffix)
+            except FileNotFoundError:
+                continue
+            moved.append(suffix)
+        os.replace(tmp, dest)
+        published = True
+        with closing(_read_sqlite(dest, immutable=True)) as db:
+            _check_sqlite(db)
+    except BaseException as exc:
+        failures = []
+        if published and "" not in moved:
+            try:
+                os.unlink(dest)
+            except OSError as error:
+                failures.append(str(error))
+        for suffix in reversed(moved):
+            try:
+                if suffix == "" and not published:
+                    os.unlink(backup)
+                else:
+                    os.replace(backup + suffix, dest + suffix)
+            except OSError as error:
+                failures.append(str(error))
+        if failures:
+            raise StorageError(f"Не удалось полностью вернуть рабочую базу: {', '.join(failures)}",
+                               hint=f"Не запускайте службу. Проверьте файлы {dest} и {backup}.") from exc
+        raise
+    if not keep_as:
+        for suffix in moved:
+            try:
+                os.unlink(backup + suffix)
+            except OSError as exc:
+                log.warning("Не удалось удалить временную копию %s: %s", backup + suffix, exc)
+
+
 def restore_snapshot(snapshot_path: str, dest_db: str, cipher=None, *, keep_as: Optional[str] = None) -> int:
     """Развернуть снимок в файл базы ``dest_db`` (через временный файл).
 
@@ -407,43 +507,30 @@ def restore_snapshot(snapshot_path: str, dest_db: str, cipher=None, *, keep_as: 
     """
     if not os.path.isfile(snapshot_path):
         raise StorageError(f"Файл снимка не найден: {snapshot_path}")
-    tmp = dest_db + ".restore-tmp"
+    tmp = None
     try:
-        with open(snapshot_path, "rb") as raw:
-            stream = raw
-            reader = None
-            if snapshot_path.endswith(".enc"):
-                if cipher is None:
-                    raise StorageError("Снимок зашифрован, а ключ шифрования не загружен.",
-                                       hint="Укажите файл ключа (--key) — тот, которым шифровался архив.")
-                reader = cipher.open_reader(raw)
-                stream = reader
+        with open(snapshot_path, "rb") as raw, tempfile.NamedTemporaryFile(
+            prefix=".restore-", dir=os.path.dirname(dest_db) or ".", delete=False
+        ) as out:
+            tmp = out.name
+            stream, reader = _open_dump(snapshot_path, raw, cipher)
             try:
-                with gzip.GzipFile(fileobj=stream, mode="rb") as gz, open(tmp, "wb") as out:
+                with gzip.GzipFile(fileobj=stream, mode="rb") as gz:
                     shutil.copyfileobj(gz, out, _COPY_CHUNK)
             finally:
                 if reader is not None:
                     reader.close()
-        conn = sqlite3.connect(tmp)
-        try:
-            verdict = conn.execute("PRAGMA quick_check").fetchone()[0]
-        finally:
-            conn.close()
-        if str(verdict).lower() != "ok":
-            raise StorageError(f"Снимок повреждён: {verdict}")
-        for suffix in ("", "-wal", "-shm"):
-            if os.path.exists(dest_db + suffix):
-                if keep_as:
-                    os.replace(dest_db + suffix, keep_as + suffix)
-                elif suffix:
-                    os.unlink(dest_db + suffix)
-        os.replace(tmp, dest_db)
-        os.chmod(dest_db, 0o600)
-        return os.path.getsize(dest_db)
+            out.flush()
+            os.fsync(out.fileno())
+            size = out.tell()
+        with closing(_read_sqlite(tmp, immutable=True)) as db:
+            _check_sqlite(db)
+        _publish_sqlite(tmp, dest_db, keep_as)
+        return size
     except (OSError, EOFError, gzip.BadGzipFile, sqlite3.DatabaseError) as exc:
-        raise StorageError(f"Снимок не читается: {exc}", hint="База не изменена.") from exc
+        raise StorageError(f"Не удалось развернуть снимок: {exc}", hint="База не изменена.") from exc
     finally:
-        if os.path.exists(tmp):
+        if tmp:
             try:
                 os.unlink(tmp)
             except OSError:
@@ -695,11 +782,13 @@ def _open_dump(snapshot_path: str, raw, cipher):
     return raw, None
 
 
-def check_pg_snapshot(snapshot_path: str, cipher=None) -> Dict[str, int]:
+def check_pg_snapshot(snapshot_path: str, cipher=None, *, on_message=None) -> Dict[str, int]:
     """Прочитать выгрузку PostgreSQL целиком той же проверкой, что перед разворачиванием, но никуда не
     разворачивая (учебная проверка, 1.26.0): расшифровка, распаковка, проверка :class:`_DumpGuard`, последняя
     строка pg_dump. → строк данных по таблицам. Ошибка — :class:`StorageError`."""
-    guard = _DumpGuard(record=False)
+    guard = _DumpGuard(record=on_message is not None)
+    escapes = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\"}
+    columns = None
     tail = b""
     with open(snapshot_path, "rb") as raw:
         stream, reader = _open_dump(snapshot_path, raw, cipher)
@@ -708,6 +797,22 @@ def check_pg_snapshot(snapshot_path: str, cipher=None) -> Dict[str, int]:
                 for line in gz:
                     tail = (tail + line)[-4096:]
                     guard.feed(line)
+                    if on_message is not None:
+                        for event, payload in guard.take():
+                            if guard.copy_table != "messages":
+                                continue
+                            if event == "copy":
+                                names = [name.strip().strip('"') for name in
+                                         payload.split("(", 1)[1].split(")", 1)[0].split(",")]
+                                columns = (names.index("account_id"), names.index("stored_path"), names.index("sha256"))
+                            elif event == "data":
+                                fields = payload.rstrip(b"\r\n").split(b"\t")
+                                account, path = fields[columns[0]], fields[columns[1]]
+                                if path not in (b"", b"\\N"):
+                                    # pg_dump в текстовом COPY экранирует управляющие символы и саму \.
+                                    rel = re.sub(r"\\(.)", lambda m: escapes[m[1]], path.decode("utf-8"))
+                                    digest = fields[columns[2]]
+                                    on_message(int(account), rel, "" if digest == b"\\N" else digest.decode("ascii"))
         except (OSError, EOFError, gzip.BadGzipFile) as exc:
             raise StorageError(f"Снимок не читается: {exc}") from exc
         finally:
@@ -716,7 +821,26 @@ def check_pg_snapshot(snapshot_path: str, cipher=None) -> Dict[str, int]:
     guard.finish()
     if _PG_DUMP_END not in tail:
         raise StorageError("Снимок оборван (нет последней строки pg_dump).")
+    if on_message is not None and columns is None:
+        raise StorageError("В выгрузке PostgreSQL нет индекса писем.")
     return dict(guard.rows)
+
+
+def visit_messages(svc, snap: Dict, on_message) -> None:
+    """Пути именно из подписанного снимка. Живой индекс после очистки уже мог измениться."""
+    cipher = svc.store.cipher
+    if snap["kind"] == "postgresql":
+        check_pg_snapshot(snap["path"], cipher, on_message=on_message)
+        return
+    folder = ensure_dir(svc.cfg.tmp_dir, 0o700)
+    with tempfile.TemporaryDirectory(prefix="replica-index-", dir=folder) as private:
+        name = os.path.join(private, "index.db")
+        restore_snapshot(snap["path"], name, cipher)
+        with closing(_read_sqlite(name, immutable=True)) as db:
+            for account, rel, digest in db.execute(
+                "SELECT account_id, stored_path, sha256 FROM messages WHERE stored_path<>'' ORDER BY id"
+            ):
+                on_message(account, rel, digest or "")
 
 
 def trial_pg_restore(url: str, snapshot_path: str, cipher=None) -> Dict:
@@ -814,6 +938,8 @@ def restore_pg_snapshot(snapshot_path: str, url: str, cipher=None, *, keep_as: O
     if not os.path.isfile(snapshot_path):
         raise StorageError(f"Файл снимка не найден: {snapshot_path}")
     conninfo, schema = pgcompat.split_url(url)
+    if schema in {"public", "information_schema"} or schema.startswith("pg_"):
+        raise StorageError("Укажите отдельную схему MailArchiver для переноса.")
     engine = pgcompat.Engine(url, 2)
     try:
         engine.pool()                       # функции и правило сравнения, которые нужны таблицам службы
@@ -856,7 +982,9 @@ def restore_pg_snapshot(snapshot_path: str, url: str, cipher=None, *, keep_as: O
                         if tables:
                             cur.execute(f'ALTER SCHEMA "{schema}" RENAME TO "{keep_as}"')
                         else:
-                            cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                            # Ноль таблиц не означает, что схема пуста. В ней могут быть
+                            # представления, функции и другие объекты чужого приложения.
+                            cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" RESTRICT')
                         _run_dump(cur, itertools.chain(head, lines), guard, state)
                         guard.finish()
                         if _PG_DUMP_END not in state["tail"]:

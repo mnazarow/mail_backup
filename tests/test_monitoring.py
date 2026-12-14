@@ -188,3 +188,73 @@ def test_quarantines_in_metrics_and_summary(services):
     reset_cache()
     _subject, body = weekly_summary(services)
     assert "Писем только в прежних копиях" not in body
+
+
+def test_full_backup_metrics_distinguish_old_success_partial_and_proof(services):
+    ids = _seed(services)
+    services.db.note_complete_backup(ids["ok"])
+    services.db.set_meta(f"backup_complete_at:{ids['never']}", _iso(1))
+    services.db.set_meta(f"backup_complete_v2_at:{ids['bad']}", _iso(-24))
+    services.db.set_meta("backup_complete_v2_at:broken", _iso(1))
+    run = services.db.start_run(ids["stale"], "backup", None)
+    services.db.finish_run(run, "partial")
+    reset_cache()
+    data = account_problems(services)
+    assert len(data["unconfirmed"]) == 4
+    assert [item["id"] for item in data["partial"]] == [ids["stale"]]
+    assert "mailarchiver_unconfirmed_backups 4" in render_prometheus(services, per_account=False)
+    assert "Неполная последняя копия" in weekly_summary(services)[1]
+
+
+def test_restore_drill_metrics_require_offsite_reading(services):
+    from mailarchiver.monitoring import restore_evidence
+    svc = services
+    assert restore_evidence(svc) == {}
+    timestamp = datetime.now(timezone.utc) - timedelta(hours=7)
+    result = {"duration_seconds": 5.5, "replica_trial": {
+        "checked": 12, "snapshot": f"mailarchiver-{timestamp:%Y%m%dT%H%M%SZ}-2.db.gz.enc",
+        "generation": "a" * 64}}
+    jid = svc.db.enqueue_job(models.JobType.RESTORE_DRILL, None, {}, 6, 1, "t")
+    svc.db.finish_job(jid, "success", result)
+    reset_cache()
+    text = render_prometheus(svc, per_account=False)
+    assert "mailarchiver_restore_drill_replica_checked 12" in text
+    assert "mailarchiver_restore_drill_duration_seconds 5.5" in text
+    assert f"mailarchiver_verified_replica_snapshot_timestamp_seconds {int(timestamp.timestamp())}" in text
+    assert "Проверен внешний снимок" in weekly_summary(svc)[1]
+    for status, report in [("partial", result), ("failed", result), ("success", {"checked": 10}),
+                           ("success", {"replica_trial": {"checked": 0}})]:
+        svc.db.finish_job(jid, status, report)
+        assert "verified_snapshot_at" not in restore_evidence(svc)
+    for malformed in ("[1]", "null", "not-json", '{"duration_seconds":"4"}'):
+        svc.db.execute("UPDATE jobs SET result=? WHERE id=?", (malformed, jid))
+        assert "duration_seconds" not in restore_evidence(svc)
+
+
+def test_dashboard_reports_invalid_replica_metadata(services):
+    from mailarchiver.web.api_state import _replica_alert
+    svc = services
+    svc.set_rt("replica", "enabled", True)
+    for raw in ("", "broken", "[]", '["unexpected"]', '{"status":"success"}'):
+        svc.db.set_meta("replica_last_run", raw)
+        svc.db.set_meta("replica_last_ok", "2020-01-01T15:00:00")
+        assert _replica_alert(svc)
+        render_prometheus(svc)
+    svc.db.set_meta("replica_last_ok", _iso(-24))
+    assert _replica_alert(svc)
+
+
+def test_monitoring_cache_is_scoped_to_archive(services, tmp_path, monkeypatch):
+    from mailarchiver.config import load_config
+    from mailarchiver.service import Services
+    reset_cache()
+    _seed(services)
+    assert account_problems(services)["total"] == 6
+    monkeypatch.setenv("MAILARCHIVER_DATA", str(tmp_path / "other"))
+    second = Services(load_config())
+    try:
+        second.setup()
+        assert account_problems(second)["total"] == 0
+        assert account_problems(services)["total"] == 6
+    finally:
+        second.db.close_all()

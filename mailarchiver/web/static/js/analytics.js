@@ -299,6 +299,7 @@ function renderDedup(body, r, st, redraws){
   const s=r.savings, a=r.attachments, cov=r.coverage;
   const kpi=(l,v,sub,ac)=>`<div class="kpi ${ac?'accent':''}"><div class="k-label">${l}</div><div class="k-value">${v}</div><div class="k-sub">${sub||''}</div></div>`;
   const notes=[];
+  if(cov.errors) notes.push(t('Не прочитано писем — {}. При обновлении служба попробует прочитать их снова.',fmtNum(cov.errors)));
   if(!cov.complete) notes.push(`⏳ Прочитано ${cov.percent}% писем (${fmtNum(cov.scanned)} из ${fmtNum(cov.total)}) — цифры вырастут, когда подсчёт дойдёт до конца.`);
   else if(st && st.pending>0) notes.push(`С момента отчёта в архив добавилось писем: ${fmtNum(st.pending)} — нажмите «Обновить», чтобы учесть их (прочитаются только новые).`);
   if(s.separate_store>s.bytes) notes.push(`Если хранить вложения отдельно от писем и без кодировки base64 (она увеличивает файлы примерно на треть), освободится до <b>${esc(s.separate_store_h)}</b> (${s.separate_store_percent}% архива).`);
@@ -459,7 +460,7 @@ function chartHeatRp(container, matrix, rowLabels, opts={}){
 }
 function rpBar(v, max, color){ const w=max? Math.max(2, Math.round(100*(v||0)/max)) : 0; return `<span class="rp-bar"><span style="width:${w}%;background:${color||'var(--primary)'}"></span></span>`; }
 
-async function viewReplies(c){
+async function viewReplies(c, refresh=false){
   c.innerHTML='';
   if(!RP.meta){ try{ RP.meta=await api('/replies/meta'); }catch(e){ toastErr(e); c.innerHTML='<div class="card"><div class="empty">Не удалось открыть раздел</div></div>'; return; } }
   const meta=RP.meta;
@@ -495,7 +496,7 @@ async function viewReplies(c){
   $('#rpInc',bar).onchange=e=>{ RP.incoming=e.target.value; reload(); };
   $('#rpSla',bar).onchange=e=>{ const v=parseFloat(String(e.target.value).replace(',','.')); if(!(v>=0.25&&v<=8760)){ toast('Срок ответа','От 0,25 до 8760 часов','warn'); return; } RP.sla=String(v); reload(); };
   $('#rpBiz',bar).onchange=e=>{ RP.slaBiz=e.target.checked?'true':'false'; reload(); };
-  $('#rpRefresh',bar).onclick=()=>{ RP.meta=null; reload(); };
+  $('#rpRefresh',bar).onclick=()=>{ RP.meta=null; viewReplies(c,true); };
   if(RP.period==='custom' && !RP.from && !RP.to){ c.appendChild(h('<div class="card"><div class="empty">Выберите даты периода.</div></div>')); return; }
 
   const statusBox=h('<div></div>'); c.appendChild(statusBox);
@@ -503,7 +504,7 @@ async function viewReplies(c){
   c.appendChild(body);
   const seq=State.routeSeq;
   let d;
-  try{ d=await api('/replies/summary?'+rpParams()); }
+  try{ d=await api('/replies/summary?'+rpParams(refresh?{refresh:'1'}:{})); }
   catch(e){ if(seq!==State.routeSeq) return; toastErr(e); body.innerHTML='<div class="card"><div class="empty">Не удалось посчитать ответы</div></div>'; return; }
   if(seq!==State.routeSeq || !body.isConnected) return;
   rpStatus(statusBox, d.index, meta, c);
@@ -522,7 +523,7 @@ function rpStatus(box, st, meta, c){
     <div style="min-width:240px;flex:1"><strong>${running?'<span class="spinner"></span> ':''}Индекс ответов: разобрано ${fmtNum(st.indexed)} из ${fmtNum(st.total)} писем (${part}%)</strong>
       <div class="rp-progress"><span style="width:${part}%"></span></div>
       <div class="muted small">${st.pending<=0?'Идёт разбор новых писем.':[
-        st.since?`Разобраны письма с ${esc(new Date(st.since).toLocaleDateString(UI_LOCALE))} по сегодня — за этот срок цифры полные; более давние разбираются в фоне (раз в 10 минут, порциями, от новых к старым).`:'',
+        st.since?`Самая ранняя дата получения в обработанной части архива — ${esc(new Date(st.since).toLocaleDateString(UI_LOCALE))}. Пока разбор идёт, показатели могут измениться.`:'',
         (st.readdress||[]).length?(st.readdress.length===1?`У ящика «${esc(st.readdress[0])}» поменялись адреса — его письма разбираются заново, цифры по нему пока неполные.`:`У ящиков ${st.readdress.slice(0,3).map(n=>'«'+esc(n)+'»').join(', ')}${st.readdress.length>3?' и ещё '+fmtNum(st.readdress.length-3):''} поменялись адреса — их письма разбираются заново, цифры по ним пока неполные.`):'',
         !st.since&&!(st.readdress||[]).length?'Остальные письма разбираются в фоне (раз в 10 минут, порциями) — цифры раздела пока неполные.':''].filter(Boolean).join(' ')}</div></div>
     ${meta.is_admin&&!running?'<button class="btn sm" id="rpIdxRun">▶ Разобрать сейчас</button>':''}</div>`);
@@ -537,22 +538,39 @@ function rpRender(body, d, meta){
   const C={ontime:cvar('--success','#1f9d55'), late:cvar('--warn','#d98a00'), flag:'#7c5cff', waiting:cvar('--info','#2b8ca6'), overdue:cvar('--danger','#d64545'), primary:cvar('--primary','#2f6fed'), dim:cvar('--text-dim','#888')};
   const slaTxt=`${String(prm.sla_hours).replace('.',',')} ч${prm.sla_business?' рабочих':''}`;
   const span=`${new Date(d.period.since*1000).toLocaleDateString(UI_LOCALE)} — ${new Date((d.period.until-1)*1000).toLocaleDateString(UI_LOCALE)}`;
+  const cov=d.coverage;
+  if(cov){
+    const text=t('По дате получения за выбранный период разобрано {} из {} писем. Ошибок чтения — {}.',
+      fmtNum(cov.indexed),fmtNum(cov.total),fmtNum(cov.errors));
+    const names=new Map(meta.accounts.map(a=>[a.id,a.name]));
+    const gaps=cov.by_account.filter(a=>a.pending);
+    const detail=gaps.length?`<details><summary>Ящики с неполными данными</summary>
+      ${gaps.map(a=>`<div><span translate="no">${esc(names.get(a.account_id)||'#'+a.account_id)}</span> · ${esc(t('разобрано {} из {}',fmtNum(a.indexed),fmtNum(a.total)))}</div>`).join('')}
+      </details>`:'';
+    body.appendChild(h(`<div class="${cov.pending?'deep-banner':'rp-period muted small'}"><div>${esc(text)}${detail}</div></div>`));
+  }
   if(!s.in_total && !s.out_total){
     body.appendChild(h(`<div class="card"><div class="empty"><div class="big">↩️</div>За ${esc(span)} писем по этому отбору нет.<br><span class="muted small">Попробуйте период длиннее или другие фильтры. Если архив только что обновлён — дождитесь разбора писем (полоса выше).</span></div></div>`));
     registerCharts(redraws); return;
   }
   const kpi=(l,v,sub,delta,ac,cls)=>`<div class="kpi ${ac?'accent':''} ${cls||''}"><div class="k-label">${l}</div><div class="k-value">${v}</div><div class="k-sub">${sub||''}</div>${delta?`<div class="k-sub">${delta}</div>`:''}</div>`;
   const pv=k=>p?p[k]:null;
-  body.appendChild(h(`<div><div class="rp-period muted small">Период: <b>${esc(span)}</b>${p?` · сравнение с ${esc(new Date(p.since*1000).toLocaleDateString(UI_LOCALE))} — ${esc(new Date((p.until-1)*1000).toLocaleDateString(UI_LOCALE))}`:''} · срок ответа ${esc(slaTxt)} · рабочее время ${esc(prm.work_hours)}, ${esc(prm.timezone)}</div>
+  const excluded=t('В расчёт SLA не входят письма с неистёкшим сроком без ответа ({}) и отмеченные только флагом ({}).',
+    fmtNum(s.waiting),fmtNum(s.flag));
+  body.appendChild(h(`<div><div class="rp-period muted small">Период: <b>${esc(span)}</b>${p?` · сравнение с ${esc(new Date(p.since*1000).toLocaleDateString(UI_LOCALE))} — ${esc(new Date((p.until-1)*1000).toLocaleDateString(UI_LOCALE))}`:''} · срок ответа ${esc(slaTxt)} · рабочее время ${esc(prm.work_hours)}, ${esc(prm.timezone)}
+    <div>${esc(excluded)} ${esc(t('На момент {}',fmtDate(d.as_of)))}</div></div>
   <div class="an-kpis">
     ${kpi('📥 Входящих',fmtNum(s.in_total),'ждут ответа сейчас: '+fmtNum(s.waiting),rpDelta(s.in_total,pv('in_total'),'none'),true)}
     ${kpi('✅ Отвечено',fmtPct(s.answered_pct),fmtNum(s.answered)+' из '+fmtNum(s.in_total)+(s.by_subject_in?` · <span title="Ответ написан новым письмом — найден по теме и собеседнику">по теме: ${fmtNum(s.by_subject_in)}</span>`:''),rpDelta(s.answered_pct,pv('answered_pct'),'up','pct'))}
     ${kpi('⏱️ Медиана ответа',fmtDur(s.median_s),'среднее '+fmtDur(s.mean_s),rpDelta(s.median_s,pv('median_s'),'down','dur'))}
     ${kpi('📈 90% ответов быстрее',fmtDur(s.p90_s),'75% — быстрее '+fmtDur(s.p75_s),rpDelta(s.p90_s,pv('p90_s'),'down','dur'))}
-    ${kpi('🎯 В срок',fmtPct(s.sla_pct),'срок '+esc(slaTxt)+' · позже срока: '+fmtNum(s.late),rpDelta(s.sla_pct,pv('sla_pct'),'up','pct'))}
+    ${kpi('🎯 В срок',fmtPct(s.sla_pct),esc(t('{} в срок из {}. Опоздали — {}, просрочены без ответа — {}.',fmtNum(s.ontime),fmtNum(s.sla_total),fmtNum(s.late),fmtNum(s.overdue))),rpDelta(s.sla_pct,pv('sla_pct'),'up','pct'))}
     ${kpi('🚨 Без ответа, срок вышел',fmtNum(s.overdue),'всего без ответа: '+fmtNum(s.unanswered)+' ('+fmtPct(s.unanswered_pct)+')'+(s.in_followups_unanswered&&prm.incoming!=='new'?`; из них ответы на наши письма: ${fmtNum(s.in_followups_unanswered)} — <a href="#" id="rpOnlyNew">не считать</a>`:''),rpDelta(s.overdue,pv('overdue'),'down'),false,s.overdue?'kpi-bad':'')}
     ${kpi('🕘 В рабочих часах',fmtDur(s.median_business_s),'медиана без ночей и выходных · 90%: '+fmtDur(s.p90_business_s),rpDelta(s.median_business_s,pv('median_business_s'),'down','dur'))}
-    ${kpi('🤝 Ответили коллеги',fmtNum(s.colleague),'отмечено «отвечено» без ответа в архиве: '+fmtNum(s.flag))}
+    ${kpi('🤝 Ответили коллеги',fmtNum(s.colleague),'из других ящиков архива')}
+    ${kpi('Ответ по заголовкам',fmtPct(s.by_headers_pct),fmtNum(s.by_headers)+' из '+fmtNum(s.in_total))}
+    ${kpi('До срока не больше часа',fmtNum(s.due_soon),'Входящие без ответа с учётом выбранного графика.')}
+    ${kpi('Только флаг «Отвечено»',fmtNum(s.flag),'Нет письма с ответом. Время неизвестно.')}
     ${kpi('📤 Исходящих',fmtNum(s.out_total),'из них ответов: '+fmtNum(s.out_answers)+' · новых: '+fmtNum(s.out_new),rpDelta(s.out_total,pv('out_total'),'none'))}
     ${kpi('💬 Нам ответили',fmtPct(s.out_replied_pct),fmtNum(s.out_replied)+' из '+fmtNum(s.out_total)+' исходящих'+(s.by_subject_out?` · <span title="Ответ написан новым письмом — найден по теме и собеседнику">по теме: ${fmtNum(s.by_subject_out)}</span>`:''),rpDelta(s.out_replied_pct,pv('out_replied_pct'),'up','pct'))}
     ${kpi('⌛ Ждём ответа (медиана)',fmtDur(s.out_median_wait_s),'90% — быстрее '+fmtDur(s.out_p90_wait_s),rpDelta(s.out_median_wait_s,pv('out_median_wait_s'),'down','dur'))}
@@ -761,10 +779,10 @@ function rpLists(wrap, meta){
     let r; try{ r=await api('/replies/list?'+rpParams({mode:RP.list, order:RP.order, text:RP.text, offset:String(offset), limit:'100'})); }catch(e){ toastErr(e); return; }
     if(seq!==State.routeSeq || !card.isConnected) return;
     total=r.total; items=append?items.concat(r.items):r.items; offset=items.length;
-    const answered=['late','answered','out_replied'].includes(RP.list);
-    $('#rpLAgeH',card).textContent=answered?'Ответ через':'Ждёт';
+    const answered=['ontime','late','answered','flag_only','out_replied'].includes(RP.list);
+    $('#rpLAgeH',card).textContent=RP.list==='due_soon'?t('Осталось до срока'):answered?'Ответ через':'Ждёт';
     $('#rpLTotal',card).textContent=`${fmtNum(total)} ${plural(total,'письмо','письма','писем')}`;
-    $('#rpLBody',card).innerHTML=items.map((x,i)=>`<tr class="rp-click" data-i="${i}"><td class="small">${fmtDate(x.date)}</td><td>${uesc(trunc(x.account_name,28))}<div class="muted small">${uesc(trunc(x.folder,28))}</div></td><td>${uesc(trunc(x.peer||x.from,40))}${x.kind?`<div class="muted small">${esc(x.kind_label)}</div>`:''}</td><td>${uesc(trunc(x.subject,70),'(без темы)')}${x.is_reply?' <span class="muted small" title="Это ответ на другое письмо">↩</span>':''}</td><td class="${answered?'':'rp-red'}">${fmtDur(answered?x.delay_s:x.age_s)}${x.by_subject?' <span class="rp-tag" title="Ответ написан новым письмом — найден по теме и собеседнику">по теме</span>':''}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">Писем нет — отлично.</td></tr>';
+    $('#rpLBody',card).innerHTML=items.map((x,i)=>`<tr class="rp-click" data-i="${i}"><td class="small">${fmtDate(x.date)}</td><td>${uesc(trunc(x.account_name,28))}<div class="muted small">${uesc(trunc(x.folder,28))}</div></td><td>${uesc(trunc(x.peer||x.from,40))}${x.kind?`<div class="muted small">${esc(x.kind_label)}</div>`:''}</td><td>${uesc(trunc(x.subject,70),'(без темы)')}${x.is_reply?' <span class="muted small" title="Это ответ на другое письмо">↩</span>':''}</td><td class="${answered?'':'rp-red'}">${x.flag_only?'По флагу, время неизвестно':fmtDur(RP.list==='due_soon'?x.remaining_s:answered?x.delay_s:x.age_s)}${x.by_subject?' <span class="rp-tag" title="Ответ написан новым письмом — найден по теме и собеседнику">по теме</span>':''}</td></tr>`).join('')||'<tr><td colspan="5" class="muted">Писем нет — отлично.</td></tr>';
     $('#rpLMore',card).hidden=items.length>=total;
     $$('#rpLBody tr[data-i]',card).forEach(tr=>tr.onclick=()=>{ const x=items[parseInt(tr.dataset.i)]; if(x) openMailMessage(x.account_id, x.id, x.folder); });
     $('#rpCsv',card).href=csvHref();
@@ -794,10 +812,11 @@ function openMailMessage(accId, msgId, folder){
 // ===================================================================
 //  Раздел «Аналитика писем» (содержание)
 // ===================================================================
-async function viewMailAnalytics(c){
+async function viewMailAnalytics(c, refresh=false){
   const accs=(State.accounts&&State.accounts.length)?State.accounts:await api('/accounts'); State.accounts=accs;
   const scope=State.maScope||'';
-  let d; try{ d=await api('/analytics/mail'+(scope?('?account_id='+scope):'')); }catch(e){ toastErr(e); c.innerHTML='<div class="card"><div class="empty">Не удалось загрузить аналитику писем</div></div>'; return; }
+  const params=new URLSearchParams(); if(scope) params.set('account_id', scope); if(refresh) params.set('refresh','1');
+  let d; try{ d=await api('/analytics/mail?'+params); }catch(e){ toastErr(e); c.innerHTML='<div class="card"><div class="empty">Не удалось загрузить аналитику писем</div></div>'; return; }
   c.innerHTML='';
   const bar=h(`<div class="an-toolbar">
     <label class="muted small">Ящик:</label>
@@ -806,7 +825,7 @@ async function viewMailAnalytics(c){
     <button class="btn ghost sm" id="maRefresh">↻ Обновить</button></div>`);
   c.appendChild(bar);
   $('#maScope',bar).onchange=e=>{ State.maScope=e.target.value; viewMailAnalytics(c); };
-  $('#maRefresh',bar).onclick=()=>viewMailAnalytics(c);
+  $('#maRefresh',bar).onclick=()=>viewMailAnalytics(c,true);
 
   const o=d.overview;
   if(!o.messages){ c.appendChild(h('<div class="card"><div class="empty"><div class="big">🔎</div>Нет локальных копий для анализа.<br>Сделайте резервное копирование ящика.</div></div>')); return; }

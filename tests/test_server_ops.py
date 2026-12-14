@@ -155,11 +155,12 @@ def test_without_uidplus_other_deleted_messages_block_the_cleanup(imap):
     it = item(res)
     assert it["status"] == "skipped" and "UIDPLUS" in it["detail"]
     assert len(imap.world.uids("u1@test.ru", "Trash")) == 3
-    # без чужих отметок «удалено» — обычный EXPUNGE
+    # Даже если чужих отметок пока нет, другой клиент может добавить их перед EXPUNGE.
     imap.world.boxes["u1@test.ru"]["Trash"].messages[new].flags.discard(b"\\Deleted")
     res, _ = run_job(imap.svc, "imap_trash", [f"mb:{acc}"], days=30, folder="")
-    assert item(res)["status"] == "success"
-    assert imap.world.uids("u1@test.ru", "Trash") == [new] and "EXPUNGE" in imap.world.commands
+    assert item(res)["status"] == "skipped" and "UIDPLUS" in item(res)["detail"]
+    assert imap.world.uids("u1@test.ru", "Trash") == old + [new]
+    assert "EXPUNGE" not in imap.world.commands
 
 
 def test_without_uidplus_a_concurrent_deleted_mark_stops_the_expunge(imap, monkeypatch):
@@ -173,8 +174,9 @@ def test_without_uidplus_a_concurrent_deleted_mark_stops_the_expunge(imap, monke
         imap.world.boxes["u1@test.ru"]["Trash"].messages[new].flags.add(b"\\Deleted")
     monkeypatch.setattr(client_mod.ImapConnection, "add_flags", racing)
     res, _ = run_job(imap.svc, "imap_trash", [f"mb:{acc}"], days=30, folder="")
-    assert item(res)["status"] == "skipped" and "отметка снята" in item(res)["detail"]
+    assert item(res)["status"] == "skipped" and "UIDPLUS" in item(res)["detail"]
     box = imap.world.boxes["u1@test.ru"]["Trash"].messages
+    assert b"\\Deleted" not in box[new].flags  # команда STORE вообще не выполнялась
     assert len(box) == 3 and not any(b"\\Deleted" in box[u].flags for u in old)
 
 

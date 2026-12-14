@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -25,6 +26,7 @@ from ..models import AuthType, JobStatus, JobType
 from ..analytics import invalidate_mail_analytics_cache
 from ..util import human_size, safe_filename
 from ..version import __version__
+from . import retention
 
 log = get_logger("jobs")
 
@@ -84,13 +86,16 @@ def purge_retention_days(svc, acc) -> Tuple[int, list]:
     при этом скачивает всё (:func:`effective_retention_days` — 0): письмо, подходящее под дело,
     не должно остаться только на сервере.
     """
-    if acc.on_hold() and (acc.hold_reason or "") == "case":
-        from .. import cases as cases_mod
-        whole, rows = cases_mod.purge_protection(svc, acc.id)
-        if whole or not rows:
+    from .. import cases as cases_mod
+    whole, rows = cases_mod.purge_protection(svc, acc.id)
+    if whole:
+        return 0, []
+    if rows:
+        # При несогласованных данных об удержании сначала нужен sync_holds.
+        if not acc.on_hold() or acc.hold_reason != "case":
             return 0, []
         prev = svc.db.query_one("SELECT prev_until FROM case_holds WHERE account_id=?", (acc.id,))
-        if prev is not None and (prev["prev_until"] or "") >= datetime.now(timezone.utc).date().isoformat():
+        if prev is None or (prev["prev_until"] or "") >= datetime.now().date().isoformat():
             return 0, []                              # до дела действовало своё удержание
         if acc.retention_days is not None and acc.retention_days >= 0:
             return int(acc.retention_days), rows
@@ -181,6 +186,8 @@ def _rebuild_missing(ctx: JobContext, acc) -> int:
     и записи о письмах, уже удалённых на сервере, пропадали безвозвратно
     (после возврата диска их файлы становились невидимыми «сиротами»).
     """
+    # Временно переименованные при очистке письма нельзя считать потерянными.
+    retention.recover(ctx.services, acc.id)
     store = ctx.services.store
     acc_dir = store.account_dir(acc.id)
     total = ctx.db.count_messages(acc.id)
@@ -199,10 +206,19 @@ def _rebuild_missing(ctx: JobContext, acc) -> int:
             continue
         try:
             path = store.message_path(acc.id, rel)
-            if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            info = os.stat(path)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValidationError("Путь письма не указывает на обычный файл. Индекс не изменён.")
+            if info.st_size == 0:
                 lost.append(msg_id)
-        except (OSError, MailArchiverError):
+        except FileNotFoundError:
+            # Отключённый том с единственной папкой тоже похож на потерянное письмо.
+            if not os.path.isdir(os.path.dirname(path)) or os.path.islink(path):
+                raise ValidationError("Проверьте диск и права доступа к каталогу почты.") from None
             lost.append(msg_id)
+        except OSError as exc:
+            raise ValidationError("Не удалось проверить файл письма. Индекс не изменён.",
+                                  hint="Проверьте диск и права доступа к каталогу почты.") from exc
         if checked % 20000 == 0:
             ctx.progress(0, 1, f"Проверено записей: {checked}")
     if checked >= 20 and len(lost) > checked * REBUILD_MISSING_MAX_SHARE:
@@ -212,7 +228,16 @@ def _rebuild_missing(ctx: JobContext, acc) -> int:
             hint="Проверьте, что хранилище писем смонтировано и доступно службе. Если копия "
                  "действительно утрачена, используйте «Пересоздать копию с нуля».")
     if lost:
-        ctx.db.delete_message_indexes(lost)
+        from .. import cases
+        with ctx.db.transaction() as conn:
+            fresh = ctx.db.get_account(acc.id)
+            whole, scopes = cases.purge_protection(ctx.services, acc.id)
+            if not fresh or fresh.on_hold() or whole or scopes:
+                raise ValidationError("Архив удерживается. Пропавшие файлы требуют сверки, индекс не изменён.")
+            for start in range(0, len(lost), 500):
+                chunk = lost[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                conn.execute(f"DELETE FROM messages WHERE account_id=? AND id IN ({marks})", (acc.id, *chunk))
     ctx.event("INFO", f"Проверено записей индекса: {checked}; потерянных файлов: {len(lost)}."
                       + (" Эти письма будут скачаны заново (если они ещё есть на сервере)."
                          if lost else " Всё на месте."))
@@ -244,6 +269,7 @@ def _rebuild_full(ctx: JobContext, acc) -> Dict[str, int]:
             hint=probe.get("hint") or "Проверьте пароль и доступность почтового сервера, "
                                       "затем запустите пересоздание копии заново.")
 
+    retention.recover(svc, acc.id)
     quarantine, files, freed = svc.store.quarantine_account_files(acc.id)
     # Возврат писем из ЛЮБОЙ прежней копии ждёт полного копирования после этого
     # момента: имя каталога хранит время лишь с точностью до секунды и только своё.
@@ -311,8 +337,8 @@ def _compare_after_rebuild(ctx: JobContext, acc, rebuild_info: Dict, res, emit) 
     path = rebuild_info.get("quarantine") or ""
     if not path:
         return ""
-    if res.status_label != JobStatus.SUCCESS:
-        return ("Прежнюю копию сравните с новой, когда копирование прочитает все папки ящика: меню ящика → "
+    if not res.complete:
+        return ("Прежнюю копию сравните с новой после полного копирования без пропусков. Меню ящика → "
                 "«Прежние копии» → «Сравнить».")
     params = {"paths": [path], "after_rebuild": ctx.job_id}
     try:
@@ -435,7 +461,7 @@ def _backup_then_disable(ctx: JobContext) -> Dict:
         ctx.event("WARNING", "Последняя копия не удалась — копирование ящика НЕ выключено. "
                              "Исправьте ошибку и повторите задание.")
         raise
-    if result.get("final_status") in (JobStatus.SUCCESS, JobStatus.PARTIAL):
+    if result.get("final_status") == JobStatus.SUCCESS and result.get("complete"):
         acc = ctx.db.get_account(ctx.account_id)
         if acc is not None and acc.enabled:
             ctx.db.set_account_enabled(acc.id, False)
@@ -559,11 +585,9 @@ def _backup_account(ctx: JobContext, acc, *, rebuild: str = "",
         raise
     _note_login(ctx.db, acc, "ok")
     ctx.db.note_backup_result(acc.id, res.status_label)
-    if not res.skipped_folders and not res.cancelled and res.folders_read > 0:
-        # Все папки ящика прочитаны: по этой отметке прежние копии решают, можно ли
-        # возвращать из них письма (ошибки отдельных писем полноту не нарушают).
-        # Прогон, не прочитавший ни одной папки (пустой список папок на сервере,
-        # «Копировать только» с опечаткой), полным не считается.
+    if res.complete:
+        # Отметка нужна для возврата писем из прежних копий. Одного статуса
+        # success недостаточно: ограничения размера и пустой план тоже существенны.
         ctx.db.note_complete_backup(acc.id)
 
     ctx.db.finish_run(run_id, res.status_label, messages_new=res.messages_new, bytes_new=res.bytes_new,
@@ -593,7 +617,7 @@ def _backup_account(ctx: JobContext, acc, *, rebuild: str = "",
             summary += " " + compared
     if res.messages_relinked:
         summary += (f" Сервер сменил нумерацию писем (UIDVALIDITY): узнано в архиве писем — "
-                    f"{res.messages_relinked}, повторно они не скачивались.")
+                    f"{res.messages_relinked}, содержимое сверено по SHA-256.")
     if res.messages_recognized:
         summary += (f" Уже были в архиве (узнаны по содержимому, в том числе скопированные раньше по IMAP): "
                     f"{res.messages_recognized} — второй раз не записаны.")
@@ -612,7 +636,7 @@ def _backup_account(ctx: JobContext, acc, *, rebuild: str = "",
     if res.known_unreadable_folders:
         shown = ", ".join(res.known_unreadable_folders[:10])
         more = len(res.known_unreadable_folders) - 10
-        summary += (f" Известные нечитаемые папки ({len(res.known_unreadable_folders)}): {shown}"
+        summary += (f" КОПИЯ НЕПОЛНАЯ. Известные нечитаемые папки ({len(res.known_unreadable_folders)}): {shown}"
                     f"{f' и ещё {more}' if more > 0 else ''} — сервер не открывает их давно.")
     if res.container_folders:
         summary += (f" Папок-контейнеров, которые сервер не открывает "
@@ -636,7 +660,8 @@ def _backup_account(ctx: JobContext, acc, *, rebuild: str = "",
     keep_runs = int(svc.rt("retention", "keep_last_runs") or 30)
     if keep_runs:
         ctx.db.purge_old_runs(acc.id, keep_runs)
-    return {"final_status": res.status_label, "summary": summary,
+    return {"final_status": res.status_label, "summary": summary, "complete": res.complete,
+            "messages_skipped": res.messages_skipped, "folders_read": res.folders_read,
             "messages_new": res.messages_new, "bytes_new": res.bytes_new, "errors": res.errors,
             "skipped_folders": res.skipped_folders,
             "empty_unreadable_folders": res.empty_unreadable_folders,
@@ -1175,6 +1200,7 @@ def handle_retention(ctx: JobContext) -> Dict:
     # это даёт корректный прогресс и не требует держать выборку в памяти.
     plan = []
     for acc in accounts:
+        retention.recover(svc, acc.id)
         eff_days, case_rows = purge_retention_days(svc, acc)
         if eff_days <= 0:
             continue
@@ -1190,47 +1216,23 @@ def handle_retention(ctx: JobContext) -> Dict:
                           + (f" (кроме писем по условиям дел: {len(case_rows)})" if case_rows else "") + ".")
         last_id = 0
         while True:
-            fresh = svc.db.get_account(acc.id)
-            if fresh is None or purge_retention_days(svc, fresh)[0] != eff_days:
-                # Поставили удержание архива или поменяли срок хранения — прежний план
-                # больше не годится: письма, которые теперь надо хранить, не трогаем.
+            rows = _page_older_than(svc.db, acc.id, cutoff_iso, last_id, retention.PAGE_SIZE)
+            if not rows:
+                break
+            result = retention.retire_page(ctx, acc, eff_days, cutoff_iso, rows)
+            if result is None:
                 ctx.event("WARNING", f"Ящик «{acc.name}»: срок хранения или удержание архива изменились во "
                                      f"время очистки — очистка ящика остановлена.")
                 break
-            rows = _page_older_than(svc.db, acc.id, cutoff_iso, last_id, MESSAGE_PAGE_SIZE)
-            if not rows:
-                break
-            keep: set = set()
-            if case_rows:
-                from .. import cases as cases_mod
-                keep = cases_mod.protected_ids(svc, case_rows, acc.id, [int(r["id"]) for r in rows])
-            done_ids: List[int] = []
-            try:
-                for row in rows:
-                    last_id = row["id"]
-                    if int(row["id"]) in keep:
-                        kept_by_case += 1             # подходит под условия открытого дела — хранится
-                        continue
-                    if ctx.is_cancelled():
-                        ctx.event("WARNING", f"Очистка прервана: удалено {removed + len(done_ids)} "
-                                             f"({human_size(freed)}).")
-                        raise JobCancelled("Очистка отменена пользователем.")
-                    if svc.store.delete_message(acc.id, row["stored_path"] or ""):
-                        done_ids.append(row["id"])
-                        freed += row["size"] or 0
-                    else:
-                        failed += 1
-                        if failed <= 20:
-                            ctx.event("ERROR", f"Не удалось удалить файл {row['stored_path']} — "
-                                               f"письмо оставлено в копии.")
-                    if (removed + len(done_ids)) % 50 == 0:
-                        ctx.progress(removed + len(done_ids), total,
-                                     f"Удалено {removed + len(done_ids)}/{total} ({human_size(freed)})")
-            finally:
-                if done_ids:
-                    svc.db.retire_message_indexes(done_ids)
-                    removed += len(done_ids)
-            if len(rows) < MESSAGE_PAGE_SIZE:
+            count, size, held, errors = result
+            removed += count
+            freed += size
+            failed += errors
+            kept_by_case += held
+            last_id = rows[-1]["id"]
+            ctx.progress(removed + kept_by_case + failed, total,
+                         f"Удалено {removed}/{total} ({human_size(freed)})")
+            if len(rows) < retention.PAGE_SIZE:
                 break
     ctx.progress(total, total, "Готово")
     if failed:
@@ -1709,7 +1711,7 @@ def handle_search_index(ctx: JobContext) -> Dict:
                + ("" if res.get("bodies") else "; текст писем не индексируется") + ".")
     if ctx.is_cancelled():
         raise JobCancelled(ctx.stop_reason() + ". " + summary)
-    return {"final_status": JobStatus.SUCCESS, "summary": summary, **res}
+    return {"final_status": JobStatus.PARTIAL if res["errors"] else JobStatus.SUCCESS, "summary": summary, **res}
 
 
 def handle_search_attach(ctx: JobContext) -> Dict:
@@ -1729,19 +1731,25 @@ def handle_search_attach(ctx: JobContext) -> Dict:
                + (f"; файлы не прочитаны: {res['errors']}" if res["errors"] else "") + ".")
     if ctx.is_cancelled():
         raise JobCancelled(ctx.stop_reason() + ". " + summary)
-    return {"final_status": JobStatus.SUCCESS, "summary": summary, **res}
+    return {"final_status": JobStatus.PARTIAL if res["errors"] else JobStatus.SUCCESS, "summary": summary, **res}
 
 
 def handle_restore_drill(ctx: JobContext) -> Dict:
     """Проверка восстановления: случайные письма каждого ящика читаются, сверяются и разбираются (1.21.0)."""
     from ..drill import run
+    started = time.monotonic()
     res = run(ctx.services, progress=ctx.progress, cancelled=ctx.is_cancelled, event=ctx.event)
     if ctx.is_cancelled():
         raise JobCancelled(ctx.stop_reason() + ". " + res["summary"])
     for note in res["notes"]:
         ctx.event("WARNING", note)
     status = JobStatus.SUCCESS if res["ok"] else (JobStatus.FAILED if res["bad"] else JobStatus.PARTIAL)
-    return {"final_status": status, "summary": res["summary"], "checked": res["checked"], "bad": res["bad"]}
+    result = {"final_status": status, "summary": res["summary"], "checked": res["checked"], "bad": res["bad"],
+              "duration_seconds": round(time.monotonic() - started, 3)}
+    snap = res.get("snapshot") or {}
+    if snap.get("replica"):
+        result["replica_trial"] = snap["replica"]
+    return result
 
 
 #: Сколько секунд один проход индекса ответов разбирает письма; остальное — следующим проходом.
@@ -1761,7 +1769,7 @@ def handle_reply_index(ctx: JobContext) -> Dict:
         summary += " Индекс пересобрали во время работы — разбор начнётся заново."
     if ctx.is_cancelled():
         raise JobCancelled(ctx.stop_reason() + ". " + summary)
-    return {"final_status": JobStatus.SUCCESS, "summary": summary, **res}
+    return {"final_status": JobStatus.PARTIAL if res["errors"] else JobStatus.SUCCESS, "summary": summary, **res}
 
 
 def handle_search_reindex(ctx: JobContext) -> Dict:
@@ -1970,7 +1978,7 @@ def handle_dedup_report(ctx: JobContext) -> Dict:
                                 {"continued": int(ctx.params.get("continued") or 0) + 1},
                                 priority=9, created_by="dedup")
         summary += f" Продолжение — задание №{next_id}."
-    return {"final_status": JobStatus.SUCCESS, "summary": summary, **res,
+    return {"final_status": JobStatus.PARTIAL if res["errors"] else JobStatus.SUCCESS, "summary": summary, **res,
             "savings_bytes": report["savings"]["bytes"]}
 
 

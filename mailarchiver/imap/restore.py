@@ -5,9 +5,7 @@
   * определяется целевая папка (та же, что была; либо с префиксом; либо одна
     общая папка — по выбору пользователя);
   * при необходимости папка создаётся на сервере;
-  * по желанию проверяется дубликат по Message-ID, чтобы не заливать письмо
-    повторно (набор уже лежащих в папке Message-ID берётся ОДНИМ запросом на
-    папку и дальше сверяется в памяти);
+  * по желанию проверяются дубли по SHA-256, с отбором кандидатов по Message-ID;
   * письмо добавляется командой APPEND с сохранением флагов и даты получения.
 
 Поддерживается «сухой прогон» (dry-run) — подсчёт без реальной заливки.
@@ -104,7 +102,7 @@ class _DuplicateIndex:
         self._conn = conn
         self._emit = emit
         self._known: Dict[str, Set[str]] = {}      # папка -> Message-ID на сервере
-        self._appended: Dict[str, Set[str]] = {}   # папка -> залитое в этом прогоне
+        self._appended: Dict[str, Set[tuple]] = {}   # папка -> (Message-ID, SHA-256)
         self._single_mode: Set[str] = set()        # папки на поштучной проверке
         self._off: Set[str] = set()                # папки, где проверка не работает
 
@@ -115,28 +113,30 @@ class _DuplicateIndex:
         if folder is not None:
             self._known.pop(folder, None)
 
-    def remember(self, folder: str, message_id: str) -> None:
+    def remember(self, folder: str, message_id: str, digest: str = "") -> None:
         """Запомнить письмо, только что залитое в папку."""
         mid = _normalize_message_id(message_id)
         if mid:
-            self._appended.setdefault(folder, set()).add(mid)
+            self._appended.setdefault(folder, set()).add((mid, digest))
 
-    def is_duplicate(self, folder: str, message_id: str) -> Optional[bool]:
+    def is_duplicate(self, folder: str, message_id: str, digest: str = "") -> Optional[bool]:
         """True — дубль; False — точно не дубль; None — проверить не удалось."""
         mid = _normalize_message_id(message_id)
         if not mid:
             return False
-        if mid in self._appended.get(folder, ()):
+        if (mid, digest) in self._appended.get(folder, ()):
             return True
         if folder in self._off:
             return None
         known = self._folder_ids(folder)
-        if known is not None:
+        if known is not None and (mid not in known or not digest):
             return mid in known
         # Запасной путь: поштучный поиск по серверу — медленно, но лучше, чем
         # заливать вслепую.
         try:
             self._conn.select(folder, readonly=True)
+            if digest:
+                return bool(self._conn.matching_message_uids(message_id, digest))
             return bool(self._conn.search_header_messageid(message_id))
         except (ImapConnectionError, ImapTimeoutError):
             raise
@@ -327,7 +327,7 @@ class RestoreEngine:
                     continue
 
                 try:
-                    raw = self.store.read_message(source_id, row["stored_path"])
+                    raw = self.store.read_verified(source_id, row)
                 except MailArchiverError as exc:
                     result.add_error(f"{row['stored_path']}: {exc.message}")
                     emit_msg("ERROR", f"Файл копии недоступен: {exc.message}")
@@ -335,13 +335,6 @@ class RestoreEngine:
                     # не дойдёт до 100 %
                     done += 1
                     checkpoint(folder_idx, row["id"])
-                    continue
-
-                if dry_run:
-                    result.restored += 1
-                    done += 1
-                    if progress_cb and done % 20 == 0:
-                        progress_cb(done, result.total, f"Проверка {done}/{result.total}", bytes_done, 0.0)
                     continue
 
                 flags = sanitize_flags_for_append((row["flags"] or "").split(","))
@@ -420,7 +413,11 @@ class RestoreEngine:
         """
         if target not in ensured:
             try:
-                conn.ensure_folder(target)
+                if not result.dry_run:
+                    conn.ensure_folder(target)
+                elif not conn.folder_exists(target):
+                    # Будущая новая папка пуста. Сухой прогон не выполняет CREATE.
+                    dup_index._known[target] = set()
             except (ImapConnectionError, ImapTimeoutError):
                 raise
             except MailArchiverError as exc:
@@ -437,7 +434,7 @@ class RestoreEngine:
             # восстановления дублировались, и в отчёте об этом не было ни слова.
             result.dup_check_unavailable += 1
         if check_duplicates and row["message_id"]:
-            is_dup = dup_index.is_duplicate(target, row["message_id"])
+            is_dup = dup_index.is_duplicate(target, row["message_id"], row["sha256"])
             if is_dup:
                 result.skipped += 1
                 return "skipped"
@@ -446,7 +443,8 @@ class RestoreEngine:
                 # (чтобы восстановление не встало), но факт учитываем в итоге.
                 result.dup_check_unavailable += 1
         try:
-            conn.append(target, raw, flags=flags, msg_time=msg_time)
+            if not result.dry_run:
+                conn.append(target, raw, flags=flags, msg_time=msg_time)
         except (ImapConnectionError, ImapTimeoutError):
             raise
         except MailArchiverError as exc:
@@ -456,7 +454,7 @@ class RestoreEngine:
             result.add_error(f"UID {row['uid']} -> «{target}»: {exc.message}")
             emit_msg("ERROR", f"Ошибка заливки письма: {exc.message}")
             return "error"
-        dup_index.remember(target, row["message_id"])
+        dup_index.remember(target, row["message_id"], row["sha256"])
         return "restored"
 
     # -- helpers -------------------------------------------------------------

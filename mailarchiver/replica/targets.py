@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
@@ -22,6 +23,7 @@ from typing import Callable, Dict, Iterator, List, Optional, Tuple
 from ..errors import ReplicaError
 from ..logging_setup import get_logger
 from .s3 import S3Client, S3Config
+from .snapshots import file_sha256
 
 log = get_logger("replica")
 
@@ -93,6 +95,9 @@ class ReplicaTarget:
         raise NotImplementedError
 
     def get(self, rel: str, dest: str) -> int:
+        raise NotImplementedError
+
+    def digest(self, rel: str) -> str:
         raise NotImplementedError
 
     def exists(self, rel: str) -> bool:
@@ -209,26 +214,33 @@ class DirTarget(ReplicaTarget):
 
     def list(self, prefix: str) -> Iterator[Tuple[str, int]]:
         base = self._abs(prefix.rstrip("/")) if prefix.strip("/") else self.root
-        if not os.path.isdir(base):
+        try:
+            os.stat(base)
+        except FileNotFoundError:
             return
-        for root, _dirs, files in os.walk(base):
+
+        def fail(error):
+            raise ReplicaError(f"Обход каталога копии прерван: {error}") from error
+
+        for root, _dirs, files in os.walk(base, onerror=fail):
             rel_root = os.path.relpath(root, self.root)
             parts = [] if rel_root == "." else [unescape_component(p) for p in rel_root.split(os.sep)]
             for fn in files:
                 if fn.endswith(".part") or (not parts and fn in (MARKER_NAME,)):
                     continue
-                try:
-                    size = os.path.getsize(os.path.join(root, fn))
-                except OSError:
-                    continue
+                size = os.path.getsize(os.path.join(root, fn))
                 yield "/".join(parts + [unescape_component(fn)]), size
 
     def list_dirs(self, prefix: str) -> List[str]:
         base = self._abs(prefix.rstrip("/"))
         try:
-            return [unescape_component(n) for n in os.listdir(base) if os.path.isdir(os.path.join(base, n))]
+            entries = os.listdir(base)
         except FileNotFoundError:
             return []
+        return [unescape_component(n) for n in entries if stat.S_ISDIR(os.stat(os.path.join(base, n)).st_mode)]
+
+    def digest(self, rel: str) -> str:
+        return file_sha256(self._abs(rel))
 
     def get(self, rel: str, dest: str) -> int:
         src = self._abs(rel)
@@ -298,7 +310,7 @@ class S3Target(ReplicaTarget):
     def delete(self, rels: List[str]) -> List[str]:
         keys = [self._key(r) for r in rels]
         failed = set(self.client.delete_many(keys))
-        return [r for r, k in zip(rels, keys) if k in failed]
+        return [r for r, k in zip(rels, keys, strict=True) if k in failed]
 
     def list(self, prefix: str) -> Iterator[Tuple[str, int]]:
         full = self._key(prefix)
@@ -323,6 +335,9 @@ class S3Target(ReplicaTarget):
     def get(self, rel: str, dest: str) -> int:
         return self.client.get_to_file(self._key(rel), dest)
 
+    def digest(self, rel: str) -> str:
+        return self.client.digest(self._key(rel))
+
     def exists(self, rel: str) -> bool:
         return self.client.head(self._key(rel)) is not None
 
@@ -335,7 +350,7 @@ class S3Target(ReplicaTarget):
 # ---------------------------------------------------------------------------
 _DEST_RE = re.compile(r"^(?:(?P<user>[A-Za-z0-9._-]+)@)?(?P<host>[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):(?P<path>/.*)$")
 _STATS_PATTERNS = {
-    "files": re.compile(r"Number of regular files transferred:\s*([\d,.\s]+)"),
+    "files": re.compile(r"Number of (?:regular )?files transferred:\s*([\d,.\s]+)"),
     "bytes": re.compile(r"Total transferred file size:\s*([\d,.\s]+)"),
     "deleted": re.compile(r"Number of deleted files:\s*([\d,.\s]+)"),
 }
@@ -351,6 +366,10 @@ def parse_rsync_stats(output: str) -> Dict[str, int]:
     for name, pattern in _STATS_PATTERNS.items():
         match = pattern.search(output)
         stats[name] = _stat_number(match.group(1)) if match else 0
+    # В статистике openrsync нет числа удалений. --itemize-changes выдаёт их построчно.
+    if not stats["deleted"]:
+        stats["deleted"] = sum(line.startswith("*deleting ") and not line.endswith("/")
+                               for line in output.splitlines())
     return stats
 
 
@@ -535,16 +554,32 @@ class RsyncTarget(ReplicaTarget):
 
     def sync_dir(self, src_dir: str, rel: str, *, delete: bool = False, max_delete: int = 0,
                  excludes: Optional[List[str]] = None, cancel=None, what: str = "",
-                 protects: Optional[List[str]] = None) -> Tuple[int, str]:
+                 protects: Optional[List[str]] = None, dry_run: bool = False,
+                 allow_delete: Optional[List[str]] = None) -> Tuple[int, str]:
         """``protects`` — шаблоны, по которым в копии ничего не удаляется (правило rsync «P»), хотя
         новые и изменённые файлы по ним отправляются как обычно."""
-        args = ["-a", "--partial", "--stats", "--human-readable"]
+        args = ["-a", "--checksum", "--copy-dirlinks", "--stats", "--itemize-changes", "--8-bit-output"]
+        if dry_run:
+            args.append("--dry-run")
         if delete:
             args += ["--delete", "--delete-after"]
             if max_delete > 0:
                 args.append(f"--max-delete={max_delete}")
             for pattern in protects or []:
                 args.append(f"--filter=P {pattern}")
+            if allow_delete is not None:
+                # К моменту второго запуска локальный каталог мог измениться.
+                # Разрешаем только удаления из проверенного предварительного списка.
+                rules = os.path.join(self._tmpdir(), "delete.rules")
+                with open(rules, "w", encoding="utf-8") as out:
+                    out.write("R */\n")
+                    for name in allow_delete:
+                        if any(ord(c) < 32 for c in name) or "\\" in name or "\ufffd" in name:
+                            raise ReplicaError("Не удалось однозначно прочитать путь для удаления из вывода rsync.")
+                        pattern = re.sub(r"([*?\[])", r"\\\1", name)
+                        out.write(f"R /{pattern}\n")
+                    out.write("P *\n")
+                args.append(f"--filter=merge {rules}")
         for pattern in excludes or []:
             args.append(f"--exclude={pattern}")
         args += [src_dir.rstrip("/") + "/", self.remote_path(rel) + "/"]

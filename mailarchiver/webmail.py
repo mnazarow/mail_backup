@@ -224,6 +224,8 @@ class ImapPool:
     def session(self, account: Account):
         entry = self._entry(int(account.id))
         with entry.lock:
+            if self.svc.db.sync_imap_source(account):
+                raise ValidationError("Источник IMAP изменился. Обновите копию ящика и выберите письма заново.")
             conn = entry.conn
             key = _account_key(account)
             if conn is not None and (entry.key != key or not self._alive(conn, entry.used)):
@@ -552,9 +554,12 @@ def _resolve(conn: ImapConnection, info: Dict[str, int], uidvalidity: int, rows)
             mid = (r["message_id"] or "").strip()
             if not mid:
                 continue
-            found = conn.search_header_messageid(mid)
+            found = conn.matching_message_uids(mid, r["sha256"])
+            if len(found) > 1 or (found and found[0] in mapping.values()):
+                raise ValidationError("После смены UIDVALIDITY найдено несколько одинаковых писем. "
+                                      "Обновите копию ящика и выберите письмо заново.")
             if found:
-                mapping[int(r["id"])] = int(sorted(found)[0])
+                mapping[int(r["id"])] = int(found[0])
     missing = [r for r in rows if int(r["id"]) not in mapping]
     return mapping, missing
 
@@ -693,12 +698,26 @@ def _take_copyuid(conn: ImapConnection) -> Tuple[int, Dict[int, int]]:
     return uidv, mapping
 
 
+def _require_uidplus(conn: ImapConnection) -> None:
+    if not conn.has_capability("UIDPLUS"):
+        raise ValidationError("Сервер не поддерживает UIDPLUS. Выборочное удаление невозможно, "
+                              "общий EXPUNGE мог бы стереть другие письма.")
+
+
+def _erase_uids(conn: ImapConnection, uids: List[int]) -> None:
+    _require_uidplus(conn)
+    conn.add_flags(uids, ["\\Deleted"])
+    conn.expunge_uids(uids)
+
+
 def _move_group(conn: ImapConnection, uids: List[int], dest: str) -> Tuple[Dict[int, int], int]:
     """Перенести письма открытой папки в ``dest``: MOVE, иначе COPY + удаление. → ({старый: новый UID}, UIDVALIDITY)."""
     from .imap.client import _map_exception
     mapping: Dict[int, int] = {}
     uidv = 0
     use_move = conn.has_capability("MOVE")
+    if not use_move:
+        _require_uidplus(conn)  # до COPY, иначе при отказе в целевой папке появятся дубли
     for start in range(0, len(uids), 500):
         part = uids[start:start + 500]
         _untagged(conn).pop("COPYUID", None)
@@ -713,11 +732,7 @@ def _move_group(conn: ImapConnection, uids: List[int], dest: str) -> Tuple[Dict[
         uidv = uidv or v
         mapping.update(m)
     if not use_move:
-        conn.add_flags(uids, ["\\Deleted"])
-        if conn.has_capability("UIDPLUS"):
-            conn.expunge_uids(uids)
-        else:
-            conn.expunge_all()
+        _erase_uids(conn, uids)
     return mapping, uidv
 
 
@@ -737,7 +752,7 @@ def _copy_into_archive(svc, account: Account, rows, dest: str, dest_uidv: int, m
         if not new_uid:
             continue
         try:
-            raw = svc.store.read_message(int(account.id), r["stored_path"])
+            raw = svc.store.read_verified(int(account.id), r)
         except Exception as exc:  # noqa: BLE001
             log.warning("Письмо %s не прочитано из архива для переноса: %s", r["id"], exc)
             continue
@@ -758,7 +773,7 @@ def _copy_into_archive(svc, account: Account, rows, dest: str, dest_uidv: int, m
                       1 if has_attach else 0))
     if not batch:
         return []
-    svc.db.add_message_index_batch(batch)
+    svc.db.add_message_index_batch(batch, source_account=account)
     _ensure_folder_state(svc, int(account.id), dest)
     uids = [b[3] for b in batch]
     marks = ",".join("?" * len(uids))
@@ -801,7 +816,7 @@ def move(svc, account: Account, ids: Iterable[int], dest: str, *, actor: str = "
                 for old_uid, r in by_old.items():
                     mid = (r["message_id"] or "").strip()
                     if mid:
-                        found = conn.search_header_messageid(mid)
+                        found = conn.matching_message_uids(mid, r["sha256"])
                         if len(found) == 1:
                             uidmap[old_uid] = int(found[0])
             if uidmap and new_uidv:
@@ -842,11 +857,7 @@ def delete(svc, account: Account, ids: Iterable[int], *, permanent: bool = False
                 result["missing"] += len(gone)
                 uids = sorted(set(mapping.values()))
                 if uids:
-                    conn.add_flags(uids, ["\\Deleted"])
-                    if conn.has_capability("UIDPLUS"):
-                        conn.expunge_uids(uids)
-                    else:
-                        conn.expunge_all()
+                    _erase_uids(conn, uids)
                     result["deleted"] += len(uids)
                 _mark_gone_ids(svc, [r["id"] for r in group])
         _touch_counts(svc, account, {r["folder"] for r in to_erase})
@@ -925,11 +936,7 @@ def empty_folder(svc, account: Account, folder: str, *, actor: str = "") -> Dict
         conn.select(folder, readonly=False)
         uids = conn.search(["ALL"])
         if uids:
-            conn.add_flags(uids, ["\\Deleted"])
-            if conn.has_capability("UIDPLUS"):
-                conn.expunge_uids(uids)
-            else:
-                conn.expunge_all()
+            _erase_uids(conn, uids)
     svc.db.execute("UPDATE messages SET gone=1 WHERE account_id=? AND folder=? AND gone=0", (int(account.id), folder))
     _touch_counts(svc, account, [folder])
     if actor and uids:
@@ -1154,10 +1161,10 @@ def sync_folder(svc, account: Account, folder: str, *, download: bool = True,
                               size, BackupEngine._epoch_to_iso(msg["internaldate"]), ",".join(flags), rel,  # noqa: SLF001
                               digest, subject[:500], from_addr[:300], 1 if has_attach else 0))
                 if len(batch) >= 100:
-                    svc.db.add_message_index_batch(batch)
+                    svc.db.add_message_index_batch(batch, source_account=account)
                     batch.clear()
             if batch:
-                svc.db.add_message_index_batch(batch)
+                svc.db.add_message_index_batch(batch, source_account=account)
             downloaded = len(svc.db.existing_uids(acc_id, folder, uidv) & set(take))
             res["new"] = downloaded
             res["pending"] = max(0, len(new) - downloaded)
@@ -2634,7 +2641,8 @@ def _save_sent_copy(svc, account: Account, data: bytes) -> Optional[str]:
             subject, from_addr, has_attach = BackupEngine._extract_meta(data)  # noqa: SLF001
             mid = BackupEngine._extract_message_id(data)  # noqa: SLF001
             svc.db.add_message_index_batch([(int(account.id), sent, uidv, uid, mid, size, now.isoformat(), "\\Seen",
-                                             rel, digest, subject[:500], from_addr[:300], 1 if has_attach else 0)])
+                                             rel, digest, subject[:500], from_addr[:300], 1 if has_attach else 0)],
+                                           source_account=account)
         except MailArchiverError as exc:
             log.warning("Отправленное письмо не сохранено в архив: %s", exc)
     _touch_counts(svc, account, [sent])

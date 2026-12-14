@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import ftplib
+import hashlib
 import io
 import posixpath
 import re
@@ -525,6 +526,12 @@ class AxigenFTP:
             self.reconnect()
             raise
         return buf.getvalue()
+
+    def hash_file(self, path: str) -> str:
+        """SHA-256 файла на сервере. RETR отдаёт байты блоками, без буфера на всё письмо."""
+        digest = hashlib.sha256()
+        self._call(f"RETR {self.shown(path)}", self.ftp.retrbinary, f"RETR {path}", digest.update, 256 * 1024)
+        return digest.hexdigest()
 
     def stor(self, path: str, data: bytes) -> None:
         """Залить файл (восстановление письма в папку ящика)."""

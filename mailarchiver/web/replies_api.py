@@ -169,12 +169,14 @@ def replies_meta(request: Request):
 
 
 @router.get("/summary")
-def replies_summary(request: Request, q: _Q = Depends()):
+def replies_summary(request: Request, q: _Q = Depends(), refresh: bool = False):
     user = _user(request)
     svc = _svc(request)
     p = q.resolve(svc, user)
-    data = rp.analyze(svc, **p)
-    data["index"] = rp.status(svc, p["account_ids"] if _is_mailbox(user) else None)
+    # Статус свежий при каждом запросе. Не изменяем общий объект сводки из кеша.
+    data = dict(rp.analyze(svc, use_cache=not refresh, **p))
+    data["index"] = rp.status(svc, p["account_ids"])
+    data["coverage"] = rp.period_coverage(svc.db, p["account_ids"], p["since"], p["until"])
     if _is_mailbox(user):
         data["index"].pop("job_id", None)
     return data

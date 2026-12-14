@@ -27,6 +27,7 @@ import ssl
 import threading
 import time
 import urllib.parse
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, Iterator, List, Optional, Tuple
@@ -396,8 +397,15 @@ class S3Client:
 
     def get_to_file(self, key: str, dest: str) -> int:
         """Скачать объект в файл потоком (через .part и атомарную замену)."""
+        return self._read_object(key, dest)[0]
+
+    def digest(self, key: str) -> str:
+        """Прочитать объект целиком без промежуточного файла (включая multipart)."""
+        return self._read_object(key, None)[1]
+
+    def _read_object(self, key: str, dest: Optional[str]) -> Tuple[int, str]:
         path = self._path(key)
-        tmp = dest + ".part"
+        tmp = dest + ".part" if dest else None
         last_exc: Optional[BaseException] = None
         for attempt in range(RETRIES + 1):
             try:
@@ -411,21 +419,27 @@ class S3Client:
                     raise self._error(resp.status, code, message, f"скачивание {key}")
                 expected = resp.getheader("Content-Length")
                 got = 0
-                os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
-                with open(tmp, "wb") as fh:
+                digest = hashlib.sha256()
+                if dest:
+                    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+                with (open(tmp, "wb") if tmp else nullcontext()) as fh:
                     while True:
                         block = resp.read(_READ_CHUNK)
                         if not block:
                             break
-                        fh.write(block)
+                        if fh:
+                            fh.write(block)
+                        else:
+                            digest.update(block)
                         got += len(block)
                 if expected is not None and int(expected) != got:
                     raise ReplicaError(f"Файл {key} скачан не полностью ({got} из {expected} байт).",
                                        retryable=True)
-                os.replace(tmp, dest)
+                if tmp:
+                    os.replace(tmp, dest)
                 if resp.will_close:
                     self._drop_conn()
-                return got
+                return got, digest.hexdigest() if not tmp else ""
             except ReplicaError as exc:
                 last_exc = exc
                 self._drop_conn()
@@ -439,7 +453,7 @@ class S3Client:
                     raise ReplicaError(f"Не удалось скачать {key}: {exc}", retryable=True) from exc
                 time.sleep(2 ** attempt)
             finally:
-                if os.path.exists(tmp):
+                if tmp and os.path.exists(tmp):
                     try:
                         os.unlink(tmp)
                     except OSError:

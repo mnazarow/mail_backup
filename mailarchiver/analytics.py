@@ -902,7 +902,9 @@ def deep_scan(svc, account_id: Optional[int] = None,
         elif text:
             body_kind["text"] += 1
         elif html:
+            from .search import html_to_text
             body_kind["html"] += 1
+            text = html_to_text(html).strip()
         else:
             body_kind["empty"] += 1
         if text:

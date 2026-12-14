@@ -200,3 +200,170 @@ def test_pg_snapshot_and_restore(services, tmp_path):
         other.close_all()
     finally:
         db.close_all()
+
+
+def test_batch_failure_rolls_back_the_first_message(services):
+    """Один и тот же контракт для SQLite и PostgreSQL, в том числе в режиме autocommit."""
+    import sqlite3
+    from mailarchiver.models import Account
+    db = services.db
+    aid = db.create_account(Account(name="Тест", host="mail.test", username="a@example.test"))
+    before = db.count_messages()
+
+    def row(account, uid):
+        return (account, "INBOX", 1, uid, "<one@example.test>", 1, "2026-01-01T00:00:00+00:00",
+                "", "cur/a", "abcd", "Тема", "a@example.test", 0)
+
+    with pytest.raises(sqlite3.IntegrityError):
+        db.add_message_index_batch([row(aid, 1), row(aid + 1000, 2)])
+    assert db.count_messages() == before
+    assert db.add_message_index_batch([row(aid, 1), row(aid, 1)]) == 1
+
+
+@needs_pg
+def test_migration_refuses_foreign_data_before_init(tmp_path, monkeypatch):
+    import psycopg
+    from mailarchiver import dbmigrate
+    from mailarchiver.errors import ConfigError
+    cfg, _ = _sqlite_archive(tmp_path, monkeypatch)
+    schema = "t_foreign_" + os.urandom(5).hex()
+    url = PG + ("&" if "?" in PG else "?") + "schema=" + schema
+    with psycopg.connect(pgcompat.split_url(url)[0], autocommit=True) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+        try:
+            conn.execute(f"CREATE TABLE {schema}.external_notes (id int)")
+            conn.execute(f"INSERT INTO {schema}.external_notes VALUES(42)")
+            for force in (False, True):
+                with pytest.raises(ConfigError):
+                    dbmigrate.migrate(cfg.db_path, url, force=force)
+                assert conn.execute(f"SELECT * FROM {schema}.external_notes").fetchall() == [(42,)]
+                assert not conn.execute("SELECT to_regclass(%s)", (f"{schema}.accounts",)).fetchone()[0]
+        finally:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+@needs_pg
+def test_migration_verifies_before_commit_and_restricts_dependencies(tmp_path, monkeypatch):
+    import psycopg
+    from mailarchiver import dbmigrate
+    from mailarchiver.errors import ConfigError
+    cfg, _ = _sqlite_archive(tmp_path, monkeypatch)
+    schema = "t_owned_" + os.urandom(5).hex()
+    ext = schema + "_neighbor"
+    url = PG + ("&" if "?" in PG else "?") + "schema=" + schema
+    with psycopg.connect(pgcompat.split_url(url)[0], autocommit=True) as conn:
+        conn.execute(f"CREATE SCHEMA {ext}")
+        try:
+            assert dbmigrate.migrate(cfg.db_path, url)["ok"]
+            conn.execute(f"UPDATE {schema}.accounts SET name='Сохранить'")
+            with monkeypatch.context() as patch:
+                patch.setattr(dbmigrate, "_verify", lambda *args: ["Несовпадение числа строк"])
+                with pytest.raises(ConfigError, match="Несовпадение"):
+                    dbmigrate.migrate(cfg.db_path, url, force=True)
+            assert conn.execute(f"SELECT name FROM {schema}.accounts").fetchone()[0] == "Сохранить"
+            conn.execute(f"CREATE TABLE {ext}.notes (aid bigint REFERENCES {schema}.accounts(id))")
+            conn.execute(f"INSERT INTO {ext}.notes SELECT id FROM {schema}.accounts")
+            with pytest.raises(ConfigError, match="другая схема"):
+                dbmigrate.migrate(cfg.db_path, url, force=True)
+            assert conn.execute(f"SELECT COUNT(*) FROM {ext}.notes").fetchone()[0] == 1
+            conn.execute(f"DROP TABLE {ext}.notes")
+            conn.execute(f"CREATE TABLE {ext}.legacy () INHERITS ({schema}.meta)")
+            conn.execute(f"INSERT INTO {ext}.legacy(key,value) VALUES('marker','preserve')")
+            with pytest.raises(ConfigError, match="наследование"):
+                dbmigrate.migrate(cfg.db_path, url, force=True)
+            assert conn.execute(f"SELECT value FROM {ext}.legacy").fetchone()[0] == "preserve"
+            conn.execute(f"DROP TABLE {ext}.legacy")
+            assert dbmigrate.migrate(cfg.db_path, url, force=True)["ok"]
+            conn.execute(f"ALTER TABLE {schema}.messages ADD COLUMN extra TEXT DEFAULT 'old'")
+            with pytest.raises(ConfigError, match="столбцов"):
+                dbmigrate.migrate(cfg.db_path, url, force=True)
+            assert conn.execute(f"SELECT extra FROM {schema}.messages").fetchall() == [("old",)] * 2
+        finally:
+            conn.execute(f"DROP SCHEMA {ext} CASCADE")
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+def test_migration_table_list_comes_from_empty_installation():
+    from mailarchiver import dbmigrate
+    tables = dbmigrate._service_tables()
+    assert {"accounts", "messages", "retention_batches", "case_holds", "mail_fts"} <= tables
+    assert not any(t.startswith(("sqlite_", "mail_fts_")) for t in tables)
+
+
+@pytest.mark.parametrize("name", ["custom_mail", "mail_fts_legacy", "mail_fts_extra"])
+def test_migration_never_silently_skips_an_unknown_table(name):
+    import sqlite3
+    from mailarchiver import dbmigrate
+    from mailarchiver.errors import ConfigError
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        for table in ("accounts", "messages", "meta", "mail_fts_idx", name):
+            conn.execute(f'CREATE TABLE "{table}" (id integer)')
+        with pytest.raises(ConfigError, match="неизвестные таблицы"):
+            dbmigrate._source_tables(conn, {"accounts", "messages", "meta"})
+    finally:
+        conn.close()
+
+
+@needs_pg
+def test_migration_rejects_schema_containing_only_a_function(tmp_path, monkeypatch):
+    import psycopg
+    from mailarchiver import dbmigrate
+    from mailarchiver.errors import ConfigError
+    cfg, _ = _sqlite_archive(tmp_path, monkeypatch)
+    schema = "t_foreign_" + os.urandom(5).hex()
+    url = PG + ("&" if "?" in PG else "?") + "schema=" + schema
+    with psycopg.connect(pgcompat.split_url(url)[0], autocommit=True) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+        try:
+            conn.execute(f"CREATE FUNCTION {schema}.existing() RETURNS int LANGUAGE sql AS $$ SELECT 3 $$")
+            with pytest.raises(ConfigError, match="не пуста"):
+                dbmigrate.migrate(cfg.db_path, url, force=True)
+            assert conn.execute(f"SELECT {schema}.existing()").fetchone()[0] == 3
+            assert not conn.execute("SELECT to_regclass(%s)", (f"{schema}.accounts",)).fetchone()[0]
+        finally:
+            conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+@pytest.mark.parametrize("schema", ["public", "information_schema", "pg_catalog", "pg_temp"])
+def test_migration_rejects_system_schemas_before_ddl(schema):
+    from mailarchiver import dbmigrate
+    from mailarchiver.errors import ConfigError
+    with pytest.raises(ConfigError):
+        dbmigrate._check_destination(None, schema, set(), force=True)
+
+
+@pytest.mark.parametrize("kind,value,expected,fixed", [
+    ("bigint", "9223372036854775807", 9223372036854775807, 0),
+    ("bigint", "1.75", 1, 0),
+    ("integer", b"wrong", None, 1),
+    ("integer", "NaN", None, 1),
+    ("real", "wrong", None, 1),
+    ("numeric", "0.125", 0.125, 0),
+    ("bytea", "тест", "тест".encode(), 0),
+    ("text", b"test\x00string", "teststring", 1),
+])
+def test_conversion_keeps_precision_and_counts_repaired_fields(kind, value, expected, fixed):
+    from mailarchiver import dbmigrate
+    counter = [0]
+    convert = dbmigrate._converter(kind, counter)
+    assert convert(None) is None and convert(value) == expected
+    assert counter == [fixed]
+
+
+@needs_pg
+def test_pg_helpers_refuse_a_preexisting_unrelated_function():
+    """Копия в другой схеме не даёт права заменять функции в public."""
+    import sqlite3
+    import psycopg
+    name = "ma_test_" + os.urandom(8).hex()
+    with psycopg.connect(pgcompat.split_url(PG)[0]) as conn:
+        try:
+            conn.execute(f"CREATE FUNCTION public.{name}(text) RETURNS text LANGUAGE sql AS $$ SELECT 'old' $$")
+            with pytest.raises(sqlite3.OperationalError, match="другим приложением"):
+                pgcompat._ensure_helpers(conn, [
+                    f"CREATE FUNCTION public.{name}(text) RETURNS text LANGUAGE sql AS $$ SELECT 'new' $$"])
+            assert conn.execute(f"SELECT public.{name}('x')").fetchone()[0] == "old"
+        finally:
+            conn.rollback()

@@ -54,7 +54,9 @@ import math
 import re
 import threading
 import time
+import weakref
 from collections import Counter, defaultdict
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from datetime import date, datetime, timedelta, timezone
 from email.parser import BytesHeaderParser
 from email.policy import compat32
@@ -122,6 +124,13 @@ CREATE INDEX IF NOT EXISTS idx_reply_acc_ts ON {TABLE}(account_id, ts);
 CREATE INDEX IF NOT EXISTS idx_reply_ts ON {TABLE}(ts);
 CREATE INDEX IF NOT EXISTS idx_reply_mid ON {TABLE}(mid, account_id);
 CREATE INDEX IF NOT EXISTS idx_reply_parent ON {TABLE}(parent, account_id) WHERE parent IS NOT NULL;
+CREATE TABLE IF NOT EXISTS reply_retry (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS reply_changes (
+    message_id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, mid INTEGER NOT NULL,
+    parent INTEGER, subj INTEGER, ts INTEGER NOT NULL
+);
 CREATE TRIGGER IF NOT EXISTS messages_reply_ad AFTER DELETE ON messages BEGIN
     DELETE FROM {TABLE} WHERE id = old.id;
 END;
@@ -143,6 +152,18 @@ def ensure_schema(conn) -> None:
     if added:
         conn.execute("DELETE FROM meta WHERE key IN (?, ?, ?)", (_META_HIGH, _META_LOW, _META_OWN))
     conn.execute(f"CREATE INDEX IF NOT EXISTS idx_reply_subj ON {TABLE}(account_id, subj, ts) WHERE subj IS NOT NULL")
+    # До удаления сохраняем прежние связи, пока их не убрал messages_reply_ad.
+    # Запись живёт и после DELETE сообщения, чтобы пересчитать ответы коллег и дубли.
+    changes = (f"INSERT INTO reply_changes(message_id,account_id,mid,parent,subj,ts) "
+               f"SELECT id,account_id,mid,parent,subj,ts FROM {TABLE} WHERE id=old.id "
+               "ON CONFLICT(message_id) DO NOTHING;")
+    conn.execute(f"CREATE TRIGGER IF NOT EXISTS messages_reply_bd BEFORE DELETE ON messages BEGIN {changes} END")
+    conn.execute("CREATE TRIGGER IF NOT EXISTS messages_reply_au AFTER UPDATE OF flags, folder, internaldate "
+                 "ON messages WHEN old.folder<>new.folder OR old.internaldate<>new.internaldate OR "
+                 "(instr(lower(COALESCE(old.flags,'')), '\\answered')>0) <> "
+                 "(instr(lower(COALESCE(new.flags,'')), '\\answered')>0) "
+                 f"BEGIN {changes} END")
+    conn.execute("INSERT INTO meta(key,value) VALUES('replies_revision','0') ON CONFLICT(key) DO NOTHING")
     # цепочка переписки в почтовом клиенте (1.17.0): письма с тем же началом цепочки
     conn.execute(f"CREATE INDEX IF NOT EXISTS idx_reply_root ON {TABLE}(root, account_id) WHERE root IS NOT NULL")
     conn.commit()
@@ -543,6 +564,9 @@ def pending_count(db, account_ids: Optional[Sequence[int]] = None) -> int:
             continue
         n += int(db.scalar("SELECT COUNT(*) FROM messages WHERE account_id = ? AND id > ? AND id >= ? AND id <= ?",
                            (int(aid), cursor, low, high)) or 0)
+    n += int(db.scalar(f"SELECT COUNT(*) FROM reply_changes WHERE 1=1{acc}", args) or 0)
+    n += int(db.scalar("SELECT COUNT(*) FROM reply_retry f JOIN messages m ON m.id=f.message_id "
+                       f"WHERE NOT EXISTS (SELECT 1 FROM reply_changes c WHERE c.message_id=m.id){acc}", args) or 0)
     return n
 
 
@@ -593,6 +617,10 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
         event("INFO", f"Поменялись адреса ящиков ({names}{'…' if len(changed) > 10 else ''}) — их письма "
                       "разбираются заново.")
     with db.transaction() as conn:
+        # Неудачные чтения повторяются один раз за запуск, без бесконечного цикла на пропавшем файле.
+        conn.execute("INSERT INTO reply_changes(message_id,account_id,mid,parent,subj,ts) "
+                     f"SELECT r.id,r.account_id,r.mid,r.parent,r.subj,r.ts FROM {TABLE} r JOIN reply_retry f "
+                     "ON f.message_id=r.id WHERE 1=1 ON CONFLICT(message_id) DO NOTHING")
         _set_meta(conn, _META_OWN, json.dumps(fps, sort_keys=True))
         _set_meta(conn, _META_REDO, json.dumps(redo, sort_keys=True))
     total_pending = pending_count(db)
@@ -607,8 +635,16 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
             stopped = "slice"
             break
         phase, redo_acc = "new", None
-        rows = db.query(f"SELECT {_MSG_COLS} FROM messages WHERE id > ? ORDER BY id LIMIT ?", (high, BATCH))
-        if not rows and redo:
+        changes = db.query("SELECT * FROM reply_changes ORDER BY message_id LIMIT ?", (BATCH,))
+        if changes:
+            phase = "changed"
+            marks = ",".join("?" * len(changes))
+            rows = db.query(f"SELECT {_MSG_COLS} FROM messages WHERE id IN (SELECT r.id FROM {TABLE} r "
+                            f"JOIN reply_changes c ON c.account_id=r.account_id AND c.mid=r.mid "
+                            f"WHERE c.message_id IN ({marks})) ORDER BY id", tuple(c["message_id"] for c in changes))
+        else:
+            rows = db.query(f"SELECT {_MSG_COLS} FROM messages WHERE id > ? ORDER BY id LIMIT ?", (high, BATCH))
+        if not changes and not rows and redo:
             redo_acc = next(iter(sorted(redo)))
             phase = "redo"
             rows = db.query(f"SELECT {_MSG_COLS} FROM messages WHERE account_id = ? AND id > ? AND id >= ? "
@@ -618,7 +654,7 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
                 with db.transaction() as conn:
                     _set_meta(conn, _META_REDO, json.dumps(redo, sort_keys=True))
                 continue
-        if not rows and low > 1:
+        if not changes and not rows and low > 1:
             phase = "old"
             rows = db.query(f"SELECT {_MSG_COLS} FROM messages WHERE id < ? ORDER BY id DESC LIMIT ?", (low, BATCH))
             if not rows:
@@ -626,12 +662,14 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
                 with db.transaction() as conn:
                     _set_meta(conn, _META_LOW, "1")
                 continue
-        if not rows:
+        if not changes and not rows:
             break
         batch: List[list] = []
+        failed = set()
         for row in rows:
             rec, err = build_record(svc, ctx, row)
             if err:
+                failed.add(int(row["id"]))
                 errors += 1
                 if errors <= 20 and event is not None:
                     event("WARNING", f"Письмо #{row['id']}: заголовки не прочитаны ({err}) — в индексе без связей "
@@ -643,6 +681,19 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
             if (now_gen[0] if now_gen else "0") != gen:
                 stopped = "reset"
                 break                          # индекс пересобрали во время прохода — порция устарела
+            # Файл читается вне транзакции. Удалённая за это время строка
+            # не должна вернуться в отчёт после того, как сработал триггер.
+            if ids:
+                marks = ",".join("?" * len(ids))
+                lock = " FOR UPDATE" if db.is_pg else ""
+                live = {int(r[0]) for r in conn.execute(f"SELECT id FROM messages WHERE id IN ({marks})" + lock,
+                                                        tuple(ids))}
+                batch = [r for r in batch if r[0] in live]
+                if changes:
+                    conn.execute(f"DELETE FROM reply_retry WHERE message_id IN ({marks})", tuple(ids))
+                if failed:
+                    conn.executemany("INSERT OR IGNORE INTO reply_retry(message_id) VALUES(?)",
+                                     [(mid,) for mid in failed & live])
             # То же письмо в другой папке ящика считается один раз — копия с меньшим id (сохранённая раньше),
             # в каком бы порядке ни шёл разбор (давние письма разбираются от новых к старым).
             seen: Dict[Tuple[int, int], list] = {}
@@ -668,9 +719,18 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
             if demote:
                 conn.executemany(f"UPDATE {TABLE} SET dir = 0 WHERE id = ?", [(i,) for i in demote])
             conn.executemany(_INSERT, [tuple(r) for r in batch])
-            _link(conn, {r[2] for r in batch if r[5] != SKIP and r[2] > 0} | {r[3] for r in batch if r[3]},
-                  {(r[1], r[13], r[11]) for r in batch if r[13] is not None and r[5] != SKIP})
-            if phase == "new":
+            mids = {r[2] for r in batch if r[5] != SKIP and r[2] > 0} | {r[3] for r in batch if r[3]}
+            subjects = {(r[1], r[13], r[11]) for r in batch if r[13] is not None and r[5] != SKIP}
+            for change in changes:
+                mids.update((change["mid"], change["parent"]))
+                if change["subj"] is not None:
+                    subjects.add((change["account_id"], change["subj"], change["ts"]))
+            _link(conn, mids, subjects)
+            conn.execute("UPDATE meta SET value=CAST(value AS BIGINT)+1 WHERE key='replies_revision'")
+            if phase == "changed":
+                conn.executemany("DELETE FROM reply_changes WHERE message_id=?",
+                                 [(c["message_id"],) for c in changes])
+            elif phase == "new":
                 high = max(ids)
                 _set_meta(conn, _META_HIGH, str(high))
             elif phase == "redo":
@@ -691,6 +751,8 @@ def reset_index(db) -> None:
     """Очистить индекс ответов — следующий проход разберёт архив заново (от новых писем к старым)."""
     with db.transaction() as conn:
         conn.execute(f"DELETE FROM {TABLE}")
+        conn.execute("DELETE FROM reply_changes")
+        conn.execute("DELETE FROM reply_retry")
         conn.execute("DELETE FROM meta WHERE key IN (?, ?, ?)", (_META_HIGH, _META_LOW, _META_REDO))
         conn.execute("INSERT INTO meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET "
                      "value=CAST(COALESCE(value, '0') AS INTEGER) + 1", (_META_GEN,))
@@ -702,9 +764,47 @@ def indexed_since(db) -> Optional[str]:
     high, low, _redo = _marks(db)
     if high is None or low is None or low <= 1:
         return None
-    if db.scalar("SELECT 1 FROM messages WHERE id < ? LIMIT 1", (low,)) is None:
+    if _redo or db.scalar("SELECT 1 FROM reply_changes LIMIT 1") or db.scalar("SELECT 1 FROM reply_retry LIMIT 1"):
         return None
-    return db.scalar("SELECT MIN(internaldate) FROM messages WHERE id >= ? AND id <= ?", (low, high))
+    since = db.scalar("SELECT MIN(internaldate) FROM messages WHERE id >= ? AND id <= ?", (low, high))
+    if not since:
+        return None
+    # Более высокий номер не гарантирует более позднюю дату, например при импорте.
+    if db.scalar("SELECT 1 FROM messages WHERE (id<? OR id>?) AND "
+                 "(internaldate IS NULL OR internaldate='' OR internaldate>=?) LIMIT 1", (low, high, since)):
+        return None
+    return since if db.scalar("SELECT 1 FROM messages WHERE id < ? LIMIT 1", (low,)) else None
+
+
+def period_coverage(db, account_ids: Optional[Sequence[int]], since: Optional[int], until: int) -> Dict:
+    """Покрытие по дате приёма, доступной до разбора заголовка Date, без фильтра по виду письма."""
+    where, args = [], []
+    if account_ids is not None:
+        marks = ",".join("?" * len(account_ids)) or "NULL"
+        where.append(f"m.account_id IN ({marks})")
+        args.extend(int(i) for i in account_ids)
+    if since is not None:
+        where.append("m.internaldate >= ?")
+        args.append(datetime.fromtimestamp(since, timezone.utc).isoformat())
+    where.append("m.internaldate < ?")
+    args.append(datetime.fromtimestamp(until, timezone.utc).isoformat())
+    # Адреса ящика могли измениться. До окончания его пересчёта не считаем
+    # прежнее направление и связи достоверными.
+    redo = _marks(db)[2]
+    rows = db.query(
+        "SELECT m.account_id, COUNT(*) AS total, COUNT(f.message_id) AS errors, "
+        "SUM(CASE WHEN r.id IS NOT NULL AND f.message_id IS NULL AND c.message_id IS NULL THEN 1 ELSE 0 END) "
+        f"AS parsed FROM messages m LEFT JOIN {TABLE} r ON r.id=m.id "
+        "LEFT JOIN reply_retry f ON f.message_id=m.id LEFT JOIN reply_changes c ON c.message_id=m.id "
+        f"WHERE {' AND '.join(where)} GROUP BY m.account_id ORDER BY m.account_id", tuple(args))
+    by_account = []
+    for r in rows:
+        aid = int(r["account_id"])
+        ready = 0 if str(aid) in redo else int(r["parsed"])
+        by_account.append({"account_id": aid, "total": int(r["total"]), "indexed": ready,
+                           "errors": int(r["errors"]), "pending": int(r["total"]) - ready})
+    counts = {k: sum(row[k] for row in by_account) for k in ("total", "indexed", "errors", "pending")}
+    return {**counts, "by_account": by_account, "since": since, "until": until}
 
 
 def status(svc, account_ids: Optional[Sequence[int]] = None) -> Dict:
@@ -743,6 +843,7 @@ class Schedule:
         self.start = start_min * 60
         self.end = end_min * 60
         self._off: Dict[int, int] = {}
+        self._shifts: Dict[int, Tuple[int, int]] = {}
 
     def offset(self, ts: int) -> int:
         key = ts // 3600
@@ -773,18 +874,19 @@ class Schedule:
         """Сколько рабочих секунд между t0 и t1."""
         if t1 <= t0:
             return 0
-        off = self.offset(t0)
-        l0, l1 = t0 + off, t1 + off
-        d0, d1 = l0 // 86400, l1 // 86400
-        if d1 - d0 > 400:                  # больше года — дальше не важно для времени ответа
-            d1 = d0 + 400
-            l1 = d1 * 86400 + 86399
+        d0, d1 = self.local(t0) // 86400, self.local(t1) // 86400
         total = 0
         for d in range(d0, d1 + 1):
             if ((d + 3) % 7 + 1) not in self.days:
                 continue
-            ws, we = d * 86400 + self.start, d * 86400 + self.end
-            total += max(0, min(we, l1) - max(ws, l0))
+            bounds = self._shifts.get(d)
+            if bounds is None:
+                local = datetime(1970, 1, 1, tzinfo=self.tz) + timedelta(days=d)
+                bounds = (int((local + timedelta(seconds=self.start)).timestamp()),
+                          int((local + timedelta(seconds=self.end)).timestamp()))
+                self._shifts[d] = bounds
+            ws, we = bounds
+            total += max(0, min(we, t1) - max(ws, t0))
         return total
 
 
@@ -974,6 +1076,7 @@ def _choose_bucket(days: float) -> str:
 
 _cache: Dict[tuple, Tuple[float, Dict]] = {}
 _cache_lock = threading.Lock()
+_inflight: Dict[tuple, Future] = {}
 _CACHE_TTL_S = 300.0
 
 
@@ -996,16 +1099,34 @@ def _reply_of(row, match_subject: bool) -> Optional[int]:
     return row[R_REPLY]
 
 
-def _tuples(db, sql: str, params: tuple) -> List[tuple]:
+_READ_PAGE = 4096
+
+
+def _tuples(db, sql: str, params: tuple, *, order: str = "") -> Iterable[tuple]:
+    """SQLite отдаёт по одной строке. Драйвер PostgreSQL буферизует результат, ограничиваем его порциями."""
     cur = db.connect().cursor()
     cur.row_factory = None
     try:
-        return cur.execute(sql, params).fetchall()
+        direction, op = ("DESC", "<") if order == "new" else ("ASC", ">")
+        alias = "r." if order else ""
+        sort = f" ORDER BY {alias}ts {direction}, {alias}id {direction}"
+        if not db.is_pg:
+            yield from cur.execute(sql + (sort if order else ""), params)
+            return
+        after = ""
+        args = params
+        while True:
+            rows = cur.execute(sql + after + sort + " LIMIT ?", (*args, _READ_PAGE)).fetchall()
+            yield from rows
+            if len(rows) < _READ_PAGE:
+                break
+            after = f" AND ({alias}ts, {alias}id) {op} (?, ?)"
+            args = (*params, rows[-1][R_TS], rows[-1][R_ID])
     finally:
         cur.close()
 
 
-def _fetch(db, account_ids: Optional[Sequence[int]], since: int, until: int) -> List[tuple]:
+def _fetch(db, account_ids: Optional[Sequence[int]], since: int, until: int) -> Iterable[tuple]:
     if account_ids is None:
         return _tuples(db, f"SELECT {_COLS} FROM {TABLE} WHERE ts >= ? AND ts < ? AND dir IN (1, 2)", (since, until))
     ids = [int(i) for i in account_ids]
@@ -1085,17 +1206,53 @@ def analyze(svc, *, account_ids: Optional[Sequence[int]] = None, since: Optional
         first = db.scalar(f"SELECT MIN(ts) FROM {TABLE} WHERE dir IN (1, 2)")
         since = int(first) if first is not None else until - 30 * 86400
     since, until = int(since), int(until)
-    key = (tuple(sorted(account_ids)) if account_ids is not None else None, since, until, tuple(sorted(kinds)),
+    end_key = ("minute", until // 60) if use_cache and abs(until - now) <= 2 else until
+    key = (weakref.ref(db), tuple(sorted(account_ids)) if account_ids is not None else None, since, end_key, tuple(sorted(kinds)),
+           db.get_meta("replies_revision"),
            scope, addressed, incoming, opts["sla_hours"], opts["sla_business"], now if not use_cache else None,
            db.get_meta(_META_HIGH), db.get_meta(_META_LOW), db.get_meta(_META_REDO), db.get_meta(_META_GEN),
            json.dumps(sorted(opts["exclude"])), opts["match_subject"],
            opts["work_days"], opts["work_start"], opts["work_end"],
            str(svc.rt("replies", "internal_domains")), str(svc.rt("scheduler", "timezone")))
-    if use_cache:
+    def calculate():
+        return _calculate(svc, account_ids, since, until, kinds, scope, addressed, incoming, opts, now)
+
+    if not use_cache:
+        _cache_clear()
+        return calculate()
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and time.time() - hit[0] < _CACHE_TTL_S:
+            return hit[1]
+        running = _inflight.get(key)
+        if running is None:
+            pending = _inflight[key] = Future()
+    if running is not None:
+        # Параллельные запросы одного отчёта делят результат. Не держим
+        # синхронные потоки REST надолго, если расчёт большого архива ещё идёт.
+        try:
+            return running.result(timeout=1)
+        except FutureTimeout:
+            from .errors import ValidationError
+            raise ValidationError("Сводка ответов ещё рассчитывается. Повторите запрос через минуту.") from None
+    try:
+        result = calculate()
         with _cache_lock:
-            hit = _cache.get(key)
-            if hit and time.time() - hit[0] < _CACHE_TTL_S:
-                return hit[1]
+            if len(_cache) >= 64:
+                _cache.clear()
+            _cache[key] = (time.time(), result)
+        pending.set_result(result)
+        return result
+    except BaseException as exc:
+        pending.set_exception(exc)
+        raise
+    finally:
+        with _cache_lock:
+            _inflight.pop(key, None)
+
+
+def _calculate(svc, account_ids, since, until, kinds, scope, addressed, incoming, opts, now) -> Dict:
+    db = svc.db
     started = time.time()
     ctx = Context(svc)
     sched = Schedule(svc.local_tz(), opts["work_days"], opts["work_start"], opts["work_end"])
@@ -1124,18 +1281,24 @@ def analyze(svc, *, account_ids: Optional[Sequence[int]] = None, since: Optional
                         "kinds": sorted(kinds), "scope": flt.scope, "addressed": flt.addressed,
                         "incoming": flt.incoming,
                         "internal_domains": sorted(ctx.org_domains)[:50], "timezone": str(svc.local_tz())}
+    result["as_of"] = datetime.fromtimestamp(now, timezone.utc).isoformat()
     result["generated_at"] = datetime.now(timezone.utc).isoformat()
     result["took_ms"] = int((time.time() - started) * 1000)
-    with _cache_lock:
-        if len(_cache) > 64:
-            _cache.clear()
-        _cache[key] = (time.time(), result)
     return result
 
 
 def _new_trend() -> Dict:
     return {"in": 0, "ontime": 0, "late": 0, "flag": 0, "waiting": 0, "overdue": 0, "delays": [], "out": 0,
             "out_replied": 0, "waits": []}
+
+
+def _remaining_sla(start: int, now: int, sched: Schedule, business: bool, sla: int) -> int:
+    """Отрицательное значение — срок вышел. В точный момент срока ответ ещё считается своевременным."""
+    return sla - (sched.business_seconds(start, now) if business else now - start)
+
+
+def _due_soon(start: int, now: int, remaining: int) -> bool:
+    return start <= now and 0 <= remaining <= 3600
 
 
 class _Pass:
@@ -1147,6 +1310,7 @@ class _Pass:
         self.full = full
         self.sla = int(opts["sla_hours"] * 3600)
         self.sla_business = bool(opts["sla_business"])
+        self.due_soon = 0
         self.match_subject = bool(opts["match_subject"])
         self.by_subject = [0, 0]                # ответов найдено по теме: на входящие, на исходящие
         self.bucket = bucket
@@ -1184,10 +1348,6 @@ class _Pass:
             t = self.trend[k] = _new_trend()
         return t
 
-    def _span(self, start: int, end: int) -> int:
-        """Задержка для сравнения со сроком — в календарных или рабочих секундах."""
-        return self.sched.business_seconds(start, end) if self.sla_business else end - start
-
     def run(self, rows) -> None:
         full = self.full
         flt = self.flt
@@ -1222,7 +1382,14 @@ class _Pass:
                 th = threads.get(root)
                 if th is None:
                     # [письма (отпечатки), первое, последнее, id последнего, ящики, входящие, исходящие]
-                    th = threads[root] = [set(), ts, ts, row[R_ID], set(), set(), set()]
+                    # У одиночного сообщения не нужны четыре хеш-таблицы.
+                    one = (row[R_MID],)
+                    threads[root] = [one, ts, ts, row[R_ID], (row[R_ACC],),
+                                     one if d == IN else (), one if d == OUT else ()]
+                    continue
+                if isinstance(th[0], tuple):
+                    for idx in (0, 4, 5, 6):
+                        th[idx] = set(th[idx])
                 th[0].add(row[R_MID])
                 th[4].add(row[R_ACC])
                 if ts < th[1]:
@@ -1252,7 +1419,10 @@ class _Pass:
                 bdelay = self.sched.business_seconds(ts, end)
             late = (bdelay if self.sla_business else delay) > self.sla
         elif status == 0:
-            overdue = self._span(ts, self.now) > self.sla
+            left = _remaining_sla(ts, self.now, self.sched, self.sla_business, self.sla)
+            overdue = left < 0
+            if _due_soon(ts, self.now, left):
+                self.due_soon += 1
         t = self._trend(local)
         t["in"] += 1
         if row[R_PARENT] is not None:
@@ -1350,7 +1520,11 @@ class _Pass:
         return {
             "in_total": g.n, "answered": g.answered, "answered_pct": _rate(g.answered, g.n),
             "own": g.own, "colleague": g.coll, "flag": g.flag, "unanswered": g.none,
+            "by_headers": g.own + g.coll - self.by_subject[0],
+            "by_headers_pct": _rate(g.own + g.coll - self.by_subject[0], g.n),
             "unanswered_pct": _rate(g.none, g.n), "overdue": g.overdue, "waiting": g.none - g.overdue,
+            "due_soon": self.due_soon,
+            "sla_total": g.ontime + g.late + g.overdue, "sla_excluded": g.none - g.overdue + g.flag,
             "ontime": g.ontime, "late": g.late, "sla_pct": _rate(g.ontime, g.ontime + g.late + g.overdue),
             "in_followups": self.followups[0], "in_followups_unanswered": self.followups[1],
             "by_subject_in": self.by_subject[0], "by_subject_out": self.by_subject[1],
@@ -1528,7 +1702,10 @@ class _Pass:
 LIST_MODES = {
     "unanswered": "Входящие без ответа",
     "overdue": "Входящие без ответа, срок вышел",
+    "due_soon": "До срока не больше часа",
+    "ontime": "Отвечены в срок",
     "late": "Отвечены позже срока",
+    "flag_only": "Только флаг «Отвечено»",
     "answered": "Отвеченные входящие",
     "out_noreply": "Исходящие без ответа",
     "out_replied": "Исходящие, на которые ответили",
@@ -1572,10 +1749,13 @@ def list_messages(svc, *, mode: str, account_ids: Optional[Sequence[int]] = None
         params += ids
     # связь по теме может быть выключена — тогда её ответ не в счёт: такие строки отбираются в Python
     loose = "" if opts["match_subject"] else " OR r.reply_how = 2"
-    if mode in ("unanswered", "overdue"):
+    if mode in ("unanswered", "overdue", "due_soon"):
         where.append(f"(r.reply_ts IS NULL{loose}) AND r.other_ts IS NULL AND r.flag_ans = 0")
-    elif mode in ("late", "answered"):
-        where.append("(r.reply_ts IS NOT NULL OR r.other_ts IS NOT NULL)")
+    elif mode == "flag_only":
+        where.append(f"(r.reply_ts IS NULL{loose}) AND r.other_ts IS NULL AND r.flag_ans=1")
+    elif mode in ("ontime", "late", "answered"):
+        flag = " OR r.flag_ans=1" if mode == "answered" else ""
+        where.append(f"(r.reply_ts IS NOT NULL OR r.other_ts IS NOT NULL{flag})")
     elif mode == "out_noreply":
         where.append(f"(r.reply_ts IS NULL{loose})")
     else:
@@ -1583,42 +1763,49 @@ def list_messages(svc, *, mode: str, account_ids: Optional[Sequence[int]] = None
     text = (q or "").strip().lower()
     if text:
         esc = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        where.append("(lower(r.peer) LIKE ? ESCAPE '\\' OR lower(COALESCE(m.subject, '')) LIKE ? ESCAPE '\\')")
+        where.append("(ma_lower(r.peer) LIKE ? ESCAPE '\\' OR ma_lower(COALESCE(m.subject, '')) LIKE ? ESCAPE '\\')")
         params += [f"%{esc}%", f"%{esc}%"]
     cols = ", ".join("r." + c.strip() for c in _COLS.split(","))
     rows = _tuples(db, f"SELECT {cols} FROM {TABLE} r JOIN messages m ON m.id = r.id WHERE {' AND '.join(where)}",
-                   tuple(params))
-    picked: List[Tuple[int, int, Optional[int], int]] = []
+                   tuple(params), order=order)
+    page: List[Tuple[int, int, Optional[int], int, Optional[int]]] = []
+    offset = max(0, int(offset))
+    limit = max(1, min(int(limit), LIST_MAX))
+    total = 0
     for r in rows:
         if not flt.keep(r, flt.kind_of(r)):
             continue
         ts = int(r[R_TS])
         own_reply = _reply_of(r, opts["match_subject"])
         first = own_reply if own_reply is not None else r[R_OTHER]
-        if mode in ("late", "answered", "out_replied") and first is None:
+        if first is None and (mode in ("ontime", "late", "out_replied") or (mode == "answered" and not r[R_FLAG])):
             continue                           # ответ был найден только по теме, а связь по теме выключена
-        if mode in ("unanswered", "overdue", "out_noreply") and own_reply is not None:
+        if mode in ("unanswered", "overdue", "due_soon", "out_noreply") and own_reply is not None:
             continue
-        if mode in ("overdue", "late"):
-            end = now if mode == "overdue" else max(ts, int(first))
-            span = sched.business_seconds(ts, end) if opts["sla_business"] else end - ts
-            if span <= sla:
+        remaining = None
+        if mode in ("overdue", "due_soon"):
+            remaining = _remaining_sla(ts, now, sched, opts["sla_business"], sla)
+            if not (remaining < 0 if mode == "overdue" else _due_soon(ts, now, remaining)):
                 continue
-        picked.append((ts, int(r[R_ID]), int(first) if first is not None else None, int(r[R_ACC])))
-    picked.sort(key=lambda x: (x[0], x[1]), reverse=(order == "new"))
-    total = len(picked)
-    offset = max(0, int(offset))
-    page = picked[offset:offset + max(1, min(int(limit), LIST_MAX))]
+        elif mode in ("ontime", "late"):
+            end = max(ts, int(first))
+            span = sched.business_seconds(ts, end) if opts["sla_business"] else end - ts
+            if (span <= sla) != (mode == "ontime"):
+                continue
+        if offset <= total < offset + limit:
+            page.append((ts, int(r[R_ID]), int(first) if first is not None else None, int(r[R_ACC]), remaining))
+        total += 1
     details: Dict[int, Dict] = {}
-    if page:
-        marks = ",".join("?" * len(page))
+    for start in range(0, len(page), 500):
+        chunk = page[start:start + 500]
+        marks = ",".join("?" * len(chunk))
         for r in db.query(f"SELECT m.id, m.folder, m.subject, m.from_addr, m.size, a.name AS account_name, "
                           f"r.peer, r.domains, r.kind, r.addressed, r.reply_id, r.parent, r.rcpt, r.reply_how "
                           f"FROM messages m JOIN {TABLE} r ON r.id = m.id LEFT JOIN accounts a ON a.id = m.account_id "
-                          f"WHERE m.id IN ({marks})", tuple(p[1] for p in page)):
+                          f"WHERE m.id IN ({marks})", tuple(p[1] for p in chunk)):
             details[int(r["id"])] = dict(r)
     items = []
-    for ts, mid, first, aid in page:
+    for ts, mid, first, aid, remaining in page:
         d = details.get(mid) or {}
         delay = (first - ts) if first is not None else None
         items.append({"id": mid, "account_id": aid, "account_name": d.get("account_name") or f"#{aid}",
@@ -1628,8 +1815,10 @@ def list_messages(svc, *, mode: str, account_ids: Optional[Sequence[int]] = None
                       "kind_label": KIND_LABELS.get(int(d.get("kind") or 0), ""),
                       "addressed": d.get("addressed"), "rcpt": d.get("rcpt"), "ts": ts,
                       "date": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
+                      "remaining_s": remaining,
                       "age_s": now - ts, "delay_s": max(0, delay) if delay is not None else None,
-                      "reply_id": d.get("reply_id"), "is_reply": d.get("parent") is not None,
+                      "flag_only": mode in ("answered", "flag_only") and first is None,
+                      "reply_id": d.get("reply_id") if first is not None else None, "is_reply": d.get("parent") is not None,
                       "by_subject": d.get("reply_how") == 2 and delay is not None})
     return {"items": items, "total": total, "offset": offset, "mode": mode, "title": LIST_MODES[mode],
             "sla_hours": opts["sla_hours"], "sla_business": opts["sla_business"]}
@@ -1651,13 +1840,17 @@ def list_csv(svc, tz, listing: Dict) -> str:
     buf = io.StringIO()
     buf.write("﻿")
     w = csv.writer(buf, delimiter=";", lineterminator="\r\n")
-    w.writerow(["Дата", "Ящик", "Папка", "Собеседник", "Тема", "Тип", "Ждёт / ответ через", "Секунд", "Ответ найден"])
+    due_soon = listing.get("mode") == "due_soon"
+    column = "Осталось до срока" if due_soon else "Ждёт / ответ через"
+    w.writerow(["Дата", "Ящик", "Папка", "Собеседник", "Тема", "Тип", column, "Секунд", "Ответ найден"])
     for it in listing["items"]:
         when = datetime.fromtimestamp(it["ts"], tz).strftime("%d.%m.%Y %H:%M")
-        span = it["delay_s"] if it["delay_s"] is not None else it["age_s"]
+        span = it["delay_s"] if it["delay_s"] is not None or it.get("flag_only") else it["age_s"]
+        if due_soon:
+            span = it["remaining_s"]
         how = "" if it["delay_s"] is None else ("по теме" if it.get("by_subject") else "по заголовкам")
         w.writerow([when, it["account_name"], it["folder"], it["peer"], _csv_safe(it["subject"]), it["kind_label"],
-                    _human_delay(span), int(span or 0), how])
+                    "0 мин" if due_soon and span == 0 else _human_delay(span), int(span) if span is not None else "", "по флагу" if it.get("flag_only") else how])
     return buf.getvalue()
 
 

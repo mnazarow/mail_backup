@@ -447,7 +447,7 @@ copy_source(){
   info "Копирование файлов в $APP_DIR…"
   mkdir -p "$APP_DIR"
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete --exclude 'venv' --exclude '__pycache__' --exclude '.git' --exclude 'data' \
+    rsync -ac --delete --exclude 'venv' --exclude '__pycache__' --exclude '.git' --exclude 'data' \
       --exclude '/wheels' "$SRC_DIR"/ "$APP_DIR"/ || { err "Не удалось скопировать файлы в $APP_DIR."; exit 1; }
   else
     # Без rsync: раньше ошибка копирования глоталась («|| true»), и установка

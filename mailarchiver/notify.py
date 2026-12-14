@@ -62,7 +62,13 @@ class Notifier:
             try:
                 item = self._queue.get(timeout=30)
             except queue.Empty:
-                return
+                # Задание могло поступить между тайм-аутом и проверкой is_alive().
+                # Под тем же замком либо продолжаем работу, либо передаём её следующему потоку.
+                with self._lock:
+                    if self._queue.empty():
+                        self._worker = None
+                        return
+                continue
             if time.time() < self._paused_until:
                 log.warning("Уведомление «%s» не отправлено: SMTP недавно не отвечал.", item[2])
                 continue
@@ -147,11 +153,13 @@ class Notifier:
         data = _post(f"{base}/bot{token}/sendMessage", payload, {"Content-Type": "application/json"},
                      secret_in_url=token)
         try:
-            ok = bool(json.loads(data.decode("utf-8", "replace")).get("ok"))
+            reply = json.loads(data.decode("utf-8", "replace"))
+            ok = isinstance(reply, dict) and reply.get("ok") is True
         except ValueError:
             ok = False
         if not ok:
-            raise RuntimeError("Telegram не принял сообщение: " + data.decode("utf-8", "replace")[:200])
+            reason = data.decode("utf-8", "replace").replace(token, "***")
+            raise RuntimeError("Telegram не принял сообщение: " + reason[:200])
         log.info("Уведомление отправлено в Telegram: %s", subject)
 
     # --- вебхук ---

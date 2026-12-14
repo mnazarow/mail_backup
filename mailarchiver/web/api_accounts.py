@@ -630,7 +630,7 @@ def diagnose_account_folders(request: Request, account_id: int,
         if row.get("verdict") == "broken" and grace and row["fails"] > grace:
             row["detail"] += (f"; не открывается {row['fails']} прогонов подряд"
                               f"{' с ' + row['since'] if row['since'] else ''} — "
-                              f"заданием больше не считается ошибкой")
+                              f"папка известна как нечитаемая, копия остаётся неполной")
     result["grace_runs"] = grace
     svc.db.add_audit(user["username"], "account_folders_diagnose",
                      f"{acc.name}: проблемных папок {len(result.get('broken_folders') or [])}")

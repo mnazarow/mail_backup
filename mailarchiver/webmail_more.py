@@ -18,6 +18,7 @@ import time
 import unicodedata
 from datetime import datetime, timezone
 from email import message_from_bytes, policy
+from email.header import Header
 from email.message import EmailMessage
 from email.utils import format_datetime, make_msgid, parseaddr
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -484,15 +485,19 @@ def report_phishing(svc, account: Account, ids: Sequence[int], *, actor: str = "
         msg = EmailMessage(policy=policy.SMTP)
         msg["From"] = wm.display_addr(ident["display_name"], ident["address"])
         msg["To"] = to
-        msg["Subject"] = "Подозрительное письмо: " + ((rows[0]["subject"] or "без темы") if len(rows) == 1
-                                                      else f"писем {len(rows)}")
+        # В Python 3.11 стандартная свёртка русской темы теряет пробел между
+        # encoded-word. Header помещает пробел внутрь закодированного текста.
+        title = (rows[0]["subject"] or "без темы") if len(rows) == 1 else f"писем {len(rows)}"
+        subject = Header("Подозрительное письмо: " + " ".join(title.splitlines()), "utf-8",
+                         header_name="Subject", maxlinelen=74)
+        msg.set_raw("Subject", subject.encode(linesep="\r\n"))
         msg["Date"] = format_datetime(datetime.now(timezone.utc).astimezone())
         domain = ident["address"].split("@", 1)[1] if "@" in ident["address"] else None
         msg["Message-ID"] = make_msgid(domain=domain)
         msg.set_content(f"Ящик «{account.name}» ({ident['address']}) сообщает о подозрительном письме. "
                         f"Исходные письма — во вложении целиком, со всеми заголовками.\n")
         for i, r in enumerate(rows, 1):
-            raw = svc.store.read_message(int(account.id), r["stored_path"])
+            raw = svc.store.read_verified(int(account.id), r)
             msg.add_attachment(message_from_bytes(raw, policy=policy.default),
                                filename=wm._eml_name(r["subject"] or "", i))  # noqa: SLF001
         wm._smtp_send(svc, account, ident, ident["address"], [to], msg.as_bytes())  # noqa: SLF001
@@ -1008,12 +1013,8 @@ def drop_server_copy(svc, account: Account, row) -> None:
     try:
         with wm.pool(svc).session(account) as conn:
             info = conn.select(sc["folder"], readonly=False)
-            if int(info.get("uidvalidity") or 0) == int(sc.get("uidv") or 0):
-                conn.add_flags([int(sc["uid"])], ["\\Deleted"])
-                if conn.has_capability("UIDPLUS"):
-                    conn.expunge_uids([int(sc["uid"])])
-                else:
-                    conn.expunge_all()
+            if info.get("uidvalidity") and int(info["uidvalidity"]) == int(sc.get("uidv") or 0):
+                wm._erase_uids(conn, [int(sc["uid"])])  # noqa: SLF001
         svc.db.execute("UPDATE messages SET gone=1 WHERE account_id=? AND folder=? AND uidvalidity=? AND uid=?",
                        (int(account.id), sc["folder"], int(sc.get("uidv") or 0), int(sc["uid"])))
     except (MailArchiverError, ValidationError) as exc:

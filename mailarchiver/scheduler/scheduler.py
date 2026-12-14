@@ -17,6 +17,7 @@ APScheduler. Поддерживаются два вида триггеров:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -121,6 +122,8 @@ class SchedulerService:
                 self._sched.remove_job(job.id)
         was_enabled, self._enabled = self._enabled, enabled
         if not enabled:
+            for job_id in (self.DRILL_JOB_ID, self.REPLICA_JOB_ID):
+                self.services.db.delete_meta("scheduler_window_" + job_id)
             if was_enabled or catch_up:
                 log.info("Планировщик отключён в настройках: расписания не выполняются.")
             return
@@ -131,8 +134,8 @@ class SchedulerService:
                 log.error("Не удалось добавить расписание #%s: %s", row["id"], exc)
         self._reload_employees_sync()
         self._reload_retention_sweep()
-        self._reload_restore_drill()
-        self._reload_replica()
+        self._reload_restore_drill(catch_up=catch_up)
+        self._reload_replica(catch_up=catch_up)
         self._reload_summary()
         self._reload_axigen_sync()
         self._reload_mailserver_syncs()
@@ -180,19 +183,48 @@ class SchedulerService:
         except Exception:  # noqa: BLE001
             log.exception("Ошибка при постановке синхронизации сотрудников")
 
+    def _register_recoverable(self, job_id, job_type, trigger, callback, catch_up, destination=""):
+        """Догонять только подтверждённое прежнее расписание. На новом месте отправку не начинать."""
+        key = "scheduler_window_" + job_id
+        db = self.services.db
+        if trigger is None:
+            db.delete_meta(key)
+            return
+        job = self._sched.add_job(callback, trigger, id=job_id, **self._job_kwargs())
+        rule = json.dumps([job_type, str(trigger), str(self._timezone()), destination])
+        fingerprint = hashlib.sha256(rule.encode()).hexdigest()
+        try:
+            previous = json.loads(db.get_meta(key) or "{}")
+        except ValueError:
+            previous = {}
+        first = _parse_iso(previous.get("first")) if isinstance(previous, dict) else None
+        if first is None or previous.get("rule") != fingerprint:
+            if job.next_run_time:
+                db.set_meta(key, json.dumps({"rule": fingerprint, "first": job.next_run_time.isoformat()}))
+            else:
+                db.delete_meta(key)
+            return
+        if not catch_up or first > datetime.now(timezone.utc):
+            return
+        # История заданий отличает обычное срабатывание от пропуска при перезапуске.
+        last = _parse_iso(db.scalar("SELECT created_at FROM jobs WHERE type=? AND created_by='scheduler' "
+                                    "ORDER BY id DESC LIMIT 1", (job_type,)))
+        if self._missed(trigger, after=last, first=first) is not None:
+            callback()    # повторно проверяет активные задания и настройки
+
     # -- проверка восстановления (1.21.0) ------------------------------------
     DRILL_JOB_ID = "restore_drill"
 
-    def _reload_restore_drill(self) -> None:
-        if not bool(self.services.rt("drill", "enabled")):
-            return
-        trigger = self._cron_trigger(self.services.rt("drill", "cron") or "15 5 1 * *", "проверки восстановления")
-        if trigger is None:
-            return
-        self._sched.add_job(self._fire_restore_drill, trigger, id=self.DRILL_JOB_ID, **self._job_kwargs())
+    def _reload_restore_drill(self, catch_up: bool = False) -> None:
+        trigger = None
+        if self.services.rt("drill", "enabled"):
+            trigger = self._cron_trigger(self.services.rt("drill", "cron") or "15 5 1 * *", "проверки восстановления")
+        self._register_recoverable(self.DRILL_JOB_ID, JobType.RESTORE_DRILL, trigger, self._fire_restore_drill, catch_up)
 
     def _fire_restore_drill(self) -> None:
         try:
+            if not self.services.rt("scheduler", "enabled") or not self.services.rt("drill", "enabled"):
+                return
             if any(job["type"] == JobType.RESTORE_DRILL for job in self.services.db.active_jobs()):
                 return
             job_id = self.services.queue.enqueue(JobType.RESTORE_DRILL, None, {}, priority=9, created_by="scheduler")
@@ -237,32 +269,40 @@ class SchedulerService:
     # -- копия вне сервера и снимок базы ------------------------------------
     REPLICA_JOB_ID = "replica_sync"
 
-    def _reload_replica(self) -> None:
+    def _reload_replica(self, catch_up: bool = False) -> None:
         """Ежедневно в replica.cron: копия вне сервера (со снимком базы) или только снимок базы."""
         svc = self.services
         try:
             keep = int(svc.rt("replica", "db_snapshot_keep") or 0)
         except (TypeError, ValueError):
             keep = 0
-        if not bool(svc.rt("replica", "enabled")) and keep <= 0:
-            return
-        trigger = self._cron_trigger(svc.rt("replica", "cron") or "0 6 * * *", "копии вне сервера")
-        if trigger is None:
-            return
-        self._sched.add_job(self._fire_replica, trigger, id=self.REPLICA_JOB_ID, **self._job_kwargs())
+        enabled = bool(svc.rt("replica", "enabled"))
+        trigger = None
+        destination = ""
+        if enabled or keep > 0:
+            trigger = self._cron_trigger(svc.rt("replica", "cron") or "0 6 * * *", "копии вне сервера")
+        if enabled:
+            from ..replica.runner import fingerprint
+            keys = ("target", "dir_path", "rsync_dest", "s3_endpoint", "s3_bucket", "s3_prefix")
+            destination = (fingerprint({key: svc.rt("replica", key) for key in keys}),
+                           bool(svc.rt("replica", "include_db")), keep)
+        job_type = JobType.REPLICATE if enabled else JobType.DB_SNAPSHOT
+        self._register_recoverable(self.REPLICA_JOB_ID, job_type, trigger, self._fire_replica, catch_up, destination)
 
     def _fire_replica(self) -> Optional[int]:
         svc = self.services
         try:
+            if not svc.rt("scheduler", "enabled"):
+                return None
             active = {job["type"] for job in svc.db.active_jobs()}
+            if JobType.REPLICATE in active:
+                log.warning("Копия вне сервера по расписанию пропущена: предыдущая ещё идёт.")
+                return None
             if bool(svc.rt("replica", "enabled")):
-                if JobType.REPLICATE in active:
-                    log.warning("Копия вне сервера по расписанию пропущена: предыдущая ещё идёт.")
-                    return None
                 job_id = svc.queue.enqueue(JobType.REPLICATE, None, {}, priority=6, created_by="scheduler")
                 log.info("Копия вне сервера по расписанию → задание #%s.", job_id)
                 return job_id
-            if JobType.DB_SNAPSHOT in active:
+            if JobType.DB_SNAPSHOT in active or int(svc.rt("replica", "db_snapshot_keep") or 0) <= 0:
                 return None
             from ..replica import snapshots
             age = snapshots.newest_age_s(svc.cfg)
@@ -389,25 +429,32 @@ class SchedulerService:
         Запускаем ОДИН раз, если пропущенное время укладывается в допуск и
         расписание с тех пор не срабатывало.
         """
-        grace = int(self.services.rt("scheduler", "misfire_grace_time_s") or 3600)
-        now = datetime.now(timezone.utc)
-        since = now - timedelta(seconds=grace)
         last_run = _parse_iso(row["last_run"])
         created = _parse_iso(row["created_at"]) if "created_at" in row.keys() else None
-        try:
-            missed = trigger.get_next_fire_time(None, since)
-        except Exception:  # noqa: BLE001
-            return
-        if missed is None or missed > now:
-            return
-        if last_run is not None and last_run >= missed:
-            return
-        if last_run is None and created is not None and created >= missed:
-            # расписание заведено уже после этого времени — пропуска не было
+        missed = self._missed(trigger, after=last_run or created)
+        if missed is None:
             return
         log.warning("Расписание #%s: запуск на %s пропущен (служба не работала) — выполняем сейчас.",
                     row["id"], missed.astimezone(self._timezone()).strftime("%d.%m %H:%M"))
         self._fire(row["id"])
+
+    def _missed(self, trigger, *, after: Optional[datetime], first: Optional[datetime] = None):
+        """Ищем первый момент *после* отработанного, даже если в допуск попало несколько запусков."""
+        grace = int(self.services.rt("scheduler", "misfire_grace_time_s") or 3600)
+        now = datetime.now(timezone.utc)
+        since = now - timedelta(seconds=grace)
+        if first is not None:
+            since = max(since, first)
+        if after is not None:
+            if after >= now:
+                return None
+            since = max(since, after.astimezone(timezone.utc) + timedelta(microseconds=1))
+        try:
+            missed = trigger.get_next_fire_time(None, since)
+        except Exception:  # noqa: BLE001
+            log.exception("Не удалось определить пропущенный запуск")
+            return None
+        return missed if missed is not None and since <= missed <= now else None
 
     def _build_trigger(self, row):
         kind = row["kind"]

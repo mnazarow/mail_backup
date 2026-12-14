@@ -25,6 +25,7 @@ from ..errors import (
 )
 from ..logging_setup import get_logger
 from ..models import Account, AuthType, Security
+from ..util import sha256_hex
 from .oauth import refresh_access_token
 
 log = get_logger("imap")
@@ -165,6 +166,26 @@ _LAYOUT_HINT = ("В логине или пароле ящика есть рус�
 
 #: Сколько «пропавших» писем одной порции перепроверять поодиночке.
 MISSING_PROBE_LIMIT = 50
+
+
+def _complete_body(item: dict, expected: Optional[int], *, split: bool = False) -> Optional[bytes]:
+    """Различать пустую часть и неполный FETCH. RFC822.SIZE относится ко всему BODY[]."""
+    if split:
+        header, body = item.get(b"BODY[HEADER]"), item.get(b"BODY[TEXT]")
+        if not isinstance(header, bytes) or not isinstance(body, bytes):
+            return None
+        raw = header + body
+    else:
+        raw = item.get(b"BODY[]") or item.get(b"RFC822")
+    if not isinstance(raw, bytes) or not raw:
+        return None
+    for size in (expected, item.get(b"RFC822.SIZE")):
+        try:
+            if size is not None and len(raw) != int(size):
+                return None
+        except (TypeError, ValueError):
+            return None
+    return raw
 
 
 def _message_from(uid: int, raw: bytes, item: dict) -> dict:
@@ -1295,9 +1316,9 @@ class ImapConnection:
                     continue
                 wanted.append(uid)
             for chunk in _plan_size_chunks(wanted, sizes, batch, target_bytes):
-                yield from self._fetch_chunk(chunk)
+                yield from self._fetch_chunk(chunk, sizes)
 
-    def _fetch_chunk(self, chunk: List[int]) -> Iterator[dict]:
+    def _fetch_chunk(self, chunk: List[int], sizes: Dict[int, int]) -> Iterator[dict]:
         """Скачать одну готовую порцию UID и отдать письма по одному.
 
         Если сервер отказал в выдаче порции (одно письмо повреждено на сервере,
@@ -1317,8 +1338,8 @@ class ImapConnection:
                 raise mapped from exc
             if len(chunk) > 1:
                 half = len(chunk) // 2
-                yield from self._fetch_chunk(chunk[:half])
-                yield from self._fetch_chunk(chunk[half:])
+                yield from self._fetch_chunk(chunk[:half], sizes)
+                yield from self._fetch_chunk(chunk[half:], sizes)
                 return
             yield {"uid": chunk[0], "error": _server_reply(exc) or mapped.message}
             return
@@ -1330,7 +1351,7 @@ class ImapConnection:
             if not item:
                 missing.append(uid)
                 continue
-            raw = item.get(b"BODY[]") or item.get(b"RFC822") or b""
+            raw = _complete_body(item, sizes.get(uid))
             if not raw:
                 missing.append(uid)
                 continue
@@ -1349,9 +1370,9 @@ class ImapConnection:
                 # порции (или целиком) письмо, которое отдаёт поодиночке или заголовок и текст по
                 # отдельности. Заодно — размер, дата и тема: по ним письмо можно найти на сервере.
                 # Много «пропавших» сразу — обычно удаление во время копирования: столько не перепроверяем.
-                yield self._probe_missing(uid) if n < MISSING_PROBE_LIMIT else {"uid": uid, "missing": True}
+                yield self._probe_missing(uid, sizes.get(uid)) if n < MISSING_PROBE_LIMIT else {"uid": uid, "missing": True}
 
-    def _probe_missing(self, uid: int) -> dict:
+    def _probe_missing(self, uid: int, expected: Optional[int] = None) -> dict:
         """Письмо, которого не было в ответе FETCH: достать его иначе или хотя бы описать.
 
         Возвращает обычную запись письма (с ``recovered``), запись ``empty`` (на сервере письмо
@@ -1368,7 +1389,9 @@ class ImapConnection:
             out["reply"] = _server_reply(exc) or mapped.message
         if meta:
             out["detail"] = _describe(meta)
-            if meta.get(b"RFC822.SIZE") == 0:
+            if expected is None:
+                expected = meta.get(b"RFC822.SIZE")
+            if meta.get(b"RFC822.SIZE") == 0 and expected == 0:
                 out.update(empty=True)
                 out.pop("missing", None)
                 return out
@@ -1381,9 +1404,7 @@ class ImapConnection:
                     raise mapped from exc
                 out["reply"] = _server_reply(exc) or mapped.message
                 continue
-            raw = item.get(b"BODY[]") or b""
-            if not raw and (item.get(b"BODY[HEADER]") or item.get(b"BODY[TEXT]")):
-                raw = (item.get(b"BODY[HEADER]") or b"") + (item.get(b"BODY[TEXT]") or b"")
+            raw = _complete_body(item, expected, split=len(items) == 2)
             if raw:
                 log.info("Письмо UID %s отдано сервером при повторном запросе (%s).", uid,
                          " + ".join(i.decode() for i in items))
@@ -1480,6 +1501,19 @@ class ImapConnection:
         except Exception as exc:  # noqa: BLE001
             raise _map_exception(exc) from exc
 
+
+    def matching_message_uids(self, message_id: str, digest: str) -> List[int]:
+        """В открытой папке найти точные копии. SEARCH HEADER проверяет лишь подстроку."""
+        if not digest:
+            raise ImapProtocolError("В индексе нет SHA-256 для проверки письма.")
+        found = self.search_header_messageid(message_id)
+        matches = []
+        for msg in self.fetch_messages(found):
+            if not msg.get("raw"):
+                raise ImapProtocolError(f"Не удалось сверить содержимое письма UID {msg['uid']}.")
+            if sha256_hex(msg["raw"]) == digest:
+                matches.append(msg["uid"])
+        return matches
 
     # -- изменения в ящике (групповые действия на сервере) --------------------
     # Каждая операция — тонкая обёртка над командой IMAP с переводом ошибок в

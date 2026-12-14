@@ -370,6 +370,8 @@ OWNER_SCAN_TMP=""
 OWNER_FIXED=""        # сколько файлов с чужим владельцем нашёл последний полный обход
 OWNER_SCANNED=0       # весь каталог уже обойдён (scan_data_owner_early)
 
+# Аргумент глубины передают install.sh и update.sh, подключающие этот файл.
+# shellcheck disable=SC2120
 fix_data_owner(){
   local depth="${1:-}" dir
   [ -d "$DATA_DIR" ] || return 0
@@ -914,6 +916,22 @@ check_data_dir(){
   fi
 
   case "$state" in
+    closed|readonly)
+      # Обновление, а каталог пуст и закрыт для службы: так выглядит точка
+      # монтирования диска или ресурса, который не подключён (и не описан в
+      # /etc/fstab — иначе сработала бы ветка выше). Совет «chown» здесь вреден.
+      if [ "${SCRIPT_NAME:-}" = "update.sh" ] && \
+         [ -z "$(find -H "$DATA_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)" ]; then
+        err "Каталог данных $shown пуст, и служба (пользователь $APP_USER) не может в него писать."
+        err_more "Так выглядит точка монтирования неподключённого диска или сетевого ресурса: служба уже"
+        err_more "установлена, значит данные были здесь. Подключите его (findmnt; lsblk; mount -a) и проверьте: ls \"$DATA_DIR/\""
+        err_more "Владельца и права не меняйте, пока не убедитесь, что данные на месте: служба начала бы работу с пустой базой."
+        return 1
+      fi
+      ;;
+  esac
+
+  case "$state" in
     dangling)
       # конечная цель (ссылка может вести через другие ссылки или быть относительной)
       hop="$(readlink -- "$DATA_DIR" 2>/dev/null || true)"
@@ -957,19 +975,6 @@ check_data_dir(){
         err_more "  install -d -o $APP_USER -g $APP_GROUP -m 750 \"$DATA_DIR\""
       fi
       ;;
-    closed|readonly)
-      # Обновление, а каталог пуст и закрыт для службы: так выглядит точка
-      # монтирования диска или ресурса, который не подключён (и не описан в
-      # /etc/fstab — иначе сработала бы ветка выше). Совет «chown» здесь вреден.
-      if [ "${SCRIPT_NAME:-}" = "update.sh" ] && \
-         [ -z "$(find -H "$DATA_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)" ]; then
-        err "Каталог данных $shown пуст, и служба (пользователь $APP_USER) не может в него писать."
-        err_more "Так выглядит точка монтирования неподключённого диска или сетевого ресурса: служба уже"
-        err_more "установлена, значит данные были здесь. Подключите его (findmnt; lsblk; mount -a) и проверьте: ls \"$DATA_DIR/\""
-        err_more "Владельца и права не меняйте, пока не убедитесь, что данные на месте: служба начала бы работу с пустой базой."
-        return 1
-      fi
-      ;;&
     closed)
       # Какой каталог закрыт: сначала по пути, как он записан (ссылка может
       # лежать в закрытом каталоге), затем по тому, куда он ведёт.
@@ -1040,7 +1045,13 @@ check_service_access(){
 # (нет библиотеки, конструкция не для этой версии Python) раньше всплывала
 # только после запуска, строкой «Служба не запустилась».
 check_package(){
-  local pkg
+  local pkg expected actual
+  expected="$(source_version)"
+  actual="$(installed_version)"
+  if [ -n "$expected" ] && [ "$actual" != "$expected" ]; then
+    err "Установлена версия $actual, ожидалась $expected. Проверьте пакет и файл VERSION."
+    return 1
+  fi
   venv_py -c "import mailarchiver, fastapi, uvicorn, jinja2, yaml, apscheduler, imapclient, cryptography" \
     || { err "Приложение не импортируется: установлены не все библиотеки."; return 1; }
   pkg="$(venv_py -c 'import os, mailarchiver; print(os.path.dirname(mailarchiver.__file__))')" \

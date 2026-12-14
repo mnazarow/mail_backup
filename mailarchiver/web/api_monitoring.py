@@ -92,7 +92,11 @@ def drill_status(request: Request, user: dict = Depends(auth_mod.require_admin))
         summary = (res.get("summary") if isinstance(res, dict) else "") or row["error"] or ""
         last = {"id": int(row["id"]), "status": row["status"], "finished_at": row["finished_at"],
                 "summary": str(summary)[:1000]}
-    return {"last": last, "active_job": active}
+    from ..monitoring import restore_evidence
+    response = {"last": last, "active_job": active}
+    if last is not None:
+        response["last_finished"] = restore_evidence(svc)
+    return response
 
 
 @router.post("/drill/run")

@@ -1095,9 +1095,8 @@ class SetServerAction(Handler):
     danger = 1
     desc = ("Поменять адрес почтового сервера, порт или шифрование сразу у многих ящиков — например, "
             "при переезде почты. Пустое поле — не менять.")
-    note = ("Если это другой почтовый сервер (переезд), у папок там другой UIDVALIDITY: следующее копирование "
-            "скачает письма заново, а прежние останутся в архиве как история — проверьте место на диске. "
-            "Новое имя того же сервера перекачки не вызывает.")
+    note = ("Смена адреса или порта запускает новую копию даже при совпадении номеров писем. "
+            "Прежние письма останутся в архиве как история. Проверьте место на диске.")
     params = (
         Param("host", "IMAP-сервер", "text", "", placeholder="mx.example.ru"),
         Param("port", "Порт (пусто — не менять)", "int", None, min=1, max=65535),
@@ -1135,11 +1134,13 @@ class SetServerAction(Handler):
         text = self.plan(ctx, acc)
         # Меняем только эти поля: запись всей карточки из снимка затёрла бы то,
         # что успело измениться с момента проверки (например, выключение ящика).
-        ctx.db.execute(
-            "UPDATE accounts SET host=?, port=?, security=?, login_status='', login_error='', updated_at=? "
-            "WHERE id=?",
-            (ctx.data["host"] or acc.host, int(ctx.data["port"] or acc.port), ctx.data["security"] or acc.security,
-             _now_iso(), acc.id))
+        with ctx.db.transaction() as conn:
+            conn.execute(
+                "UPDATE accounts SET host=?, port=?, security=?, login_status='', login_error='', updated_at=? "
+                "WHERE id=?",
+                (ctx.data["host"] or acc.host, int(ctx.data["port"] or acc.port), ctx.data["security"] or acc.security,
+                 _now_iso(), acc.id))
+            ctx.db._sync_imap_source(conn, int(acc.id))
         return text, None
 
 

@@ -683,8 +683,7 @@ def _engine_and_account(monkeypatch, fake, **kw):
 def test_chronically_unreadable_folder_stops_being_an_error(monkeypatch):
     """Три прогона папка — ошибка, дальше «известная нечитаемая».
 
-    Иначе «КОПИЯ НЕПОЛНАЯ» висит вечно из-за папки, которую на сервере уже не
-    починить, и на этом фоне настоящая пропажа писем остаётся незамеченной.
+    Счётчик ошибок перестаёт расти, но неполнота остаётся видна в статусе.
     """
     bad = "Отправленные/s2022"
     fake = FakeIMAP(
@@ -701,15 +700,16 @@ def test_chronically_unreadable_folder_stops_being_an_error(monkeypatch):
         runs.append((engine.run(acc, event_cb=lambda lvl, m: events.append((lvl, m))), events))
 
     assert [r.errors for r, _ in runs] == [1, 1, 1, 0]
-    assert [r.status_label for r, _ in runs] == ["partial", "partial", "partial", "success"]
+    assert [r.status_label for r, _ in runs] == ["partial"] * 4
+    assert all(not r.complete for r, _ in runs)
     assert runs[3][0].known_unreadable_folders == [bad]
     assert runs[3][0].skipped_folders == []
 
     # предупреждение никуда не делось — просто перестало быть ошибкой
     note = [m for lvl, m in runs[3][1] if bad in m and lvl == "WARNING"][0]
-    assert "4-й прогон подряд" in note and "ошибкой больше не считаем" in note
+    assert "4-й прогон подряд" in note and "копия неполная" in note
     final = [m for _lvl, m in runs[3][1] if m.startswith("Бэкап завершён")][-1]
-    assert "Известные нечитаемые папки (1)" in final and "КОПИЯ НЕПОЛНАЯ" not in final
+    assert "Известные нечитаемые папки (1)" in final and "КОПИЯ НЕПОЛНАЯ" in final
     # а в первых прогонах видно, сколько осталось до этого
     warn1 = [m for lvl, m in runs[0][1] if m.startswith("Пропуск папки")][0]
     assert "ещё 3" in warn1

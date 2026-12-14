@@ -140,9 +140,6 @@ class _LiveHub:
             self._publish()
 
 
-_hub = _LiveHub()
-
-
 @router.websocket("/ws")
 async def ws_live(websocket: WebSocket):
     # Проверка источника ДО accept(): иначе страница чужого сайта открывала
@@ -171,7 +168,12 @@ async def ws_live(websocket: WebSocket):
         await websocket.send_text(json.dumps({"type": "error", "message": "unauthorized"}))
         await websocket.close(code=4401)
         return
-    _hub.subscribe(services)
+    # Разные экземпляры приложения могут работать в одном процессе. Не разделяем между
+    # ними снимки, ожидающие соединения и фоновые задачи.
+    hub = getattr(websocket.app.state, "live_hub", None)
+    if hub is None:
+        hub = websocket.app.state.live_hub = _LiveHub()
+    hub.subscribe(services)
     tick = 0
     version = 0
     try:
@@ -188,7 +190,7 @@ async def ws_live(websocket: WebSocket):
                 # их сразу, а не к следующей полной перепроверке сеанса (~30 с). Запрос — по индексу.
                 ids, logins = await asyncio.to_thread(services.db.mailbox_scope, int(user["account_id"]))
                 user = dict(user, account_ids=ids, logins=logins)
-            version, snapshot = await _hub.next_snapshot(version)
+            version, snapshot = await hub.next_snapshot(version)
             await websocket.send_text(json.dumps(_personal_snapshot(snapshot, user), ensure_ascii=False))
     except WebSocketDisconnect:
         return
@@ -199,7 +201,7 @@ async def ws_live(websocket: WebSocket):
         except Exception:  # noqa: BLE001
             pass
     finally:
-        _hub.unsubscribe()
+        hub.unsubscribe()
 
 
 def _collect_snapshot(services) -> dict:

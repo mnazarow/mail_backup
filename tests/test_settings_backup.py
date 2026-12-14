@@ -363,7 +363,8 @@ def test_drill_restores_snapshot_on_trial(services):
             res = drill.run(svc)
         finally:
             snapshots.trial_pg_restore = real
-        assert res["ok"] and "не развёрнут: нет права (проверка)" in res["summary"]
+        assert not res["ok"] and not res["bad"] and res["notes"]
+        assert "не развёрнут: нет права (проверка)" in res["summary"]
     assert not [n for n in os.listdir(svc.cfg.tmp_dir) if n.startswith("drill-")]
     # повреждённый снимок — проблема и уведомление
     with open(info["path"], "r+b") as fh:

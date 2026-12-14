@@ -11,7 +11,7 @@ from typing import Dict, Iterator, List, Optional
 
 from .config import Config
 from .database import Database
-from .errors import ValidationError
+from .errors import StorageError, ValidationError
 from .imap.client import ConnectOptions
 from .logging_setup import get_logger
 from .models import Account
@@ -71,6 +71,13 @@ class Services:
         # письма», fsync, «Минимум свободного места», «Проверять после записи»
         # в интерфейсе сохранялись, но ни на что не влияли.
         self.apply_runtime_settings(generate_key=generate_key)
+        from .queue import retention
+        try:
+            retention.recover(self)
+        except (StorageError, OSError, ValueError):
+            # Не мешаем администратору вернуть диск. Пока в журнале есть записи,
+            # очистка затронутого ящика и публикация реплики заблокированы.
+            log.exception("Не завершено восстановление после очистки. Проверьте хранилище почты.")
 
     # -- применение настроек на лету ---------------------------------------
     def storage_key_path(self) -> str:
@@ -98,7 +105,9 @@ class Services:
             set_level(str(self.rt("logging", "level") or "INFO"))
         except Exception:  # noqa: BLE001
             pass
+        from .search import apply_policy
         state = self._apply_encryption(strict=strict, allow_generate=generate_key)
+        apply_policy(self)
         if self.worker is not None:
             # процесс заданий пишет письма сам — те же настройки хранилища и шифрования нужны и ему
             self.worker.notify("settings")

@@ -14,14 +14,17 @@ Zabbix: элемент «HTTP-агент» + предобработка «Promet
 """
 from __future__ import annotations
 
+import json
+import math
 import shutil
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from weakref import WeakKeyDictionary
 from typing import Dict, List, Optional, Tuple
 
 from .logging_setup import get_logger
-from .models import account_has_credentials
+from .models import JobType, account_has_credentials
 from .util import human_size
 from .version import __version__
 
@@ -37,18 +40,18 @@ HEAVY_TTL_S = 300
 LIGHT_TTL_S = 10
 
 _cache_lock = threading.Lock()
-_cache: Dict[str, Tuple[float, object]] = {}
+_cache: WeakKeyDictionary = WeakKeyDictionary()
 
 
-def _cached(name: str, ttl: float, fn):
-    now = time.time()
+def _cached(svc, name: str, ttl: float, fn):
+    now = time.monotonic()
     with _cache_lock:
-        hit = _cache.get(name)
+        hit = _cache.get(svc.db, {}).get(name)
         if hit and now - hit[0] < ttl:
             return hit[1]
     value = fn()
     with _cache_lock:
-        _cache[name] = (now, value)
+        _cache.setdefault(svc.db, {})[name] = (now, value)
     return value
 
 
@@ -76,9 +79,10 @@ def account_problems(svc) -> Dict:
         now = datetime.now(timezone.utc)
         totals = svc.db.message_totals_by_account()
         last_runs = svc.db.last_runs_by_account()
+        complete = svc.db.complete_backups_by_account()
         rows = []
         out = {"total": 0, "enabled": 0, "badpw": [], "nobackup": [], "stale": [], "failed": [],
-               "nopassword": [], "accounts": rows, "messages": 0, "bytes": 0}
+               "unconfirmed": [], "partial": [], "nopassword": [], "accounts": rows, "messages": 0, "bytes": 0}
         for acc in svc.db.list_accounts():
             t = totals.get(acc.id) or {}
             msgs, size = int(t.get("messages", 0)), int(t.get("bytes", 0))
@@ -88,7 +92,10 @@ def account_problems(svc) -> Dict:
             last_ok = _parse_iso(acc.last_backup_at)
             has_secret = account_has_credentials(acc)
             run = last_runs.get(acc.id)
-            item = {"id": acc.id, "name": acc.name, "username": acc.username, "enabled": bool(acc.enabled),
+            confirmed = _parse_iso(complete.get(acc.id))
+            if confirmed and confirmed > now:
+                confirmed = None
+            item = {"id": acc.id, "complete_at": confirmed.isoformat() if confirmed else "", "name": acc.name, "username": acc.username, "enabled": bool(acc.enabled),
                     "messages": msgs, "bytes": size, "last_backup_at": acc.last_backup_at or "",
                     "login_ok": acc.login_status == "ok", "login_status": acc.login_status or ""}
             rows.append(item)
@@ -106,19 +113,53 @@ def account_problems(svc) -> Dict:
             status = run["status"] if run is not None else (acc.last_backup_status or "")
             if status == "failed":
                 out["failed"].append(item)
+            elif status == "partial":
+                out["partial"].append(item)
+            if confirmed is None:
+                out["unconfirmed"].append(item)
         return out
-    return _cached("accounts", HEAVY_TTL_S, compute)
+    return _cached(svc, "accounts", HEAVY_TTL_S, compute)
 
 
 def quarantines(svc) -> Dict:
     """Прежние копии ящиков (карантин после «с нуля»): число, размер, письма «только здесь»."""
     from .quarantine import overview
     try:
-        return _cached("quarantines", HEAVY_TTL_S, lambda: overview(svc))
+        return _cached(svc, "quarantines", HEAVY_TTL_S, lambda: overview(svc))
     except Exception as exc:  # noqa: BLE001 — метрики и сводка не должны падать из-за карантина
         log.warning("Не удалось собрать сведения о прежних копиях: %s", exc)
         return {"count": 0, "accounts": 0, "checked": 0, "unchecked": 0, "bytes": 0, "with_unique": 0,
                 "unique": 0, "unique_bytes": 0, "oldest_created_at": None, "items": []}
+
+
+def restore_evidence(svc) -> Dict:
+    """Последнее завершённое учение. Не выдавать локальную проверку за проверку внешней копии."""
+    row = svc.db.query_one("SELECT status, finished_at, result FROM jobs WHERE type=? AND finished_at IS NOT NULL "
+                           "AND status IN ('success', 'failed', 'partial', 'cancelled') "
+                           "ORDER BY finished_at DESC, id DESC LIMIT 1", (JobType.RESTORE_DRILL,))
+    if row is None:
+        return {}
+    out = {"status": row["status"], "at": row["finished_at"]}
+    try:
+        result = json.loads(row["result"] or "{}")
+        if not isinstance(result, dict):
+            return out
+        duration = result.get("duration_seconds")
+        if isinstance(duration, (int, float)) and math.isfinite(duration) and duration >= 0:
+            out["duration_seconds"] = duration
+        trial = result.get("replica_trial")
+        if row["status"] == "success" and isinstance(trial, dict) and trial.get("generation"):
+            from .replica.snapshots import _NAME_RE
+            match = _NAME_RE.fullmatch(str(trial.get("snapshot") or ""))
+            count = int(trial.get("checked") or 0)
+            if match and count > 0:
+                stamp = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+                finished = _parse_iso(row["finished_at"])
+                if finished and stamp <= finished <= datetime.now(timezone.utc):
+                    out.update(verified_snapshot_at=stamp.isoformat(), replica_checked=count)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return out
 
 
 def collect(svc) -> Dict:
@@ -140,8 +181,8 @@ def collect(svc) -> Dict:
             "SELECT kind, COUNT(*) AS c FROM login_attempts WHERE success=0 AND ts>=? GROUP BY kind", (since_1h,))}
         return {"jobs": {"queued": int(counts.get("queued", 0)), "running": int(counts.get("running", 0)),
                          "failed_24h": failed_24h},
-                "disk": disk, "login_failures_1h": failures}
-    state = _cached("light", LIGHT_TTL_S, light)
+                "disk": disk, "login_failures_1h": failures, "drill": restore_evidence(svc)}
+    state = _cached(svc, "light", LIGHT_TTL_S, light)
     from .replica import runner as replica_runner
     from .replica import snapshots
     rep = replica_runner.status(svc)
@@ -214,6 +255,18 @@ def render_prometheus(svc, *, per_account: bool = True) -> str:
                "gauge", [({}, _ts(rep.get("last_ok")))])
     out.metric("mailarchiver_replica_last_run_ok", "Последний прогон копии вне сервера без ошибок (1/0)", "gauge",
                [({}, last.get("status") == "success")] if last else [])
+    drill = data["drill"]
+    out.metric("mailarchiver_restore_drill_last_run_ok", "Последнее завершённое учение успешно (1/0)", "gauge",
+               [({}, drill.get("status") == "success")] if drill else [])
+    out.metric("mailarchiver_restore_drill_duration_seconds", "Длительность последнего учения", "gauge",
+               [({}, drill.get("duration_seconds"))])
+    out.metric("mailarchiver_restore_drill_replica_checked", "Прочитано из внешней копии в успешном учении",
+               "gauge", [({}, drill.get("replica_checked", 0))])
+    out.metric("mailarchiver_verified_replica_snapshot_timestamp_seconds",
+               "Дата внешнего снимка, проверенного в последнем успешном учении, 0 без проверки",
+               "gauge", [({}, _ts(drill.get("verified_snapshot_at")) or 0)])
+    out.metric("mailarchiver_unconfirmed_backups", "Включённых ящиков без подтверждённой полной копии", "gauge",
+               [({}, len(acc["unconfirmed"]))])
     snap = data.get("snapshot")
     out.metric("mailarchiver_db_snapshot_timestamp_seconds", "Время самого свежего снимка базы", "gauge",
                [({}, _ts(snap["created_at"]))] if snap else [])
@@ -263,6 +316,9 @@ def render_prometheus(svc, *, per_account: bool = True) -> str:
                    [(labels(i), i["enabled"]) for i in rows])
         out.metric("mailarchiver_account_last_backup_timestamp_seconds", "Последняя удачная копия ящика", "gauge",
                    [(labels(i), _ts(i["last_backup_at"])) for i in rows])
+        out.metric("mailarchiver_account_last_complete_timestamp_seconds",
+                   "Последний подтверждённый полный проход по ящику, 0 если не было", "gauge",
+                   [(labels(i), _ts(i["complete_at"]) or 0) for i in rows])
         out.metric("mailarchiver_account_login_ok", "Последний вход в ящик удался (1/0)", "gauge",
                    [(labels(i), i["login_ok"]) for i in rows if i["login_status"]])
         out.metric("mailarchiver_account_messages", "Писем ящика в архиве", "gauge",
@@ -356,6 +412,22 @@ def weekly_summary(svc, days: int = 7, *, fresh: bool = True, security: bool = T
     else:
         lines.append("Все включённые ящики копируются без замечаний.")
         lines.append("")
+    if acc["unconfirmed"]:
+        lines.append(f"Без подтверждённого полного прохода: {len(acc['unconfirmed'])}.")
+    if acc["partial"]:
+        problems += len(acc["partial"])
+        lines.append(f"Неполная последняя копия: {_names(acc['partial'])}.")
+    drill = data["drill"]
+    if drill:
+        verified = _parse_iso(drill.get("verified_snapshot_at"))
+        if drill["status"] != "success":
+            problems += 1
+            lines.append("Последняя проверка восстановления завершилась без подтверждения сохранности.")
+        elif verified:
+            lines.append(f"Проверен внешний снимок от {verified.astimezone(tz):%d.%m.%Y %H:%M}. "
+                         f"Писем в выборке: {drill['replica_checked']}.")
+        else:
+            lines.append("Проверка восстановления выполнена без подтверждения чтения писем с внешней копии.")
     if acc["nopassword"]:
         lines.append(f"Включены, но без пароля — {len(acc['nopassword'])}: {_names(acc['nopassword'], 10)}")
     q_lines, q_problem = _quarantine_lines(data["quarantines"], tz, now)
@@ -366,7 +438,10 @@ def weekly_summary(svc, days: int = 7, *, fresh: bool = True, security: bool = T
     if rep["enabled"]:
         last = rep.get("last_run") or {}
         last_ok = _parse_iso(rep.get("last_ok"))
-        if last_ok is None or now - last_ok > timedelta(hours=48):
+        if last.get("status") in {"partial", "failed", "cancelled"}:
+            rep_problem = True
+            lines.append(f"⚠ Последняя отправка внешней копии не завершена успешно ({last['status']}).")
+        if last_ok is None or not timedelta(0) <= now - last_ok <= timedelta(hours=48):
             rep_problem = True
             lines.append("⚠ Копия вне сервера: удачного прогона не было больше 48 ч"
                          + (f" (последний: {last.get('status')} — {last.get('message', '')[:300]})" if last else "") + ".")

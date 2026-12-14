@@ -63,8 +63,10 @@ def _running(svc) -> set:
         if job["type"] == JobType.SERVER_SYNC:
             try:
                 import json
-                out.add(int((json.loads(job["params"] or "{}") or {}).get("server_id") or 0))
-            except (TypeError, ValueError, KeyError, IndexError):
+                params = json.loads(job["params"] or "{}")
+                if isinstance(params, dict):
+                    out.add(int(params.get("server_id") or 0))
+            except (TypeError, ValueError, OverflowError):
                 pass
     return out
 
@@ -212,6 +214,8 @@ def mailserver_log(request: Request, server_id: int, before: int = 0, limit: int
     conn = _conn(request, server_id)
     if kind not in ("", "people", "check", "monitor", "sync", "read", "write"):
         raise ValidationError("Неизвестный отбор журнала.")
+    if before > 2 ** 63 - 1:
+        raise ValidationError("Слишком большой номер записи журнала.")
     return {"items": store.list_log(_svc(request).db, conn.id, max(1, min(500, limit)), before=max(0, before),
                                     kind=kind)}
 

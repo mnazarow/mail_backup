@@ -8,6 +8,7 @@
 Тесты API в конце файла требуют FastAPI и без него пропускаются; остальным он
 не нужен.
 """
+import sys
 import json
 import os
 import shutil
@@ -80,8 +81,13 @@ def test_list_skips_names_that_cannot_be_sent_to_browser(box):
     """Имя не в UTF-8 или с переводом строки не попадает в JSON-ответ (и не роняет его)."""
     directory, _outside = box
     _put(directory, "ok.pst")
-    with open(os.path.join(os.fsencode(str(directory)), b"\xff\xfe.pst"), "wb") as fh:
-        fh.write(PST)
+    name = b"\xff\xfe.pst"
+    # APFS отклоняет такие имена ещё при создании. Проверяем и строку,
+    # которую scandir вернул бы на файловой системе с байтовыми именами.
+    assert inbox._name_problem(os.fsdecode(name))
+    if sys.platform != "darwin":
+        with open(os.path.join(os.fsencode(str(directory)), name), "wb") as fh:
+            fh.write(PST)
     _put(directory, "two\nlines.pst")
     _put(directory, "back\\slash.pst")
     files = inbox.list_files(str(directory))

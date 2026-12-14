@@ -707,7 +707,7 @@ def imap_coverage(ctx, acc, emit, state: Optional[Dict[str, Tuple[int, int]]] = 
             if not copied_to_archive(ctx.svc, acc, f):
                 gaps.append(f"«{f.name}»: папка не копируется в архив (исключена в настройках), писем {len(uids)}")
                 continue
-            missing = missing_in_archive(ctx, acc, f.name, info.get("uidvalidity"), uids)
+            missing = missing_in_archive(ctx, acc, f.name, info.get("uidvalidity"), uids, conn=conn)
             if missing:
                 gaps.append(f"«{f.name}»: нет в архиве {len(missing)} из {len(uids)}")
         if conn.bad_folder_names:
@@ -793,6 +793,9 @@ def _delete_exec(action, ctx, t):
                 if changed:
                     return "skip", (f"пока шла сверка, в ящик пришли новые письма ({changed}) — учётная запись НЕ "
                                     f"удалена; повторите удаление (будет снята ещё одна копия)")
+                keeps, why = ctx.keeps(acc)
+                if not keeps:
+                    return "skip", f"Учётная запись не удалена: {why}"
                 keep_hold = True    # с этого момента результат может оказаться «удалена» — удержание не снимаем
                 try:
                     text = drv.delete_account(t.email)

@@ -130,22 +130,25 @@ def _replica_alert(svc) -> str:
         last = json.loads(svc.db.get_meta("replica_last_run") or "null")
     except ValueError:
         last = None
-    if not last:
-        return ""
+    if not isinstance(last, dict) or not last:
+        return "Нет подтверждения успешной внешней копии."
     last_ok = svc.db.get_meta("replica_last_ok") or ""
     stale = True
     if last_ok:
         try:
-            stale = datetime.now(timezone.utc) - datetime.fromisoformat(last_ok) > timedelta(hours=REPLICA_ALERT_HOURS)
-        except ValueError:
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(last_ok)
+            stale = not timedelta(0) <= age <= timedelta(hours=REPLICA_ALERT_HOURS)
+        except (TypeError, ValueError):
             stale = True
     if last.get("status") == "failed":
         return f"Последний прогон завершился ошибкой: {str(last.get('message') or '')[:400]}"
-    if stale:
-        return f"Удачного прогона не было больше {REPLICA_ALERT_HOURS} ч."
     if last.get("deletions_blocked"):
         return (f"Удаление в копии приостановлено: прогон собирался удалить {last['deletions_blocked']} файлов. "
                 f"Если это ожидаемо — разрешите удаление в настройках копии.")
+    if last.get("status") == "partial":
+        return f"Последний прогон завершён частично: {str(last.get('message') or '')[:400]}"
+    if stale:
+        return f"Удачного прогона не было больше {REPLICA_ALERT_HOURS} ч."
     return ""
 
 

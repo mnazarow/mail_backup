@@ -48,7 +48,15 @@ jobs:
           pip install "pytest>=8" "httpx>=0.28" "httpx2>=2.16; python_version >= '3.11'"
           pip check
       - name: Тесты
+        if: matrix.python != '3.12'
         run: python -m pytest -q -rs
+      - name: Тесты с отчётом о покрытии и проверкой PST
+        if: matrix.python == '3.12'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y pst-utils
+          python -m pip install "pytest-cov>=6"
+          python -m pytest -q -rs --cov=mailarchiver --cov-report=term:skip-covered --cov-fail-under=80
 
   postgres:
     # Весь набор тестов на PostgreSQL (1.24.0): у каждого теста своя схема, после теста она удаляется

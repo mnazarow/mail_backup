@@ -42,6 +42,10 @@ _META_WATERMARK = "search_last_id"
 #: «Поколение» индекса: перестройка его меняет, и проход, начатый до неё, не
 #: запишет свою порцию поверх очищенного индекса.
 _META_GEN = "search_gen"
+_META_BODIES = "search_body_policy"
+# Значение stage у письма: -2 ещё не читали, -1 ошибка (повтор в следующем проходе),
+# 0 заголовки, 1 текст письма, 2 также вложения, 3 вложения с OCR.
+_NEW, _FAILED, _HEADERS, _BODY, _ATTACH, _OCR = range(-2, 4)
 #: Сколько писем индексировать за один проход (одна транзакция).
 BATCH = 200
 #: Сколько закодированного тела письма читать ради текста (дальше — не нужно).
@@ -85,6 +89,21 @@ _PG_MAX_POS = 16383
 
 def ensure_schema(conn) -> bool:
     """Создать таблицу FTS5 и триггер удаления. False — FTS5 в этой сборке SQLite нет."""
+    # Состояние относится к конкретному письму. Порядок фиксации транзакций в
+    # PostgreSQL может отличаться от порядка id, а чтение файла может не удаться.
+    conn.execute("CREATE TABLE IF NOT EXISTS search_state (message_id INTEGER PRIMARY KEY "
+                 "REFERENCES messages(id) ON DELETE CASCADE, stage INTEGER NOT NULL DEFAULT -2, "
+                 "sender TEXT NOT NULL DEFAULT '', recipients TEXT NOT NULL DEFAULT '')")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_search_pending ON search_state(message_id) WHERE stage < 0")
+    conn.execute("CREATE TRIGGER IF NOT EXISTS messages_search_ai AFTER INSERT ON messages BEGIN "
+                 "INSERT INTO search_state(message_id) VALUES (new.id); END")
+    if not conn.execute("SELECT 1 FROM meta WHERE key='search_state_version'").fetchone():
+        # Прежняя верхняя отметка не отличала прочитанные письма от ошибок.
+        conn.execute("INSERT INTO search_state(message_id) SELECT id FROM messages WHERE 1=1 "
+                     "ON CONFLICT(message_id) DO NOTHING")
+        conn.execute("INSERT INTO meta(key,value) VALUES('search_state_version','1') ON CONFLICT(key) DO NOTHING")
+    conn.execute("INSERT INTO meta(key,value) VALUES('search_gen','0') ON CONFLICT(key) DO NOTHING")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_search_date ON messages(internaldate, id)")
     if is_pg(conn):
         conn.execute(f"CREATE TABLE IF NOT EXISTS {FTS_TABLE} (rowid BIGINT PRIMARY KEY, subject TEXT, addrs TEXT, "
                      "attach TEXT, body TEXT, tsv TSVECTOR)")
@@ -171,6 +190,8 @@ def extract(open_fn, *, with_body: bool, body_cap_chars: int) -> Dict[str, str]:
             return ""
     fields = {"subject": decode_mime_header(hdr("Subject")),
               "addrs": _addresses(hdr("From"), hdr("To"), hdr("Cc"), hdr("Reply-To")),
+              "sender": _addresses(hdr("From")),
+              "recipients": _addresses(hdr("To"), hdr("Cc")),
               "attach": " ".join(decode_mime_header(a.get("filename") or "") for a in res["attachments"])[:2000],
               "body": ""}
     if with_body:
@@ -194,14 +215,53 @@ def extract(open_fn, *, with_body: bool, body_cap_chars: int) -> Dict[str, str]:
 def bodies_enabled(svc) -> bool:
     if not bool(svc.rt("search", "index_bodies")):
         return False
-    if svc.store.encrypt and not bool(svc.rt("search", "index_bodies_encrypted")):
+    if (svc.store.encrypt or svc.rt("storage", "encrypt")) and not svc.rt("search", "index_bodies_encrypted"):
         return False
     return True
 
 
 def pending_count(db) -> int:
-    last = int(db.get_meta(_META_WATERMARK) or 0)
-    return int(db.scalar("SELECT COUNT(*) FROM messages WHERE id > ?", (last,)) or 0)
+    return int(db.scalar("SELECT COUNT(*) FROM search_state WHERE stage < 0") or 0)
+
+
+def incomplete_ids(svc, ids: Iterable[int], query: str) -> set:
+    """Письма, отсутствие которых в выдаче нельзя использовать для снятия удержания."""
+    wanted = {int(mid) for mid in ids}
+    db = svc.db
+    if not wanted or not query.strip():
+        return set()
+    if not fts_available(db) or not svc.rt("search", "enabled"):
+        return wanted
+    fields = {field for _, _, field in _query_terms(query)}
+    need_body = bool(fields & {"", "body"})
+    need_attach = bool(fields & {"", "attach"})
+    if not fields or (need_body and not bodies_enabled(svc)):
+        return wanted
+    stage = _BODY if need_body else _HEADERS
+    attachment_stage = _OCR if svc.rt("search", "ocr") else _ATTACH
+    if need_attach and not attachments_enabled(svc):
+        attachment_stage = _OCR + 1
+    marks = ",".join("?" * len(wanted))
+    rows = db.query(f"SELECT m.id FROM messages m JOIN search_state s ON s.message_id=m.id "
+                    f"JOIN {FTS_TABLE} f ON f.rowid=m.id WHERE m.id IN ({marks}) AND s.stage>=? "
+                    "AND (m.has_attach=0 OR s.stage>=?)", (*wanted, stage, attachment_stage if need_attach else stage))
+    return wanted.difference(int(r[0]) for r in rows)
+
+
+def apply_policy(svc) -> None:
+    """Не оставлять текст в старом индексе, когда его хранение больше не разрешено."""
+    db = svc.db
+    if not fts_available(db):
+        return
+    enabled = bodies_enabled(svc)
+    previous = db.get_meta(_META_BODIES)
+    if not enabled and previous != "0":
+        reset_index(db)
+    if previous != str(int(enabled)):
+        db.set_meta(_META_BODIES, str(int(enabled)))
+    ocr = str(int(bool(svc.rt("search", "ocr"))))
+    if db.get_meta("search_ocr") != ocr:
+        db.set_meta("search_ocr", ocr)
 
 
 def status(svc) -> Dict:
@@ -212,13 +272,14 @@ def status(svc) -> Dict:
     pending = pending_count(db) if available else 0
     return {"enabled": bool(svc.rt("search", "enabled")), "available": available,
             "indexed": max(0, total - pending), "total": total, "pending": pending, "last_id": last,
+            "errors": int(db.scalar("SELECT COUNT(*) FROM search_state WHERE stage=-1") or 0),
             "bodies": bodies_enabled(svc), "attachments": attachments_enabled(svc),
             "attach_backfill": attach_backfill_pending(db) if available else 0,
             "ocr": bool(svc.rt("search", "ocr")), "ocr_tools": _ocr_tools(),
             "attach_messages": int(db.scalar("SELECT COUNT(*) FROM messages WHERE has_attach=1") or 0),
             "attach_text_kb": _attach_cap(svc) // 1024,
             "db_size": _db_size(db),
-            "bodies_blocked_by_encryption": bool(svc.rt("search", "index_bodies")) and svc.store.encrypt
+            "bodies_blocked_by_encryption": bool(svc.rt("search", "index_bodies")) and bool(svc.rt("storage", "encrypt"))
             and not bool(svc.rt("search", "index_bodies_encrypted"))}
 
 
@@ -242,10 +303,7 @@ def reset_index(db) -> None:
         conn.execute(f"DELETE FROM {FTS_TABLE}")
         conn.execute("INSERT INTO meta(key, value) VALUES(?, '0') ON CONFLICT(key) DO UPDATE SET value='0'",
                      (_META_WATERMARK,))
-        # новый проход прочитает и вложения — дочитывать их отдельно не нужно
-        top = str(int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0] or 0))
-        conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                     (_META_ATTACH, top))
+        conn.execute("UPDATE search_state SET stage=-2, sender='', recipients=''")
         conn.execute("INSERT INTO meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET "
                      "value=CAST(COALESCE(value, '0') AS INTEGER) + 1", (_META_GEN,))
 
@@ -352,12 +410,12 @@ def _row_fields(svc, row, with_body: bool, body_cap: int, attach_cap: int = 0) -
     fields = {"subject": normalize(row["subject"] or ""), "addrs": normalize(row["from_addr"] or ""),
               "attach": "", "body": ""}
     if not (row["stored_path"] or ""):
-        return fields, ""
+        return fields, "нет файла копии"
     try:
         full = extract(lambda r=row: svc.store.open_message(r["account_id"], r["stored_path"]),
                        with_body=with_body, body_cap_chars=body_cap)
     except Exception as exc:  # noqa: BLE001 - нет файла, нет ключа, битое письмо
-        return fields, str(getattr(exc, "message", None) or exc)
+        return fields, str(getattr(exc, "message", None) or exc) or "ошибка чтения"
     if not full["subject"]:
         full["subject"] = fields["subject"]
     if attach_cap and _row_has(row, "has_attach") and int(_row_has(row, "size") or 0) <= ATTACH_MESSAGE_MAX:
@@ -366,7 +424,7 @@ def _row_fields(svc, row, with_body: bool, body_cap: int, attach_cap: int = 0) -
                                     attach_cap)
         except Exception as exc:  # noqa: BLE001 - вложения не прочитались — письмо остаётся в индексе
             log.debug("Текст вложений письма #%s не извлечён: %s", row["id"], exc)
-            text = ""
+            return full, str(exc) or "ошибка чтения вложений"
         if text:
             full["attach"] = (full["attach"] + "\n" + normalize(text)).strip()
     return full, ""
@@ -408,52 +466,88 @@ def _write_rows(conn, batch: List[Tuple]) -> None:
                      f"VALUES(?,?,?,?,?)", batch)
 
 
+def _stage(svc, with_body: bool, attach_cap: int) -> int:
+    if not with_body:
+        return _HEADERS
+    if not attach_cap:
+        return _BODY
+    return _OCR if ocr_settings(svc) else _ATTACH
+
+
+def _store_batch(conn, batch, stage: int, gen: str) -> Optional[int]:
+    """Зафиксировать данные и покрытие вместе. Удалённые за время чтения письма не воскрешаем."""
+    lock = " FOR UPDATE" if is_pg(conn) else ""
+    now_gen = conn.execute("SELECT value FROM meta WHERE key=?" + lock, (_META_GEN,)).fetchone()
+    if (now_gen[0] if now_gen else "0") != gen:
+        return None
+    ids = [int(r["id"]) for r, _, _ in batch]
+    marks = ",".join("?" * len(ids))
+    live = {int(r[0]) for r in conn.execute(f"SELECT id FROM messages WHERE id IN ({marks})" + lock, tuple(ids))}
+    failed = [r["id"] for r, _, error in batch if error]
+    keep = set()
+    if failed:
+        marks = ",".join("?" * len(failed))
+        keep = {int(r[0]) for r in conn.execute(
+            f"SELECT rowid FROM {FTS_TABLE} WHERE rowid IN ({marks})", tuple(failed))}
+    data, states = [], []
+    for r, fields, error in batch:
+        mid = int(r["id"])
+        if mid not in live:
+            continue
+        if mid in keep:
+            # Не затираем прежний текст при временном сбое, но больше ему не доверяем.
+            conn.execute("UPDATE search_state SET stage=-1 WHERE message_id=?", (mid,))
+            continue
+        actual = _FAILED if error else stage
+        if actual >= _ATTACH and int(r["size"] or 0) > ATTACH_MESSAGE_MAX:
+            actual = _BODY
+        data.append((mid, *(fields[k] for k in _FIELDS)))
+        states.append((actual, _address_words(fields.get("sender", fields["addrs"])),
+                       _address_words(fields.get("recipients", "")), mid))
+    _write_rows(conn, data)
+    conn.executemany("UPDATE search_state SET stage=?, sender=?, recipients=? WHERE message_id=?", states)
+    return len(data)
+
+
 def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds: Optional[float] = None) -> Dict:
-    """Проиндексировать письма, появившиеся после последнего прохода."""
+    """Прочитать пропущенные и новые письма. Один сбой не задерживает следующие письма."""
     db = svc.db
     if not fts_available(db):
         return {"indexed": 0, "errors": 0, "pending": 0, "available": False}
+    gen = db.get_meta(_META_GEN) or "0"
     with_body = bodies_enabled(svc)
     body_cap = _body_cap(svc)
     attach_cap = _attach_cap(svc)
+    stage = _stage(svc, with_body, attach_cap)
     total_pending = pending_count(db)
-    done = errors = 0
-    started = time.time()
-    gen = db.get_meta(_META_GEN) or "0"
-    last = int(db.get_meta(_META_WATERMARK) or 0)
+    last = done = errors = 0
+    started = time.monotonic()
     while True:
         if cancelled is not None and cancelled():
             break
-        if max_seconds is not None and time.time() - started > max_seconds:
+        if max_seconds is not None and time.monotonic() - started > max_seconds:
             break
-        rows = db.query("SELECT id, account_id, stored_path, subject, from_addr, size, has_attach FROM messages WHERE id > ? "
-                        "ORDER BY id LIMIT ?", (last, BATCH))
+        rows = db.query("SELECT id, account_id, stored_path, subject, from_addr, size, has_attach FROM messages "
+                        "WHERE id IN (SELECT message_id FROM search_state WHERE stage < 0 AND message_id > ? "
+                        "ORDER BY message_id LIMIT ?) ORDER BY id", (last, BATCH))
         if not rows:
             break
-        batch_start = last
-        batch: List[Tuple] = []
+        batch = []
         for row in rows:
             fields, error = _row_fields(svc, row, with_body, body_cap, attach_cap)
             if error:
                 errors += 1
                 if errors <= 20 and event is not None:
-                    event("WARNING", f"Письмо #{row['id']} проиндексировано только по теме и отправителю: {error}")
-            batch.append((row["id"], fields["subject"], fields["addrs"], fields["attach"], fields["body"]))
+                    event("WARNING", f"Письмо #{row['id']} проиндексировано не полностью, повторим: {error}")
+            batch.append((row, fields, error))
             last = int(row["id"])
         with db.transaction() as conn:
-            now_gen = conn.execute("SELECT value FROM meta WHERE key=?", (_META_GEN,)).fetchone()
-            if (now_gen[0] if now_gen else "0") != gen:
-                break                          # индекс перестроили во время прохода — эта порция устарела
-            _write_rows(conn, batch)
+            count = _store_batch(conn, batch, stage, gen)
+            if count is None:
+                break
             conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET "
-                         "value=excluded.value", (_META_WATERMARK, str(last)))
-            if attach_cap:
-                # вложения этой порции прочитаны: если до неё всё дочитано — отметка идёт следом
-                mark = conn.execute("SELECT value FROM meta WHERE key=?", (_META_ATTACH,)).fetchone()
-                if int(mark[0] if mark else 0) >= batch_start:
-                    conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET "
-                                 "value=excluded.value", (_META_ATTACH, str(last)))
-        done += len(batch)
+                         "value=excluded.value WHERE CAST(meta.value AS BIGINT)< ?", (_META_WATERMARK, str(last), last))
+        done += count
         if progress is not None:
             progress(done, max(total_pending, done), f"Проиндексировано писем: {done} из {total_pending}")
     return {"indexed": done, "errors": errors, "pending": pending_count(db), "available": True,
@@ -479,10 +573,11 @@ def reindex_accounts(svc, account_ids: Iterable[int], *, progress=None, cancelle
     ids = [int(i) for i in account_ids]
     if not fts_available(db):
         return {"available": False, "indexed": 0, "errors": 0, "total": 0, "accounts": {}, "stopped": ""}
+    gen = db.get_meta(_META_GEN) or "0"
     with_body = bodies_enabled(svc)
     body_cap = _body_cap(svc)
     attach_cap = _attach_cap(svc)
-    gen = db.get_meta(_META_GEN) or "0"
+    stage = _stage(svc, with_body, attach_cap)
     watermark = int(db.get_meta(_META_WATERMARK) or 0)
     total = 0
     for start in range(0, len(ids), 500):
@@ -506,33 +601,23 @@ def reindex_accounts(svc, account_ids: Iterable[int], *, progress=None, cancelle
             if not rows:
                 break
             batch: List[Tuple] = []
-            failed_ids: List[int] = []
             for row in rows:
                 fields, error = _row_fields(svc, row, with_body, body_cap, attach_cap)
                 if error:
                     stat["errors"] += 1
                     errors += 1
-                    failed_ids.append(int(row["id"]))
                     if errors <= 20 and event is not None:
                         event("WARNING", f"Письмо #{row['id']} не перечитано (в индексе остаётся прежняя запись): "
                                          f"{error}")
-                batch.append((row["id"], fields["subject"], fields["addrs"], fields["attach"], fields["body"]))
+                batch.append((row, fields, error))
                 last = int(row["id"])
             with db.transaction() as conn:
-                now_gen = conn.execute("SELECT value FROM meta WHERE key=?", (_META_GEN,)).fetchone()
-                if (now_gen[0] if now_gen else "0") != gen:
+                count = _store_batch(conn, batch, stage, gen)
+                if count is None:
                     stopped = "reset"
                     break
-                if failed_ids:
-                    # Файл не прочитался (нет ключа, сбой диска) — прежнюю, полную
-                    # запись индекса не заменяем записью «только тема и отправитель».
-                    marks = ",".join("?" * len(failed_ids))
-                    have = {int(r[0]) for r in conn.execute(
-                        f"SELECT rowid FROM {FTS_TABLE} WHERE rowid IN ({marks})", tuple(failed_ids))}
-                    batch = [b for b in batch if int(b[0]) not in have]
-                _write_rows(conn, batch)
-            stat["indexed"] += len(batch)
-            done += len(batch)
+            stat["indexed"] += count
+            done += count
             if progress is not None:
                 progress(done, max(total, done), f"Переиндексировано писем: {done} из {total}")
         if stopped:
@@ -543,18 +628,16 @@ def reindex_accounts(svc, account_ids: Iterable[int], *, progress=None, cancelle
             "stopped": stopped, "bodies": with_body}
 
 
-#: докуда дочитан текст вложений уже проиндексированных писем (1.21.0)
-_META_ATTACH = "search_attach_backfill"
+def _attachment_stage(db) -> int:
+    return _OCR if db.get_setting("search.ocr", db.get_meta("search_ocr") == "1") else _ATTACH
 
 
 def attach_backfill_pending(db) -> int:
-    """Сколько проиндексированных писем с вложениями ждут чтения текста вложений."""
+    """Ранее проиндексированные письма, которым ещё нужен разбор вложений или OCR."""
     if not fts_available(db):
         return 0
-    last = int(db.get_meta(_META_ATTACH) or 0)
-    watermark = int(db.get_meta(_META_WATERMARK) or 0)
-    return int(db.scalar("SELECT COUNT(*) FROM messages WHERE has_attach=1 AND id > ? AND id <= ?",
-                         (last, watermark)) or 0)
+    return int(db.scalar("SELECT COUNT(*) FROM messages m JOIN search_state s ON m.id=s.message_id "
+                         "WHERE m.has_attach=1 AND s.stage>=-1 AND s.stage<?", (_attachment_stage(db),)) or 0)
 
 
 def backfill_attachments(svc, *, progress=None, cancelled=None, event=None,
@@ -571,11 +654,12 @@ def backfill_attachments(svc, *, progress=None, cancelled=None, event=None,
     if not attachments_enabled(svc):
         return {"available": True, "indexed": 0, "errors": 0, "pending": attach_backfill_pending(db),
                 "disabled": True}
+    gen = db.get_meta(_META_GEN) or "0"
     with_body = bodies_enabled(svc)
     body_cap = _body_cap(svc)
     attach_cap = _attach_cap(svc)
-    gen = db.get_meta(_META_GEN) or "0"
-    last = int(db.get_meta(_META_ATTACH) or 0)
+    stage = _stage(svc, with_body, attach_cap)
+    last = 0
     total = attach_backfill_pending(db)
     done = errors = 0
     started = time.time()
@@ -584,9 +668,9 @@ def backfill_attachments(svc, *, progress=None, cancelled=None, event=None,
             break
         if max_seconds is not None and time.time() - started > max_seconds:
             break
-        watermark = int(db.get_meta(_META_WATERMARK) or 0)
         rows = db.query("SELECT id, account_id, stored_path, subject, from_addr, size, has_attach FROM messages "
-                        "WHERE has_attach=1 AND id > ? AND id <= ? ORDER BY id LIMIT ?", (last, watermark, BATCH))
+                        "JOIN search_state s ON s.message_id=id WHERE has_attach=1 AND id>? AND s.stage>=-1 "
+                        "AND s.stage<? ORDER BY id LIMIT ?", (last, _attachment_stage(db), BATCH))
         if not rows:
             break
         batch: List[Tuple] = []
@@ -597,16 +681,12 @@ def backfill_attachments(svc, *, progress=None, cancelled=None, event=None,
                 errors += 1                       # файл не прочитан — прежнюю запись индекса не трогаем
                 if errors <= 20 and event is not None:
                     event("WARNING", f"Письмо #{row['id']}: вложения не прочитаны: {error}")
-                continue
-            batch.append((row["id"], fields["subject"], fields["addrs"], fields["attach"], fields["body"]))
+            batch.append((row, fields, error))
         with db.transaction() as conn:
-            now_gen = conn.execute("SELECT value FROM meta WHERE key=?", (_META_GEN,)).fetchone()
-            if (now_gen[0] if now_gen else "0") != gen:
-                break                             # индекс перестроили — он и так прочитает вложения
-            _write_rows(conn, batch)
-            conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET "
-                         "value=excluded.value", (_META_ATTACH, str(last)))
-        done += len(batch)
+            count = _store_batch(conn, batch, stage, gen)
+            if count is None:
+                break
+        done += count
         if progress is not None:
             progress(done + errors, max(total, done + errors), f"Прочитаны вложения писем: {done} из {total}")
     return {"available": True, "indexed": done, "errors": errors, "pending": attach_backfill_pending(db)}
@@ -738,55 +818,66 @@ def build_match(query: str) -> str:
     return " AND ".join(parts)
 
 
+def _address_words(value: str) -> str:
+    return " " + " ".join(_fold(word) for word in _terms(value)) + " "
+
+
+def address_filters(query: str, where: List[str], args: List) -> None:
+    """Уточнить направление в результатах общего адресного индекса до LIMIT и COUNT."""
+    clauses, values = [], []
+    aliases = {"от": "sender", "from": "sender", "кому": "recipients", "to": "recipients"}
+    for token in _TOKEN_RE.findall(query or ""):
+        prefix, _, value = token.partition(":")
+        column = aliases.get(prefix.lower())
+        if not column or not _terms(value):
+            continue
+        phrase = value.startswith('"') and value.endswith('"')
+        words = _address_words(value).replace("_", r"\_")
+        clauses.append(f"s.{column} LIKE ? ESCAPE '\\'")
+        values.append("%" + (words if phrase else words.rstrip()) + "%")
+    if clauses:
+        where.append("EXISTS (SELECT 1 FROM search_state s WHERE s.message_id=m.id AND "
+                     + " AND ".join(clauses) + ")")
+        args.extend(values)
+
+
 def match_ids(db, query: str) -> set:
     """Номера писем индекса, подходящих под запрос (без отбора по ящикам; для проверок и отладки)."""
-    if is_pg(db):
-        q = build_tsquery(query)
-        sql = f"SELECT rowid FROM {FTS_TABLE} WHERE tsv @@ CAST(? AS tsquery)"
-    else:
-        q = build_match(query)
-        sql = f"SELECT rowid FROM {FTS_TABLE} WHERE {FTS_TABLE} MATCH ?"
-    return {int(r[0]) for r in db.query(sql, (q,))} if q else set()
+    q = build_tsquery(query) if is_pg(db) else build_match(query)
+    where = ["tsv @@ CAST(? AS tsquery)" if is_pg(db) else f"{FTS_TABLE} MATCH ?"]
+    args = [q]
+    address_filters(query, where, args)
+    sql = f"SELECT m.id FROM {FTS_TABLE} JOIN messages m ON m.id={FTS_TABLE}.rowid WHERE " + " AND ".join(where)
+    return {int(r[0]) for r in db.query(sql, tuple(args))} if q else set()
 
 
-#: Поиск в PostgreSQL, новые письма первыми (1.27.0). Число писем под запрос (tsquery) планировщик не знает: для
-#: слова из половины писем он ждал сотни и собирал по индексу GIN их все, чтобы отсортировать (6 с на 1,5 млн
-#: писем), а для редкого слова, наоборот, перебирал все письма с конца (1 с). Поэтому так: письма выбранных ящиков,
-#: если их немного, — с конца, со сверкой каждого; иначе сначала последние _PG_WINDOW писем с конца (частое слово
-#: найдётся здесь), а за ними — по индексу GIN (редкое слово). Сверка «CASE … = 1» — чтобы планировщик не взял
-#: для неё индекс GIN.
+# Окно отбирается в порядке даты письма, а не последовательности импорта.
 _PG_WINDOW = 50_000
 _PG_CANDIDATES = 300_000
+_DATE_ORDER = "m.internaldate DESC NULLS LAST, m.id DESC"
 
 
 def _pg_newest(db, fcols: str, match: str, where: List[str], args: List, ids: Optional[List[int]],
                need: int) -> List:
-    """Первые ``need`` писем под запрос ``match`` и отбор ``where`` — новые первыми (по номеру письма)."""
+    """Для частых слов достаточно последних писем, для остальных собираем все совпадения GIN."""
     hit = "(CASE WHEN f.tsv @@ CAST(? AS tsquery) THEN 1 ELSE 0 END) = 1"
     joins = "JOIN messages m ON m.id = f.rowid JOIN accounts a ON a.id = m.account_id"
-    filt = "".join(" AND " + w for w in where)
+    filt = " AND ".join(where) or "1=1"
     if ids is not None:
         many = int(db.scalar(f"SELECT COALESCE(SUM(messages), 0) FROM folder_totals WHERE account_id IN "
                              f"({','.join('?' * len(ids))})", tuple(int(i) for i in ids)) or 0)
         if many <= _PG_CANDIDATES:
-            return db.query(f"SELECT {fcols} FROM (SELECT m.id FROM messages m WHERE {' AND '.join(where)} "
-                            f"ORDER BY m.id DESC OFFSET 0) c JOIN {FTS_TABLE} f ON f.rowid = c.id {joins} "
-                            f"WHERE {hit} ORDER BY c.id DESC LIMIT ?", (*args, match, need))
-    top = db.scalar(f"SELECT MAX(rowid) FROM {FTS_TABLE}")
-    if top is None:
-        return []
-    lo = int(top) - _PG_WINDOW
-    rows = db.query(f"SELECT {fcols} FROM {FTS_TABLE} f {joins} WHERE f.rowid > ? AND {hit}{filt} "
-                    f"ORDER BY f.rowid DESC LIMIT ?", (lo, match, *args, need))
-    if len(rows) >= need or lo <= 0:
-        return rows
-    # Дальше — по индексу GIN. Номера писем под запрос собираются и упорядочиваются на сервере (MATERIALIZED — чтобы
-    # планировщик не взял перебор с конца), с отбором, и в службу уходят только первые (1.27.2: раньше все номера
-    # под запрос шли в память службы и порциями по 2000 обратно — на частом слове с отбором по дате это сотни
-    # тысяч чисел и сотни запросов: 2,3 с против 0,14 с на 400 000 письмах).
-    return rows + db.query(f"WITH hits AS MATERIALIZED (SELECT rowid FROM {FTS_TABLE} WHERE tsv @@ CAST(? AS tsquery) "
-                           f"AND rowid <= ?) SELECT {fcols} FROM hits h JOIN {FTS_TABLE} f ON f.rowid = h.rowid {joins} "
-                           f"WHERE 1 = 1{filt} ORDER BY h.rowid DESC LIMIT ?", (match, lo, *args, need - len(rows)))
+            return db.query(f"SELECT {fcols} FROM {FTS_TABLE} f {joins} WHERE {hit} AND {filt} "
+                            f"ORDER BY {_DATE_ORDER} LIMIT ?", (match, *args, need))
+    if _PG_WINDOW >= need:
+        rows = db.query(f"SELECT {fcols} FROM (SELECT m.id FROM messages m ORDER BY {_DATE_ORDER} LIMIT ?) c "
+                        f"JOIN {FTS_TABLE} f ON f.rowid=c.id {joins} WHERE {hit} AND {filt} "
+                        f"ORDER BY {_DATE_ORDER} LIMIT ?", (_PG_WINDOW, match, *args, need))
+        if len(rows) >= need:
+            return rows
+    return db.query(f"WITH hits AS MATERIALIZED (SELECT rowid FROM {FTS_TABLE} WHERE tsv @@ CAST(? AS tsquery)) "
+                    f"SELECT {fcols} FROM hits h JOIN {FTS_TABLE} f ON f.rowid = h.rowid {joins} WHERE {filt} "
+                    f"ORDER BY {_DATE_ORDER} LIMIT ?", (match, *args, need))
 
 
 def search(svc, query: str, *, account_ids: Optional[Iterable[int]] = None, folder: str = "",
@@ -823,6 +914,8 @@ def search(svc, query: str, *, account_ids: Optional[Iterable[int]] = None, fold
     cols = ("m.id, m.account_id, m.folder, m.internaldate, m.subject, m.from_addr, m.has_attach, m.size, "
             "a.name AS account_name")
     pg_newest = False
+    if use_fts:
+        address_filters(query, where, args)
     if use_fts and pg:
         fcols = f"{cols}, f.subject AS f_subject, f.addrs AS f_addrs, f.attach AS f_attach, f.body AS f_body"
         sql = (f"SELECT {fcols} FROM {FTS_TABLE} f JOIN messages m ON m.id = f.rowid "
@@ -842,7 +935,7 @@ def search(svc, query: str, *, account_ids: Optional[Iterable[int]] = None, fold
         params = [match] + args
         if where:
             sql += " AND " + " AND ".join(where)
-        sql += " ORDER BY rank" if order == "rank" else f" ORDER BY {FTS_TABLE}.rowid DESC"
+        sql += " ORDER BY rank" if order == "rank" else f" ORDER BY {_DATE_ORDER}"
     else:
         # Без FTS5: каждое слово — в теме или отправителе (LIKE по нижнему регистру).
         conds, params = [], []
@@ -853,7 +946,7 @@ def search(svc, query: str, *, account_ids: Optional[Iterable[int]] = None, fold
         sql = (f"SELECT {cols}, '' AS snip FROM messages m JOIN accounts a ON a.id = m.account_id WHERE "
                + " AND ".join(conds + where))
         params += args
-        sql += " ORDER BY m.id DESC"
+        sql += f" ORDER BY {_DATE_ORDER}"
     sql += " LIMIT ? OFFSET ?"
     params += [limit + 1, offset]
     try:

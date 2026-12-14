@@ -10,18 +10,15 @@
 * сначала ящик копируется заново (на время копирования и удаления он занят
   заданием — другое копирование его не трогает);
 * каждое удаляемое письмо должно быть в архиве — в той же папке, с тем же
-  UIDVALIDITY и UID, — а его файл должен лежать на диске; хоть одного нет —
-  папка не трогается;
-* удаляются только эти письма: при расширении UIDPLUS — командой UID EXPUNGE,
-  без него — обычным EXPUNGE и только если других писем с отметкой «удалено»
-  в папке нет (иначе стёрлись бы и они).
+  UIDVALIDITY и UID. Проверяются размер, SHA-256 и содержимое на сервере;
+* удаление выполняется только выборочно командой UID EXPUNGE. Без UIDPLUS
+  остаётся риск затронуть письма, отмеченные другим клиентом.
 
 Ящики, которые копируются через FTP Backup Axigen, так проверить нельзя (их
 письма в архиве не связаны с номерами IMAP): для них есть очистка через Axigen.
 """
 from __future__ import annotations
 
-import os
 import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -31,6 +28,7 @@ from ..errors import DiskSpaceError, JobCancelled, MailArchiverError, Validation
 from ..imap.client import FolderInfo, ImapConnection, folder_matches
 from ..logging_setup import get_logger
 from ..models import Account, AuthType, JobStatus
+from ..util import sha256_hex
 from . import base
 from . import targets as tg
 from .base import Ctx, ServerAction
@@ -167,29 +165,40 @@ def older_than(conn: ImapConnection, days: int, extra: Sequence = ()) -> List[in
     return conn.search(criteria or ["ALL"])
 
 
-def missing_in_archive(ctx: Ctx, acc: Account, folder: str, uidvalidity: int, uids: Sequence[int]) -> List[int]:
-    """UID писем, которых нет в архиве (или файл письма пропал с диска).
+def missing_in_archive(ctx: Ctx, acc: Account, folder: str, uidvalidity: int, uids: Sequence[int],
+                       *, conn: Optional[ImapConnection] = None) -> List[int]:
+    """UID писем без проверенной копии. Перед удалением дополнительно сверяем байты на сервере.
 
     Без настоящего UIDVALIDITY (сервер его не сообщил — в архиве 0) письмо нельзя опознать по номеру:
     тогда «нет в архиве» все.
     """
     if int(uidvalidity or 0) <= 0:
         return list(uids)
-    rows = ctx.db.query("SELECT uid, stored_path FROM messages WHERE account_id=? AND folder=? AND uidvalidity=?",
+    rows = ctx.db.query("SELECT uid, stored_path, size, sha256 FROM messages "
+                        "WHERE account_id=? AND folder=? AND uidvalidity=? AND gone=0",
                         (acc.id, folder, int(uidvalidity)))
-    paths = {int(r["uid"]): r["stored_path"] for r in rows}
+    paths = {int(r["uid"]): r for r in rows}
     store = ctx.svc.store
     missing = []
     for uid in uids:
-        rel = paths.get(int(uid))
-        if not rel:
+        row = paths.get(int(uid))
+        if row is None:
             missing.append(uid)
             continue
         try:
-            if not os.path.isfile(store.message_path(acc.id, rel)):
-                missing.append(uid)
-        except MailArchiverError:
+            store.verify_message(acc.id, row)
+        except (MailArchiverError, OSError, EOFError):
             missing.append(uid)
+    if conn is not None and not missing:
+        # Проверяем и содержимое на сервере. Оно могло измениться даже при тех же
+        # номерах, например при замене сервера за прежним DNS-именем.
+        unmatched = set(uids)
+        for msg in conn.fetch_messages(list(uids)):
+            _cancelled(ctx)
+            uid = msg["uid"]
+            if msg.get("raw") and sha256_hex(msg["raw"]) == paths[uid]["sha256"]:
+                unmatched.discard(uid)
+        missing.extend(sorted(unmatched))
     return missing
 
 
@@ -197,29 +206,10 @@ def remove_messages(conn: ImapConnection, uids: List[int]) -> Tuple[int, str]:
     """Стереть письма открытой (на запись) папки. → (сколько стёрто, почему не стёрто)."""
     if not uids:
         return 0, ""
-    uidplus = conn.has_capability("UIDPLUS")
-    marked_before: set = set()
-    if not uidplus:
-        deleted = set(conn.search(["DELETED"]))
-        marked_before = deleted & set(uids)
-        others = deleted - set(uids)
-        if others:
-            return 0, (f"в папке есть другие письма с отметкой «удалено» ({len(others)}), а сервер не умеет стирать "
-                       f"выборочно (нет UIDPLUS) — стёрлись бы и они; папка не тронута")
+    if not conn.has_capability("UIDPLUS"):
+        return 0, "сервер не умеет стирать выборочно (нет UIDPLUS) — папка не тронута"
     conn.add_flags(uids, [DELETED])
-    if uidplus:
-        conn.expunge_uids(uids)
-    else:
-        # ещё раз прямо перед EXPUNGE: другой клиент мог пометить «удалено» чужое письмо
-        others = set(conn.search(["DELETED"])) - set(uids)
-        if others:
-            # снимаем только свою отметку: письма, которые сотрудник пометил «удалено» сам, остаются помеченными
-            ours = [u for u in uids if u not in marked_before]
-            if ours:
-                conn.remove_flags(ours, [DELETED])
-            return 0, (f"пока шло удаление, в папке появились другие письма с отметкой «удалено» ({len(others)}), "
-                       f"а сервер не умеет стирать выборочно (нет UIDPLUS) — отметка снята, папка не тронута")
-        conn.expunge_all()
+    conn.expunge_uids(uids)
     left = conn.uids_present(uids)
     if left is None:
         return len(uids), "проверить, что письма стёрты, не удалось"
@@ -255,7 +245,7 @@ def fresh_copy(ctx: Ctx, acc: Account, emit) -> Tuple[bool, str]:
         raise
     except MailArchiverError as exc:
         return False, exc.message
-    if res.get("final_status") not in (JobStatus.SUCCESS, JobStatus.PARTIAL):
+    if res.get("final_status") != JobStatus.SUCCESS or not res.get("complete"):
         return False, (res.get("summary") or "копия не удалась")[:300]
     return True, ""
 
@@ -357,11 +347,16 @@ class _DeleteAction(_ImapAction):
                     uids = older_than(conn, days)
                     if not uids:
                         continue
-                    missing = missing_in_archive(ctx, acc, f.name, info["uidvalidity"], uids)
+                    missing = missing_in_archive(ctx, acc, f.name, info["uidvalidity"], uids, conn=conn)
                     if missing:
                         skipped.append(f"«{f.name}»: {len(missing)} из {len(uids)} писем нет в архиве (пришли после "
-                                       f"копии, больше лимита размера или файл пропал) — папка не тронута")
+                                       f"копии, больше лимита размера или копия не прошла сверку) — папка не тронута")
                         continue
+                    if self.require_keep_all:
+                        keeps, why = ctx.keeps(acc)
+                        if not keeps:
+                            skipped.append(f"«{f.name}»: {why}")
+                            continue
                     count, problem = remove_messages(conn, uids)
                     total += count
                     if count:
@@ -539,9 +534,8 @@ class MoveOldAction(_ImapAction):
                 uids = older_than(conn, days)
                 if not uids:
                     continue
-                if not can_move and not uidplus and set(conn.search(["DELETED"])) - set(uids):
-                    notes.append(f"«{f.name}»: в папке есть письма с отметкой «удалено», а сервер не умеет MOVE и "
-                                 f"UIDPLUS — перенос стёр бы и их; папка не тронута")
+                if not can_move and not uidplus:
+                    notes.append(f"«{f.name}»: сервер не поддерживает MOVE или UIDPLUS, папка не тронута")
                     continue
                 groups: Dict[str, List[int]] = {}
                 if "{year}" in template:
@@ -821,7 +815,7 @@ class DeleteFolderAction(_ImapAction):
                             if not copied_to_archive(ctx.svc, acc, f):
                                 skipped.append(f"«{f.name}»: папка не копируется в архив — не удаляется")
                                 continue
-                            missing = missing_in_archive(ctx, acc, f.name, info["uidvalidity"], uids)
+                            missing = missing_in_archive(ctx, acc, f.name, info["uidvalidity"], uids, conn=conn)
                             if missing:
                                 skipped.append(f"«{f.name}»: {len(missing)} из {len(uids)} писем нет в архиве — "
                                                f"папка не удалена")
@@ -831,6 +825,10 @@ class DeleteFolderAction(_ImapAction):
                             again = conn.select(f.name, readonly=False)
                             if int(again.get("uidvalidity") or 0) != int(info.get("uidvalidity") or 0):
                                 skipped.append(f"«{f.name}»: папку пересоздали во время проверки — не тронута")
+                                continue
+                            keeps, why = ctx.keeps(acc)
+                            if not keeps:
+                                skipped.append(f"«{f.name}»: {why}")
                                 continue
                             count, problem = remove_messages(conn, uids)
                             if count:

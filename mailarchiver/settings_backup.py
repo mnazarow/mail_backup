@@ -387,7 +387,8 @@ def _secret_settings() -> set:
     return set(_ENCRYPTED_SETTINGS)
 
 
-def collect(svc, *, sections: Optional[Iterable[str]] = None, protected: bool = False) -> Dict[str, Any]:
+def collect(svc, *, sections: Optional[Iterable[str]] = None, protected: bool = False,
+            strict_secrets: bool = False) -> Dict[str, Any]:
     """Содержимое копии: ``{"sections": {...}, "notes": [...], "counts": {...}}``."""
     chosen = _sections(sections, protected=protected)
     db, box = svc.db, svc.db.secret
@@ -404,21 +405,32 @@ def collect(svc, *, sections: Optional[Iterable[str]] = None, protected: bool = 
                 continue
             section, key = full.split(".", 1)
             try:
-                value = rt(section, key)
+                value = _verified_setting(svc, full) if strict_secrets and full in secret_keys else rt(section, key)
             except Exception:  # noqa: BLE001
+                if strict_secrets:
+                    raise
                 continue
             if full in secret_keys and not value:
                 continue
             values[full] = value
         out["settings"] = values
         counts["settings"] = len(values)
+    # В копию настроек переносим ручное удержание. Сами дела живут в БД архива
+    # и при импорте настроек на другом сервере могут отсутствовать.
+    prior = {int(r["account_id"]): r for r in db.query("SELECT * FROM case_holds")} if "accounts" in chosen else {}
     for spec in SPECS:
         if spec.section not in chosen or (spec.protected and not protected):
             continue
         rows = []
         for row in _rows(db, spec):
+            before = len(notes)
             form = _form(spec, row, refs, box, secrets_too=protected, broken=notes)
+            if strict_secrets and len(notes) != before:
+                raise BackupError("Не все секреты удалось расшифровать. Прежние копии оставлены. Проверьте secret.key.")
             if form is not None:
+                if spec.table == "accounts" and int(row["id"]) in prior:
+                    prev = prior[int(row["id"])]
+                    form.update(hold_until=prev["prev_until"], hold_reason=prev["prev_reason"])
                 rows.append(form)
         rows.sort(key=lambda r: json.dumps(_jsonable(spec.key(r)) if spec.table != "schedules" else r,
                                            ensure_ascii=False, sort_keys=True, default=str))
@@ -507,7 +519,7 @@ def _source(svc) -> Dict[str, Any]:
 
 
 def build(svc, *, password: str = "", sections: Optional[Iterable[str]] = None, local: bool = False,
-          allow_short: bool = False) -> Tuple[bytes, Dict[str, Any]]:
+          allow_short: bool = False, strict_secrets: bool = False) -> Tuple[bytes, Dict[str, Any]]:
     """Файл копии (байты JSON) и сводка. ``password`` — копия с паролем (всё, с секретами); ``local`` —
     зашифрована ключом из secret.key (копия перед восстановлением). ``allow_short`` — пароль короче
     :data:`MIN_PASSWORD` допустим (ежедневная копия с паролем, заданным до 1.27.2)."""
@@ -516,7 +528,7 @@ def build(svc, *, password: str = "", sections: Optional[Iterable[str]] = None, 
         raise ValidationError(f"Пароль копии — не короче {MIN_PASSWORD} символов.",
                               hint="Без пароля не сохранить ни паролей, ни учётных записей; запишите пароль "
                                    "отдельно от копии.")
-    content = collect(svc, sections=sections, protected=protected)
+    content = collect(svc, sections=sections, protected=protected, strict_secrets=strict_secrets)
     created = utcnow_iso()
     head: Dict[str, Any] = {"format": FORMAT, "version": FORMAT_VERSION, "created_at": created,
                             "app_version": __version__}
@@ -829,6 +841,15 @@ class _Restorer:
                     elif _norm(form.get(col.name)) == _norm(old.get(col.name)):
                         continue
                     changed[col.db] = values[col.db]
+                if spec.table == "accounts" and {"hold_until", "hold_reason"} & changed.keys():
+                    held = self.conn.execute("SELECT 1 FROM case_holds WHERE account_id=?", (where["id"],)).fetchone()
+                    if held or form.get("hold_reason") == "case":
+                        # Копии до 1.27.2 включительно содержали вычисляемый флаг дела.
+                        # Никогда не переносим его как ручное удержание и не снимаем действующее дело.
+                        changed.pop("hold_until", None)
+                        changed.pop("hold_reason", None)
+                        t.note(f"Удержание ящика «{label}» управляется отдельно от копии настроек. "
+                               "Действующее и прежнее удержания оставлены без изменений.")
                 if not changed:
                     t.same += 1
                     continue
@@ -911,6 +932,11 @@ class _Restorer:
             return False
         if spec.table == "accounts":
             values.setdefault("password_enc", "")
+            if values.get("hold_reason") == "case":
+                # В старом формате нет идентификатора дела. Ограничение сохраняем,
+                # но не создаём ложной связи с несуществующим делом на новой установке.
+                values["hold_reason"] = "manual" if values.get("hold_until") else ""
+                t.note("Удержание нового ящика из старой копии перенесено как ручное. Проверьте состав дел.")
         return True
 
     def _before_update(self, spec: Spec, form, old, where, changed, t: _Tally) -> bool:
@@ -1280,6 +1306,9 @@ def restore(svc, data: Dict[str, Any], *, mode: str = "add", sections: Optional[
                 else:
                     r.table(spec, rows)
             r.finish()
+            if "accounts" in chosen:
+                from .cases import _sync_holds
+                _sync_holds(svc, conn)
             dismissed = set(r.dismissed)
             for table, tally in r.tallies.items():
                 report["tables"][table] = tally.as_dict()
@@ -1342,34 +1371,66 @@ def auto_dir(cfg) -> str:
     return os.path.join(cfg.data_dir, AUTO_DIR)
 
 
-def _write_auto(svc, kind: str, data: bytes, keep: int) -> str:
+def _verified_setting(svc, key: str):
+    """Не принимать за пароль шифротекст при смене ключа или повреждении settings."""
+    row = svc.db.query_one("SELECT value FROM settings WHERE key=?", (key,))
+    if row is None:
+        section, name = key.split(".", 1)
+        return svc.cfg.get(section, name)
+    try:
+        token = json.loads(row["value"])
+        if token is None or token == "":
+            return ""
+        return svc.db.secret.decrypt(token)
+    except Exception as exc:  # noqa: BLE001
+        raise BackupError(f"Не удалось расшифровать параметр {key}. Проверьте secret.key. "
+                          "Прежние копии сохранены.") from exc
+
+
+def _write_auto(svc, kind: str, data: bytes, keep: int, *, password: str = "") -> str:
+    """Проверить чтение с диска до ротации. Параллельные задания не заменяют файлы друг друга."""
     folder = ensure_dir(auto_dir(svc.cfg), 0o700)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    name = f"{kind}-{stamp}.json"
-    n = 1
-    while os.path.exists(os.path.join(folder, name)):
-        n += 1
-        name = f"{kind}-{stamp}-{n}.json"
-    atomic_write_bytes(os.path.join(folder, name), data, mode=0o600)
-    for old in [a for a in list_auto(svc.cfg) if a["kind"] == kind][max(1, keep):]:
+    with svc.db.transaction():
+        if kind in DAILY_KINDS and password != _daily_password(svc):
+            raise BackupError("Пароль копии изменился во время сохранения. Повторите операцию.")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        name = f"{kind}-{stamp}.json"
+        n = 1
+        while os.path.lexists(os.path.join(folder, name)):
+            n += 1
+            name = f"{kind}-{stamp}-{n}.json"
+        path = os.path.join(folder, name)
+        atomic_write_bytes(path, data, mode=0o600)
         try:
-            os.unlink(old["path"])
-        except OSError:
-            pass
-    return name
+            written = read_auto(svc.cfg, name)
+            if written != data:
+                raise BackupError("Содержимое записанной копии не совпало с исходным.")
+            open_backup(written, password=password, box=svc.db.secret)
+        except BaseException:
+            os.unlink(path)
+            raise
+        # Даже при переводе часов назад новая проверенная копия должна сохраниться.
+        previous = [a for a in list_auto(svc.cfg) if a["kind"] == kind and a["name"] != name]
+        for old in previous[max(0, keep - 1):]:
+            try:
+                os.unlink(old["path"])
+            except OSError:
+                log.warning("Не удалось удалить старую копию %s", old["name"])
+        return name
+
+
+def _build_auto(svc, *, password: str = "") -> Tuple[bytes, Dict]:
+    return build(svc, password=password, local=not password, allow_short=True, strict_secrets=True)
 
 
 def save_auto_backup(svc) -> str:
     """Копия нынешних настроек (всё, зашифровано ключом из secret.key) — перед восстановлением."""
-    data, _summary = build(svc, local=True)
+    data, _summary = _build_auto(svc)
     return _write_auto(svc, "before-restore", data, AUTO_KEEP)
 
 
 def _daily_password(svc) -> str:
-    try:
-        return str(_rt(svc)("settings_backup", "password") or "")
-    except Exception:  # noqa: BLE001
-        return ""
+    return str(_verified_setting(svc, "settings_backup.password") or "")
 
 
 def save_daily(svc) -> Dict[str, Any]:
@@ -1379,12 +1440,12 @@ def save_daily(svc) -> Dict[str, Any]:
     if password and len(password) < MIN_PASSWORD:
         log.warning("Пароль копий настроек короче %s символов (задан до 1.27.2) — задайте длиннее: копия с ним уходит "
                     "в копию вне сервера.", MIN_PASSWORD)
-    data, summary = (build(svc, password=password, allow_short=True) if password else build(svc, local=True))
+    data, summary = _build_auto(svc, password=password)
     try:
         keep = int(_rt(svc)("settings_backup", "keep") or 14)
     except (TypeError, ValueError):
         keep = 14
-    name = _write_auto(svc, "daily" if password else "daily-local", data, keep)
+    name = _write_auto(svc, "daily" if password else "daily-local", data, keep, password=password)
     log.info("Ежедневная копия настроек: %s (%s).", name, "с паролем" if password else "ключом secret.key")
     return {"name": name, "size": len(data), "password": bool(password), "counts": summary["counts"]}
 
@@ -1395,21 +1456,38 @@ def maybe_daily(svc, *, max_age_s: float = DAILY_EVERY_S) -> Optional[Dict[str, 
     try:
         if not bool(_rt(svc)("settings_backup", "enabled")):
             return None
-        age = daily_age_s(svc.cfg)
-        if age is not None and age < max_age_s:
-            return None
+        password = _daily_password(svc)
+        last = _last_daily(svc.cfg, "daily" if password else "daily-local")
+        if last and _daily_age(last) < max_age_s:
+            if not password:
+                return None
+            # Замена пароля тоже требует новой переносимой копии, даже внутри суток.
+            try:
+                open_backup(read_auto(svc.cfg, last["name"]), password=password)
+            except BackupError as exc:
+                if exc.code != "password_wrong":
+                    raise
+            else:
+                return None
         return save_daily(svc)
     except Exception as exc:  # noqa: BLE001
         log.exception("Ежедневная копия настроек не сделана")
         return {"error": getattr(exc, "message", None) or str(exc)}
 
 
+def _last_daily(cfg, kind: Optional[str] = None) -> Optional[Dict]:
+    kinds = (kind,) if kind else DAILY_KINDS
+    return next((a for a in list_auto(cfg) if a["kind"] in kinds and not a["future"]), None)
+
+
+def _daily_age(last: Dict) -> float:
+    return (datetime.now(timezone.utc) - datetime.fromisoformat(last["created_at"])).total_seconds()
+
+
 def daily_age_s(cfg) -> Optional[float]:
     """Возраст последней ежедневной копии, с; None — нет ни одной (копии «из будущего» не в счёт, 1.27.2)."""
-    last = next((a for a in list_auto(cfg) if a["kind"] in DAILY_KINDS and not a["future"]), None)
-    if last is None:
-        return None
-    return (datetime.now(timezone.utc) - datetime.fromisoformat(last["created_at"])).total_seconds()
+    last = _last_daily(cfg)
+    return _daily_age(last) if last else None
 
 
 def list_auto(cfg) -> List[Dict[str, Any]]:

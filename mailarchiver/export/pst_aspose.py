@@ -89,6 +89,7 @@ class AsposePstExportEngine(ExportEngine):
         os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
 
         pst = None
+        completed = False
         try:
             pst = PersonalStorage.create(out_path, fmt_version)
             folder_cache = {"": pst.root_folder}
@@ -115,7 +116,7 @@ class AsposePstExportEngine(ExportEngine):
                     folder_cache[accum] = parent
                 return parent
 
-            for item in items:
+            for index, item in enumerate(items):
                 if cancel_cb and cancel_cb():
                     break
                 folder = get_folder(item.folder)
@@ -135,13 +136,22 @@ class AsposePstExportEngine(ExportEngine):
                     result.errors += 1
                     result.error_details.append(f"{item.folder}: {exc}")
                     log.warning("Aspose: ошибка добавления письма: %s", exc)
+                else:
+                    if options.get("item_written"):
+                        options["item_written"](index, 1)
                 finally:
                     try:
                         os.unlink(tmp_eml)
-                    except OSError:
+                    except FileNotFoundError:
                         pass
+                    except OSError as exc:
+                        # Не оставлять в tmp по открытой копии каждого следующего письма.
+                        raise PstEngineError("Не удалось удалить временный файл Aspose. "
+                                             "Проверьте права и очистку временного каталога.",
+                                             cause=exc) from exc
                 if progress_cb and result.count % 20 == 0:
                     progress_cb(result.count, total_hint, f"PST(Aspose): {result.count}")
+            completed = True
         except PstEngineError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -151,10 +161,13 @@ class AsposePstExportEngine(ExportEngine):
             if pst is not None:
                 try:
                     pst.dispose()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001
+                    if completed:
+                        raise PstEngineError(f"Не удалось завершить запись PST: {exc}", cause=exc) from exc
 
-        result.bytes_written = os.path.getsize(out_path) if os.path.exists(out_path) else result.bytes_written
+        if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+            raise PstEngineError("Aspose не создал файл PST или записал пустой файл.")
+        result.bytes_written = os.path.getsize(out_path)
         if progress_cb:
             progress_cb(result.count, total_hint or result.count, "PST(Aspose): готово")
         return result

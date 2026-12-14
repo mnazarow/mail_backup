@@ -8,6 +8,8 @@ import zipfile
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, List, Optional, Tuple
 
+from ..errors import ExportError
+
 ProgressCB = Callable[[int, int, str], None]     # (current, total, message)
 CancelCB = Callable[[], bool]
 
@@ -75,6 +77,8 @@ def _zip_entries(entries, zip_path: str, cancel_cb: Optional[CancelCB] = None) -
                 if cancel_cb and cancel_cb():
                     from ..errors import JobCancelled
                     raise JobCancelled("Экспорт отменён пользователем.")
+                if os.path.islink(full) or not os.path.isfile(full):
+                    raise ExportError(f"Файл выгрузки недоступен или не является обычным файлом: {full}")
                 zf.write(full, arcname)
         os.replace(part, zip_path)
     except BaseException:
@@ -101,10 +105,16 @@ def zip_directory(dir_path: str, zip_path: str, *, arc_root: Optional[str] = Non
     """Упаковать каталог в zip. Возвращает размер архива в байтах."""
     root = arc_root or os.path.basename(dir_path.rstrip("/"))
 
+    def inaccessible(exc):
+        raise ExportError(f"Не удалось прочитать каталог выгрузки: {exc}", cause=exc) from exc
+
     def entries():
-        for base, _dirs, files in os.walk(dir_path):
+        for base, dirs, files in os.walk(dir_path, onerror=inaccessible):
+            for name in dirs:
+                if os.path.islink(os.path.join(base, name)):
+                    raise ExportError(f"Символическая ссылка в каталоге выгрузки: {name}")
             for fn in sorted(files):
-                full = os.path.join(base, fn)
+                full = safe_export_path(dir_path, os.path.relpath(os.path.join(base, fn), dir_path))
                 rel = os.path.relpath(full, dir_path)
                 yield full, os.path.join(root, rel)
 
@@ -129,8 +139,6 @@ def safe_export_path(base_dir: str, *parts: str) -> str:
     (realpath) — при выходе за пределы каталога бросаем ExportError, вызывающий
     движок обязан пропустить письмо и учесть ошибку.
     """
-    from ..errors import ExportError
-
     target = os.path.normpath(os.path.join(base_dir, *parts))
     base_real = os.path.realpath(base_dir)
     # realpath самого файла: если он ещё не существует, разыменуются каталоги-родители

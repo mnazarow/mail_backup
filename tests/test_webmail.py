@@ -220,7 +220,9 @@ def test_flags_on_server_and_in_archive(box):
     assert res == {"changed": 0, "missing": 1} and _row(svc, ids[2])["gone"] == 1
 
 
-@pytest.mark.parametrize("caps", [{"IMAP4REV1", "UIDPLUS", "MOVE", "SPECIAL-USE"}, {"IMAP4REV1", "SPECIAL-USE"}])
+@pytest.mark.parametrize("caps", [{"IMAP4REV1", "UIDPLUS", "MOVE", "SPECIAL-USE"},
+                                  {"IMAP4REV1", "MOVE", "SPECIAL-USE"},
+                                  {"IMAP4REV1", "UIDPLUS", "SPECIAL-USE"}])
 def test_move_updates_server_and_archive(box, caps):
     svc, world, acc = box
     world.capabilities = set(caps)
@@ -239,6 +241,18 @@ def test_move_updates_server_and_archive(box, caps):
     _backup(svc, acc.id)
     assert svc.db.scalar("SELECT COUNT(*) FROM messages WHERE account_id=?", (acc.id,)) == before
     assert svc.db.query_one("SELECT detail FROM audit WHERE action='webmail_move'")["detail"].endswith("«Projects»")
+
+
+def test_move_without_move_or_uidplus_refuses_before_copy(box):
+    svc, world, acc = box
+    world.capabilities = {"IMAP4REV1", "SPECIAL-USE"}
+    ids = _ids(svc, acc.id)
+    before = _server_subjects(world, "INBOX")
+    with pytest.raises(ValidationError, match="UIDPLUS"):
+        wm.move(svc, acc, ids[:2], "Projects")
+    assert _server_subjects(world, "INBOX") == before
+    assert _server_subjects(world, "Projects") == []
+    assert not any(_row(svc, i)["gone"] for i in ids)
 
 
 def test_delete_to_trash_then_permanently(box):

@@ -47,6 +47,7 @@ def _ok_run(svc, acc):
     """Копирование ящика прошло без ошибок (после копии «с нуля»)."""
     run = svc.db.start_run(acc, JobType.BACKUP, None)
     svc.db.finish_run(run, JobStatus.SUCCESS)
+    svc.db.note_complete_backup(acc)
 
 
 def _setup(svc, ok=True):
@@ -255,6 +256,7 @@ def test_rebuild_queues_comparison_only_after_success(services):
 
     class Res:
         status_label = JobStatus.SUCCESS
+        complete = True
 
     info = {"quarantine": q}
     text = _compare_after_rebuild(ctx, services.db.get_account(acc), info, Res(),
@@ -269,6 +271,7 @@ def test_rebuild_queues_comparison_only_after_success(services):
 
     class Partial:
         status_label = JobStatus.PARTIAL
+        complete = False
 
     info2 = {"quarantine": q}
     text = _compare_after_rebuild(ctx, services.db.get_account(acc), info2, Partial(), lambda *_a: None)
@@ -367,11 +370,11 @@ def test_rescue_waits_for_complete_copy_after_the_latest_rebuild(services):
     assert not qmod.new_copy_complete(services, acc, q)
     with pytest.raises(ValidationError):
         qmod.rescue(services, services.db.get_account(acc), q)
-    # копирование, которое прочитало все папки (пусть и с ошибками отдельных писем), снимает запрет
+    # Частичный проход не снимает запрет. Нужен полный проход без ошибок и пропусков.
     run = services.db.start_run(acc, JobType.BACKUP, None)
     services.db.finish_run(run, JobStatus.PARTIAL)
     assert not qmod.new_copy_complete(services, acc, q)
-    services.db.note_complete_backup(acc)
+    _ok_run(services, acc)
     assert qmod.new_copy_complete(services, acc, q)
 
 
@@ -395,6 +398,7 @@ def test_safe_verdict_expires_when_retention_changes(services):
     old_epoch = (datetime.now(timezone.utc) - timedelta(days=90)).timestamp()
     _put(services, acc, "INBOX", 1, _raw("Старое", mid="old@x"), epoch=old_epoch)
     q = _rebuild(services, acc)
+    _ok_run(services, acc)
     check = qmod.compare(services, acc, q)
     assert check["outside_retention"] == 1 and qmod.is_safe_to_delete(check, 30)[0]
     safe, why = qmod.is_safe_to_delete(check, 0)                     # теперь «хранить всё»
@@ -480,3 +484,28 @@ def test_retry_of_finished_rebuild_starts_over(services):
     services.db.finish_job(job_id, JobStatus.SUCCESS, {})
     services.queue.retry(job_id)                                    # законченное — заново
     assert services.db.get_meta(f"{_REBUILD_DONE}{job_id}:{acc}") is None
+
+
+
+def test_legacy_success_with_skips_does_not_authorize_cleanup(services):
+    """До усиления проверки success и старая отметка допускали пропуски в копии."""
+    from mailarchiver.queue.jobs import JobContext, handle_cleanup
+    from mailarchiver.util import utcnow_iso
+
+    acc = _acc(services)
+    raw = _raw("Письмо", mid="old@x")
+    _put(services, acc, "INBOX", 1, raw)
+    path = _rebuild(services, acc)
+    _put(services, acc, "INBOX", 1, raw, uidv=200)
+    run = services.db.start_run(acc, JobType.BACKUP, None)
+    services.db.finish_run(run, JobStatus.SUCCESS, detail="Пропущена папка Архив")
+    services.db.set_meta(f"backup_complete_at:{acc}", utcnow_iso())
+    check = qmod.compare(services, acc, path)
+    assert check["identical"] == 1 and not check["new_copy_complete"]
+    assert not qmod.is_safe_to_delete(check)[0]
+    params = {"items": [{"account_id": acc, "name": "Q", "what": "quarantine", "paths": [path], "only_safe": True}]}
+    job_id = services.db.enqueue_job(JobType.CLEANUP, None, params)
+    out = handle_cleanup(JobContext(services, job_id, JobType.CLEANUP, None, params))
+    assert out["quarantines"] == 0 and os.path.isdir(path)
+    _ok_run(services, acc)
+    assert qmod.is_safe_to_delete(qmod.compare(services, acc, path))[0]

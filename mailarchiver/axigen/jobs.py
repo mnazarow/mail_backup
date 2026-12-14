@@ -193,6 +193,8 @@ def _copy_complete(res: Dict) -> Tuple[bool, str]:
         return False, f"копия неполная: не прочитаны папки {', '.join(res['skipped_folders'][:5])}"
     if res.get("messages_failed"):
         return False, f"сервер не отдал писем: {res['messages_failed']}"
+    if status != JobStatus.SUCCESS or not res.get("complete"):
+        return False, "полнота последней копии не подтверждена"
     return True, ""
 
 
@@ -350,11 +352,22 @@ def archive_keeps_everything(svc, acc: Account) -> Tuple[bool, str]:
     из архива письма, которых на сервере уже нет.
     """
     from ..employees import HOLD_FOREVER
-    if acc.hold_until == HOLD_FOREVER:
+    # Удержание дела действует до закрытия, а при выборе по условиям —
+    # только на часть писем. Оба режима отличаются от бессрочного хранения.
+    fresh = svc.db.get_account(acc.id)
+    if fresh is None:
+        return False, "ящик архива больше не найден"
+    acc = fresh
+    if acc.hold_until == HOLD_FOREVER and acc.hold_reason != "case":
         return True, ""
     keep = _retention_without_hold(svc, acc)
     if keep <= 0:
         return True, ""
+    if acc.hold_reason == "case":
+        prev = svc.db.query_one("SELECT prev_until FROM case_holds WHERE account_id=?", (acc.id,))
+        if prev and prev["prev_until"] == HOLD_FOREVER:
+            return True, ""
+        return False, "удержание делом не гарантирует бессрочное хранение всех писем"
     if acc.on_hold():
         return False, (f"архив удерживается только до {acc.hold_until}, а потом хранит последние {keep} дн. — "
                        f"удалённое с сервера пропало бы и из архива. Задайте ящику «хранить всё» или бессрочное "
@@ -431,6 +444,10 @@ def _purge_folders(ctx, open_cli, acc, email, domain, days, options, who, emit) 
             continue
         try:
             with open_cli(f"Очистка папки {name} ({email}) старше {days} дн.") as cli:
+                keeps, why = archive_keeps_everything(svc, acc)
+                if not keeps:
+                    skipped.append(f"«{name}»: {why}")
+                    break
                 before, after = actions.purge_folder(cli, email, name, days)
         except (AxigenError, MailArchiverError) as exc:
             failed.append(f"«{name}»: {exc.message}")
@@ -520,6 +537,10 @@ def _do_delete(ctx, open_cli, acc, row, email, options, who, emit, before_remove
                 problem = before_remove(cli)
                 if problem:
                     return "skip", f"{problem} — учётная запись не удалена"
+            if not allow_loss and acc.auth_type == AuthType.AXIGEN_FTP:
+                keeps, why = archive_keeps_everything(svc, acc)
+                if not keeps:
+                    return "skip", f"{why} — учётная запись не удалена"
             actions.remove_account(cli, email)
         deleted = True
     finally:

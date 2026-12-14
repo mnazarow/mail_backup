@@ -12,8 +12,7 @@
   создаётся (``MKD``) с именем в той же кодировке, что у соседних папок;
 * отметки «прочитано», «важное» и дату получения FTP не передаёт — у
   восстановленных так писем их нет;
-* дубли проверяются по Message-ID: у файлов папки, которые архив уже брал,
-  Message-ID известен из индекса, остальные файлы читаются с сервера (не больше
+* дубли проверяются по SHA-256 исходного EML потоком с сервера (не больше
   :data:`MAX_DUP_DOWNLOADS` на папку — больше честно отмечается «без проверки
   дублей»);
 * в конце папка перечитывается: письмо считается восстановленным, только если
@@ -36,11 +35,11 @@ from ..logging_setup import get_logger
 from ..models import Account
 from . import store as axstore
 from .common import AxigenConnectionError, AxigenError, AxigenSettings
-from .ftp import AxigenFTP, Entry, FileTooLarge, FtpPathError, guess_encoding, join, wire_name
+from .ftp import AxigenFTP, Entry, FtpPathError, guess_encoding, join, wire_name
 
 log = get_logger("axigen.restore")
 
-#: Сколько незнакомых архиву файлов папки читать ради проверки дублей.
+#: Сколько файлов папки читать для полной проверки дублей.
 MAX_DUP_DOWNLOADS = 2000
 #: Сколько раз пробовать залить одно письмо, если связь рвётся.
 MAX_STOR_ATTEMPTS = 3
@@ -69,7 +68,7 @@ class _Folder:
     path: str = ""                    # путь на сервере (в виде для команд)
     created: bool = False             # папку создали в этом прогоне
     before: Dict[str, Entry] = field(default_factory=dict)   # файлы до заливки: имя → запись
-    ids: Optional[Set[str]] = None    # Message-ID писем папки (None — ещё не собраны)
+    digests: Optional[Set[str]] = None   # SHA-256 писем папки и успешно загруженных в этом прогоне
     dup_off: bool = False             # проверка дублей недоступна
     uploaded: List[str] = field(default_factory=list)         # залитые имена
     failed: bool = False
@@ -131,7 +130,7 @@ class FtpRestoreEngine(RestoreEngine):
                     result.add_error(f"UID {row['uid']} → «{target}»: папка назначения недоступна")
                     continue
                 try:
-                    raw = self.store.read_message(account.id, row["stored_path"])
+                    raw = self.store.read_verified(account.id, row)
                 except MailArchiverError as exc:
                     result.add_error(f"{row['stored_path']}: {exc.message}")
                     emit_msg("ERROR", f"Файл копии недоступен: {exc.message}")
@@ -247,70 +246,46 @@ class _Run:
             state.before = {e.wire: e for e in files if not e.is_dir}
 
     # -- проверка дублей -----------------------------------------------------
-    def _folder_ids(self, state: _Folder) -> Set[str]:
-        if state.ids is not None:
-            return state.ids
-        ids: Set[str] = set()
-        if not state.before:
-            state.ids = ids
-            return ids
-        archive_folder = self._archive_folder(state.target)
-        known = axstore.ftp_files(self.db, self.acc.id, archive_folder)
-        by_key = {(int(r["uidvalidity"]), int(r["uid"])): r["message_id"] for r in self.db.query(
-            "SELECT uidvalidity, uid, message_id FROM messages WHERE account_id=? AND folder=?",
-            (self.acc.id, archive_folder))}
-        unknown: List[Entry] = []
-        for wire, entry in state.before.items():
-            row = known.get(wire)
-            if row is not None and row["kind"] == "mail" and (entry.size is None or int(row["size"]) == entry.size):
-                mid = by_key.get((int(row["uidvalidity"]), int(row["uid"])))
-                if mid:
-                    ids.add(_normalize_message_id(mid))
-                    continue
-            unknown.append(entry)
-        if len(unknown) > MAX_DUP_DOWNLOADS:
+    def _folder_digests(self, state: _Folder) -> Set[str]:
+        """Имя файла, размер и Message-ID не гарантируют совпадения содержимого."""
+        if state.digests is not None:
+            return state.digests
+        state.digests = set()
+        if len(state.before) > MAX_DUP_DOWNLOADS:
             state.dup_off = True
-            self.emit("WARNING", f"Папка «{state.target}»: незнакомых архиву писем {len(unknown)} — читать их все "
-                                 f"ради проверки дублей долго. Письма будут залиты без проверки — возможны повторы.")
-        else:
-            for entry in unknown:
-                try:
-                    raw = self._again(lambda e=entry: self.client.retr(join(state.path, e.wire)))
-                except FtpPathError:
-                    continue
-                except FileTooLarge:
-                    # письмо слишком большое, чтобы читать его ради Message-ID: его повтор не узнаем
-                    self.emit("WARNING", f"Папка «{state.target}»: письмо {entry.name} слишком большое для проверки "
-                                         f"дублей — его повтор, если он есть в архиве, будет залит ещё раз.")
-                    continue
-                mid = message_id_of(raw)
-                if mid:
-                    ids.add(mid)
-            if unknown:
-                self.emit("INFO", f"Папка «{state.target}»: для проверки дублей прочитано писем с сервера: "
-                                  f"{len(unknown)}.")
-        state.ids = ids
-        return ids
-
-    def _archive_folder(self, target: str) -> str:
-        low = target.lower()
-        for name in self.db.account_folders(self.acc.id):
-            if name.lower() == low:
-                return name
-        return "INBOX" if low == "inbox" else target
+            self.emit("WARNING", f"Папка «{state.target}»: файлов {len(state.before)}. "
+                                  "Полная проверка дублей недоступна, возможны повторы.")
+            return state.digests
+        for entry in state.before.values():
+            try:
+                digest = self._again(lambda e=entry: self.client.hash_file(join(state.path, e.wire)))
+            except FtpPathError:
+                state.dup_off = True
+                continue
+            state.digests.add(digest)
+        return state.digests
 
     # -- заливка -------------------------------------------------------------
     def restore_one(self, state: _Folder, row, raw: bytes) -> str:
         name = upload_name(row)
-        mid = message_id_of(raw) or _normalize_message_id(row["message_id"] or "")
+        digest = row["sha256"]
         if self.check_duplicates:
-            if name in state.before or name in state.uploaded:
-                return "skipped"
-            if not state.dup_off and mid and mid in self._folder_ids(state):
+            if digest in self._folder_digests(state):
                 return "skipped"
             if state.dup_off:
                 self.result.dup_check_unavailable += 1
+        if name in state.before:
+            # Даже если полное сравнение отключено, не затирать чужой файл.
+            try:
+                if self._again(lambda: self.client.hash_file(join(state.path, name))) == digest:
+                    return "skipped"
+            except FtpPathError:
+                pass
+            self.result.add_error(f"«{state.target}»: имя {name} занято, совпадение содержимого не подтверждено")
+            return "error"
         if self.dry_run:
+            if state.digests is not None:
+                state.digests.add(digest)
             return "restored"
         try:
             self._again(lambda: self.client.stor(join(state.path, name), raw))
@@ -319,8 +294,8 @@ class _Run:
             self.emit_msg("ERROR", f"Письмо UID {row['uid']} не залито в «{state.target}»: {exc.reply}")
             return "error"
         state.uploaded.append(name)
-        if mid and state.ids is not None:
-            state.ids.add(mid)
+        if state.digests is not None:
+            state.digests.add(digest)
         return "restored"
 
     def verify(self) -> None:

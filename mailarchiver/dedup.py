@@ -80,6 +80,9 @@ _TYPE_LABELS = {
 #  Схема (вызывается из Database.init_schema)
 # ---------------------------------------------------------------------------
 SCHEMA_SQL = f"""
+CREATE TABLE IF NOT EXISTS dedup_retry (
+    message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS {TABLE} (
     hash       BLOB NOT NULL,
     message_id INTEGER NOT NULL,
@@ -100,6 +103,14 @@ END;
 
 def ensure_schema(conn) -> None:
     conn.executescript(SCHEMA_SQL)
+    # Раньше сохраняли лишь суммарное число ошибок, без списка писем.
+    # Повторно проверить такие архивы, чтобы не объявлять покрытие полным.
+    if conn.execute("SELECT 1 FROM meta WHERE key=? AND value<>'0'", (_META_ERRORS,)).fetchone():
+        conn.execute("INSERT INTO dedup_retry(message_id) SELECT id FROM messages WHERE id <= "
+                     "(SELECT CAST(value AS BIGINT) FROM meta WHERE key=?) ON CONFLICT(message_id) DO NOTHING",
+                     (_META_WATERMARK,))
+        conn.execute("DELETE FROM meta WHERE key=?", (_META_ERRORS,))
+        conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -170,9 +181,10 @@ def pending_count(db) -> int:
 def status(svc) -> Dict:
     db = svc.db
     total = db.count_messages()
-    pending = pending_count(db)
+    errors = int(db.scalar("SELECT COUNT(*) FROM dedup_retry") or 0)
+    pending = pending_count(db) + errors
     return {"total": total, "scanned": max(0, total - pending), "pending": pending,
-            "errors": int(db.get_meta(_META_ERRORS) or 0),
+            "errors": errors,
             "attachments": int(db.scalar(f"SELECT COUNT(*) FROM {TABLE}") or 0)}
 
 
@@ -180,6 +192,7 @@ def reset(db) -> None:
     """Забыть все отпечатки — следующий проход прочитает архив заново."""
     with db.transaction() as conn:
         conn.execute(f"DELETE FROM {TABLE}")
+        conn.execute("DELETE FROM dedup_retry")
         for key, value in ((_META_WATERMARK, "0"), (_META_ERRORS, "0")):
             conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET "
                          "value=excluded.value", (key, value))
@@ -198,12 +211,14 @@ def process_pending(svc, *, progress=None, cancelled=None, event=None,
     Прочитанное сохраняется порциями — прерванный проход продолжится с места.
     """
     db = svc.db
-    total_pending = pending_count(db)
+    total_pending = status(svc)["pending"]
     done = errors = found = 0
     started = time.time()
     gen = db.get_meta(_META_GEN) or "0"
     last = int(db.get_meta(_META_WATERMARK) or 0)
     stopped = ""
+    retry = 0
+    watermark = last
     while True:
         if cancelled is not None and cancelled():
             stopped = "cancelled"
@@ -216,12 +231,19 @@ def process_pending(svc, *, progress=None, cancelled=None, event=None,
                 and should_yield():
             stopped = "slice"            # хоть порцию, но прочитали — уступаем слот
             break
+        # Сначала новые, затем ошибки с предыдущего прохода, каждую не больше одного раза.
         rows = db.query("SELECT id, account_id, stored_path FROM messages WHERE id > ? ORDER BY id LIMIT ?",
                         (last, BATCH))
+        retrying = not rows
+        if retrying:
+            rows = db.query("SELECT id, account_id, stored_path FROM messages JOIN dedup_retry d ON d.message_id=id "
+                            "WHERE d.message_id>? AND d.message_id<=? ORDER BY d.message_id LIMIT ?",
+                            (retry, watermark, BATCH))
         if not rows:
             break
         batch: List[Tuple] = []
-        batch_rows = batch_errors = 0
+        processed, failures = [], []
+        batch_rows = 0
         interrupted = False
         for row in rows:
             rel = row["stored_path"] or ""
@@ -241,11 +263,17 @@ def process_pending(svc, *, progress=None, cancelled=None, event=None,
                     interrupted = True          # это письмо дочитаем в следующий раз
                     break
                 except Exception as exc:  # noqa: BLE001 - нет файла, нет ключа, битое письмо
-                    batch_errors += 1
-                    if errors + batch_errors <= 20 and event is not None:
+                    failures.append(int(row["id"]))
+                    if errors + len(failures) <= 20 and event is not None:
                         event("WARNING", f"Письмо #{row['id']} не прочитано: "
                                          f"{getattr(exc, 'message', None) or exc}")
-            last = int(row["id"])
+            else:
+                failures.append(int(row["id"]))
+            processed.append(int(row["id"]))
+            if retrying:
+                retry = processed[-1]
+            else:
+                last = processed[-1]
             batch_rows += 1
         if batch_rows:
             with db.transaction() as conn:
@@ -253,16 +281,23 @@ def process_pending(svc, *, progress=None, cancelled=None, event=None,
                 if (now_gen[0] if now_gen else "0") != gen:
                     stopped = "reset"           # подсчёт начали заново — эта порция устарела
                     break
+                marks = ",".join("?" * len(processed))
+                lock = " FOR UPDATE" if db.is_pg else ""
+                live = {int(r[0]) for r in conn.execute(f"SELECT id FROM messages WHERE id IN ({marks})" + lock,
+                                                        tuple(processed))}
+                batch = [item for item in batch if item[1] in live]
+                if retrying:
+                    conn.execute(f"DELETE FROM dedup_retry WHERE message_id IN ({marks})", tuple(processed))
+                    conn.execute(f"DELETE FROM {TABLE} WHERE message_id IN ({marks})", tuple(processed))
+                conn.executemany("INSERT OR IGNORE INTO dedup_retry(message_id) VALUES(?)",
+                                 [(mid,) for mid in failures if mid in live])
                 conn.executemany(f"INSERT OR REPLACE INTO {TABLE}(hash, message_id, part, account_id, size, "
                                  f"enc_size, ctype, filename) VALUES(?,?,?,?,?,?,?,?)", batch)
-                conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET "
-                             "value=excluded.value", (_META_WATERMARK, str(last)))
-                if batch_errors:
+                if not retrying:
                     conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET "
-                                 "value=CAST(COALESCE(value, '0') AS INTEGER) + ?",
-                                 (_META_ERRORS, str(batch_errors), batch_errors))
+                                 "value=excluded.value", (_META_WATERMARK, str(last)))
             done += batch_rows
-            errors += batch_errors
+            errors += len(failures)
             found += len(batch)
             if progress is not None:
                 progress(done, max(total_pending, done),
@@ -295,7 +330,8 @@ def build_report(svc) -> Dict:
     db = svc.db
     st = status(svc)
     last = int(db.get_meta(_META_WATERMARK) or 0)
-    archive_bytes = int(db.scalar("SELECT COALESCE(SUM(size), 0) FROM messages WHERE id <= ?", (last,)) or 0)
+    archive_bytes = int(db.scalar("SELECT COALESCE(SUM(size), 0) FROM messages WHERE id <= ? "
+                                  "AND id NOT IN (SELECT message_id FROM dedup_retry)", (last,)) or 0)
     row = db.query_one(f"SELECT COUNT(*) AS c, COALESCE(SUM(enc_size), 0) AS enc, COALESCE(SUM(size), 0) AS dec "
                        f"FROM {TABLE}")
     att_count, att_enc, att_dec = int(row["c"]), int(row["enc"]), int(row["dec"])
@@ -408,5 +444,8 @@ def summary_text(report: Dict) -> str:
             f"({report['duplicates']['groups']} разных файлов). Хранение одной копии освободило бы "
             f"{s['bytes_h']} — {s['percent_of_archive']}% архива.")
     if not cov["complete"]:
-        text += f" Прочитано {cov['percent']}% писем — подсчёт продолжится."
+        if cov["errors"]:
+            text += f" Ошибок чтения: {cov['errors']}. Прочитано {cov['percent']}% писем."
+        else:
+            text += f" Прочитано {cov['percent']}% писем — подсчёт продолжится."
     return text

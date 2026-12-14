@@ -70,8 +70,8 @@ _EMPLOYEE_SELECT = (
     "a.hold_until AS account_hold_until, "
     "(SELECT COUNT(*) FROM accounts c WHERE c.employee_id = e.id) AS account_count "
     "FROM employees e LEFT JOIN accounts a ON a.id = ("
-    "SELECT p.id FROM accounts p WHERE p.employee_id = e.id "
-    "ORDER BY (p.username = e.email COLLATE NOCASE) DESC, p.id LIMIT 1)"
+    "SELECT p.id FROM accounts p JOIN employees owner ON owner.id=p.employee_id WHERE p.employee_id = e.id "
+    "ORDER BY (p.username = owner.email COLLATE NOCASE) DESC, p.id LIMIT 1)"
 )
 #: Колонки ящика в списках ящиков сотрудника.
 _EMPLOYEE_ACCOUNT_COLS = ("id, employee_id, name, username, enabled, hold_until, hold_reason, dismissed_at, "
@@ -360,6 +360,13 @@ class Database:
             # единый вход: одноразовые отметки (SAML, 1.23.0)
             from .sso import ensure_schema as _ensure_sso
             _ensure_sso(conn)
+        # До редактирования карточек фиксируем источник для архивов предыдущих версий.
+        with self.transaction() as conn:
+            missing_sources = conn.execute(
+                "SELECT id FROM accounts WHERE NOT EXISTS (SELECT 1 FROM meta "
+                "WHERE key='imap_source:' || CAST(accounts.id AS TEXT))").fetchall()
+            for row in missing_sources:
+                self._sync_imap_source(conn, int(row["id"]))
         self._encrypt_plain_settings()
         self.newer_version = self._note_version()
 
@@ -564,8 +571,8 @@ class Database:
                     "GROUP BY account_id HAVING COUNT(*) > 1)").fetchone()[0]
                 conn.execute(
                     "UPDATE accounts SET employee_id = ("
-                    "SELECT e.id FROM employees e WHERE e.account_id = accounts.id "
-                    "ORDER BY (e.email = accounts.username COLLATE NOCASE) DESC, (e.status = 'active') DESC, e.id "
+                    "SELECT e.id FROM employees e JOIN accounts linked ON linked.id=e.account_id WHERE e.account_id = accounts.id "
+                    "ORDER BY (e.email = linked.username COLLATE NOCASE) DESC, (e.status = 'active') DESC, e.id "
                     "LIMIT 1) WHERE employee_id IS NULL "
                     "AND EXISTS (SELECT 1 FROM employees e WHERE e.account_id = accounts.id)")
                 for row in conn.execute(
@@ -1230,6 +1237,50 @@ class Database:
         else:
             self.execute("UPDATE accounts SET last_backup_status=? WHERE id=?", (status, account_id))
 
+    @staticmethod
+    def _imap_key(host, port, username, server_id) -> str:
+        source = [(host or "").strip().lower().rstrip("."), int(port or 0), username, server_id]
+        return hashlib.sha256(json.dumps(source).encode()).hexdigest()
+
+    def sync_imap_source(self, account: models.Account) -> bool:
+        """Проверить источник и после правок настроек в обход update_account."""
+        with self.transaction() as conn:
+            return self._sync_imap_source(conn, int(account.id), account)
+
+    def _sync_imap_source(self, conn, account_id: int, account=None) -> bool:
+        from .errors import ValidationError
+
+        lock = " FOR UPDATE" if self.is_pg else ""
+        row = conn.execute("SELECT host, port, username, server_id FROM accounts WHERE id=?" + lock,
+                           (account_id,)).fetchone()
+        if row is None:
+            raise ValidationError("Запись ящика была удалена.")
+        source = self._imap_key(row["host"], row["port"], row["username"], row["server_id"])
+        if account and source != self._imap_key(account.host, account.port, account.username, account.server_id):
+            raise ValidationError("Источник IMAP изменился. Обновите данные ящика и повторите операцию.")
+        key = f"imap_source:{account_id}"
+        old = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        if old is not None and old["value"] == source:
+            return False
+        if old is not None:
+            # Диапазон в 2^32 на поколение сохраняет исходный UIDVALIDITY IMAP
+            # (младшие 32 бита модуля). Отрицательные -1…-4 заняты местными источниками.
+            lowest = conn.execute("SELECT MIN(uidvalidity) FROM messages WHERE account_id=?",
+                                  (account_id,)).fetchone()[0]
+            base = ((max(0, -int(lowest or 0)) >> 32) + 1) << 32
+            conn.execute("UPDATE messages SET uidvalidity=? - uidvalidity, gone=1 "
+                         "WHERE account_id=? AND uidvalidity>=0", (-base, account_id))
+            conn.execute("DELETE FROM retired_uids WHERE account_id=? AND uidvalidity>=0", (account_id,))
+            conn.execute("DELETE FROM folders WHERE account_id=?", (account_id,))
+            conn.execute("DELETE FROM folder_problems WHERE account_id=?", (account_id,))
+            conn.execute("DELETE FROM webmail_folders WHERE account_id=?", (account_id,))
+            conn.execute("UPDATE webmail_drafts SET server_copy='' WHERE account_id=?", (account_id,))
+            conn.execute("DELETE FROM meta WHERE key=?", (f"backup_complete_v2_at:{account_id}",))
+            conn.execute("UPDATE accounts SET last_backup_at=NULL, last_backup_status='' WHERE id=?", (account_id,))
+        conn.execute("INSERT INTO meta(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                     (key, source))
+        return old is not None
+
     def create_account(self, acc: models.Account) -> int:
         cur = self.execute(
             """INSERT INTO accounts(
@@ -1251,7 +1302,10 @@ class Database:
                 acc.server_id if acc.auth_type == models.AuthType.SERVER else None,
             ),
         )
-        return int(cur.lastrowid)
+        account_id = int(cur.lastrowid)
+        with self.transaction() as conn:
+            self._sync_imap_source(conn, account_id)
+        return account_id
 
     def update_account(self, acc: models.Account, *, update_password: bool = True,
                        update_oauth_secret: bool = True, update_oauth_token: bool = True) -> None:
@@ -1280,7 +1334,9 @@ class Database:
             fields.append("oauth_refresh_token_enc=?")
             params.append(self.secret.encrypt(acc.oauth_refresh_token) if acc.oauth_refresh_token else "")
         params.append(acc.id)
-        self.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id=?", tuple(params))
+        with self.transaction() as conn:
+            conn.execute(f"UPDATE accounts SET {', '.join(fields)} WHERE id=?", tuple(params))
+            self._sync_imap_source(conn, int(acc.id))
 
     def get_account(self, account_id: int) -> Optional[models.Account]:
         row = self.query_one("SELECT * FROM accounts WHERE id=?", (account_id,))
@@ -1677,7 +1733,7 @@ class Database:
              stored_path, sha256, subject[:500], from_addr[:300], 1 if has_attach else 0, utcnow_iso()),
         )
 
-    def add_message_index_batch(self, rows: Sequence[tuple]) -> int:
+    def add_message_index_batch(self, rows: Sequence[tuple], *, source_account=None) -> int:
         """Записать пачку писем в индекс ОДНОЙ транзакцией.
 
         По письму на транзакцию SQLite держит общий на процесс замок записи:
@@ -1698,25 +1754,21 @@ class Database:
             row[11] = (row[11] or "")[:300]
             row[12] = 1 if row[12] else 0
             payload.append((*row, now))
-        conn = self.connect()
-        with self._write_lock:
-            try:
-                cur = conn.executemany(
-                    """INSERT OR IGNORE INTO messages(
-                            account_id, folder, uidvalidity, uid, message_id, size, internaldate,
-                            flags, stored_path, sha256, subject, from_addr, has_attach, backed_up_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    payload,
-                )
-                inserted = int(cur.rowcount or 0)
-                conn.commit()
-            except BaseException:
-                # BaseException, а не Exception: при Ctrl+C или остановке службы
-                # незакрытая транзакция держала бы writer-lock, и вся база
-                # вставала бы с «database is locked».
-                self._safe_rollback(conn)
-                raise
-        return inserted
+        # PostgreSQL работает в autocommit. Замка процесса и commit в конце
+        # недостаточно, при отказе любой строки откатываем весь пакет.
+        with self.transaction() as conn:
+            if source_account is not None:
+                # За время FETCH пользователь мог сменить источник. Не присваивать
+                # старым письмам UID нового сервера, даже при тех же номерах.
+                self._sync_imap_source(conn, int(source_account.id), source_account)
+            cur = conn.executemany(
+                """INSERT OR IGNORE INTO messages(
+                        account_id, folder, uidvalidity, uid, message_id, size, internaldate,
+                        flags, stored_path, sha256, subject, from_addr, has_attach, backed_up_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                payload,
+            )
+            return int(cur.rowcount or 0)
 
     def set_message_headers(self, pk: int, subject: str, from_addr: str, has_attach: int) -> None:
         self.execute("UPDATE messages SET subject=?, from_addr=?, has_attach=? WHERE id=?",
@@ -1755,12 +1807,13 @@ class Database:
         """Письма папки, скачанные под ПРЕЖНИМ UIDVALIDITY (с Message-ID) — кандидаты
         на перепривязку к новым UID вместо повторного скачивания."""
         return self.query(
-            "SELECT id, uid, message_id, size, internaldate, stored_path FROM messages WHERE account_id=? "
+            "SELECT id, uid, message_id, size, internaldate, stored_path, sha256 FROM messages WHERE account_id=? "
             "AND folder=? AND uidvalidity<>? AND uidvalidity>=0 AND COALESCE(message_id, '')<>'' "
             "ORDER BY internaldate, uid",
             (account_id, folder, uidvalidity))
 
-    def rekey_messages(self, uidvalidity: int, pairs: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    def rekey_messages(self, uidvalidity: int, pairs: Sequence[Tuple[int, int]], *,
+                       source_account=None) -> List[Tuple[int, int]]:
         """Перепривязать записи индекса ``(id, новый_uid)`` к новому UIDVALIDITY.
 
         Одной транзакцией: либо папка перепривязана целиком, либо не тронута. Файл
@@ -1772,8 +1825,10 @@ class Database:
         if not pairs:
             return done
         with self.transaction() as conn:
+            if source_account is not None:
+                self._sync_imap_source(conn, int(source_account.id), source_account)
             for msg_id, uid in pairs:
-                cur = conn.execute("UPDATE OR IGNORE messages SET uidvalidity=?, uid=? WHERE id=?",
+                cur = conn.execute("UPDATE OR IGNORE messages SET uidvalidity=?, uid=? WHERE id=? AND uidvalidity>=0",
                                    (int(uidvalidity), int(uid), int(msg_id)))
                 if int(cur.rowcount or 0) == 1:
                     done.append((int(msg_id), int(uid)))
@@ -1801,16 +1856,24 @@ class Database:
         return str(self.scalar("SELECT MAX(finished_at) FROM runs WHERE account_id=? AND type='backup' "
                                "AND status='success'", (account_id,)) or "")
 
+    def complete_backups_by_account(self) -> Dict[int, str]:
+        """Все подтверждённые полные копии за один запрос, без подстановки старого success."""
+        prefix = "backup_complete_v2_at:"
+        out = {}
+        for row in self.query("SELECT key, value FROM meta WHERE key LIKE ?", (prefix + "%",)):
+            key = row["key"]
+            if key.startswith(prefix) and key[len(prefix):].isdecimal() and len(key) <= len(prefix) + 20:
+                out[int(key[len(prefix):])] = row["value"]
+        return out
+
     def note_complete_backup(self, account_id: int) -> None:
-        """Копирование ящика прочитало ВСЕ его папки (ошибки отдельных писем не в счёт)."""
-        self.set_meta(f"backup_complete_at:{int(account_id)}", utcnow_iso())
+        """Полный проход без ошибок и пропусков. Старая метка backup_complete_at
+        допускала отказы FETCH и неполный архив, поэтому хранится отдельно."""
+        self.set_meta(f"backup_complete_v2_at:{int(account_id)}", utcnow_iso())
 
     def complete_backup_at(self, account_id: int) -> str:
-        """Когда последний раз копирование ящика было полным (ISO, UTC; '' — ни разу):
-        все папки прочитаны — или прогон вообще прошёл без ошибок (до 1.6.0 отметки не было)."""
-        marks = [str(self.get_meta(f"backup_complete_at:{int(account_id)}") or ""),
-                 self.last_successful_backup_at(account_id)]
-        return max(marks)
+        """Последняя явно подтверждённая полная копия. Статус success может включать пропуски."""
+        return str(self.get_meta(f"backup_complete_v2_at:{int(account_id)}") or "")
 
     def folder_disk_paths(self, account_id: int) -> List[sqlite3.Row]:
         """По одному пути файла на папку: по нему видно, в каком каталоге лежит папка."""
@@ -1825,26 +1888,28 @@ class Database:
         self.execute("DELETE FROM meta WHERE key=?", (key,))
 
     # ---- письма, вычищенные по сроку хранения ---------------------------
-    def retire_message_indexes(self, ids: Sequence[int]) -> int:
+    def retire_message_indexes(self, ids: Sequence[int], *, conn=None) -> int:
         """Убрать письма из индекса, запомнив их UID как «вычищенные по сроку».
 
         Запись о UID остаётся, чтобы бэкап не скачал письмо снова, пока оно
         лежит на сервере. Всё остальное (списки, экспорт, счётчики, аналитика)
         вычищенных писем не видит — их просто нет в ``messages``.
         """
+        if conn is None:
+            with self.transaction() as tx:
+                return self.retire_message_indexes(ids, conn=tx)
         ids = [int(i) for i in ids]
         done = 0
         now = utcnow_iso()
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
             marks = ",".join("?" * len(chunk))
-            with self.transaction() as conn:
-                conn.execute(
-                    f"INSERT OR IGNORE INTO retired_uids(account_id, folder, uidvalidity, uid, retired_at) "
-                    f"SELECT account_id, folder, uidvalidity, uid, ? FROM messages WHERE id IN ({marks})",
-                    (now, *chunk))
-                cur = conn.execute(f"DELETE FROM messages WHERE id IN ({marks})", tuple(chunk))
-                done += int(cur.rowcount or 0)
+            conn.execute(
+                f"INSERT OR IGNORE INTO retired_uids(account_id, folder, uidvalidity, uid, retired_at) "
+                f"SELECT account_id, folder, uidvalidity, uid, ? FROM messages WHERE id IN ({marks})",
+                (now, *chunk))
+            cur = conn.execute(f"DELETE FROM messages WHERE id IN ({marks})", tuple(chunk))
+            done += int(cur.rowcount or 0)
         return done
 
     def retire_uids(self, account_id: int, folder: str, uidvalidity: int, uids: Sequence[int]) -> int:
@@ -2086,6 +2151,8 @@ class Database:
         считает письмо уже скачанным и заново его не запрашивает.
         """
         count = self.count_messages(account_id)
+        self.execute("DELETE FROM axigen_ftp_files WHERE account_id=? AND kind IN ('tar','tar_complete')", (account_id,))
+        self.execute("DELETE FROM meta WHERE key=?", (f"backup_complete_v2_at:{int(account_id)}",))
         self.execute("DELETE FROM messages WHERE account_id=?", (account_id,))
         self.execute("DELETE FROM folders WHERE account_id=?", (account_id,))
         self.execute("DELETE FROM folder_problems WHERE account_id=?", (account_id,))
@@ -2126,8 +2193,9 @@ class Database:
     #  Очередь заданий
     # ======================================================================
     def enqueue_job(self, job_type: str, account_id: Optional[int], params: Dict[str, Any], priority: int = 5,
-                    max_attempts: int = 1, created_by: str = "") -> int:
-        cur = self.execute(
+                    max_attempts: int = 1, created_by: str = "", *, conn=None) -> int:
+        """С conn запись входит в транзакцию вызывающего, например вместе с составом выдачи дела."""
+        cur = (conn if conn is not None else self).execute(
             """INSERT INTO jobs(type, account_id, status, priority, params, created_at,
                                 attempts, max_attempts, created_by, progress_current, progress_total)
                VALUES(?,?,?,?,?,?,?,?,?,0,0)""",
@@ -2257,10 +2325,16 @@ class Database:
         )
 
     def finish_job(self, job_id: int, status: str, result: Optional[Dict[str, Any]] = None, error: str = "") -> None:
-        self.execute(
-            "UPDATE jobs SET status=?, finished_at=?, result=?, error=?, updated_at=? WHERE id=?",
-            (status, utcnow_iso(), json.dumps(result or {}, ensure_ascii=False), error[:2000], utcnow_iso(), job_id),
-        )
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE jobs SET status=?, finished_at=?, result=?, error=?, updated_at=? WHERE id=?",
+                (status, utcnow_iso(), json.dumps(result or {}, ensure_ascii=False), error[:2000], utcnow_iso(), job_id),
+            )
+            row = conn.execute("SELECT params FROM jobs WHERE id=? AND type=?",
+                               (job_id, models.JobType.CASE_EXPORT)).fetchone()
+            if row is not None:
+                from .cases import finish_export_job
+                finish_export_job(conn, job_id, status, row["params"], error)
 
     def requeue_job(self, job_id: int, *, run_after: Optional[str] = None, refund_attempt: bool = False,
                     reset_attempts: bool = False, clear_cancel: bool = False) -> None:
@@ -3335,6 +3409,14 @@ CREATE TABLE IF NOT EXISTS folder_totals (
 
 -- Письма, вычищенные по сроку хранения: их UID помнятся, чтобы бэкап не
 -- скачивал их снова, пока они лежат на сервере.
+-- Переименования, не завершённые из-за прерывания очистки по сроку.
+CREATE TABLE IF NOT EXISTS retention_batches (
+    token       TEXT PRIMARY KEY,
+    account_id  INTEGER NOT NULL,
+    paths       TEXT NOT NULL,
+    committed   INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS retired_uids (
     account_id  INTEGER NOT NULL,
     folder      TEXT NOT NULL,

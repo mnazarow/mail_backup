@@ -150,6 +150,17 @@ def test_report_phishing(box, smtp):
     assert [p.get_content_type() for p in msg.iter_attachments()] == ["message/rfc822"]
 
 
+def test_report_phishing_long_subject_roundtrips(box, smtp):
+    svc, world, acc = box
+    svc.db.set_setting("webmail.phishing_report_to", "security@x.ru")
+    subject = ("Акт сверки за июнь и июль " * 8).strip()
+    mid = _ids(svc, acc.id)[0]
+    svc.db.execute("UPDATE messages SET subject=? WHERE id=?", (subject, mid))
+    assert wx.report_phishing(svc, acc, [mid])["reported"]
+    msg = email.message_from_bytes(smtp.sent[0]["data"], policy=policy.default)
+    assert msg["Subject"] == "Подозрительное письмо: " + subject
+
+
 # ---------------------------------------------------------------------------
 #  S/MIME
 # ---------------------------------------------------------------------------

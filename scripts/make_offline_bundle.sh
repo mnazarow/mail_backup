@@ -191,7 +191,7 @@ SRC="$WORK/src/mail_backup"
 VERSION="$(head -n 1 "$SRC/VERSION")"
 
 # ---------- 2. Пакет приложения ----------
-info "Пакет приложения mailarchiver $VERSION…"
+info "Пакет приложения mailarchiver ${VERSION}…"
 "$PY" -m pip wheel "$SRC" --no-deps -w "$WHEELS" \
   || { err "Не удалось собрать пакет приложения (сообщение pip выше). Нужен доступ в интернет: pip скачивает setuptools."; exit 1; }
 

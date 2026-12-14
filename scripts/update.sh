@@ -1090,7 +1090,7 @@ main(){
 
   info "Обновление файлов…"
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a --delete --exclude 'venv' --exclude '__pycache__' --exclude '.git' --exclude 'data' \
+    rsync -ac --delete --exclude 'venv' --exclude '__pycache__' --exclude '.git' --exclude 'data' \
       --exclude '/wheels' "$SRC_DIR"/ "$APP_DIR"/
   else
     rm -rf "$APP_DIR"/mailarchiver

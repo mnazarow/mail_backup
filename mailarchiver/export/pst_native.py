@@ -858,6 +858,7 @@ class _SpoolIndex:
         self.size = array("Q")
         self.flags = array("B")
         self.date = array("d")
+        self.source = array("Q")  # порядковый номер до сортировки по папкам и пропуска ошибок
 
     def __len__(self) -> int:
         return len(self.size)
@@ -1015,6 +1016,8 @@ class NativePstExportEngine(ExportEngine):
                         table.add(row.nid, row.cells(), not row.flags & MSGFLAG_READ)
                         part_msgs += 1
                         result.count += 1
+                        if options.get("item_written"):
+                            options["item_written"](spooled.source[indexes[mi - 1]], part_no)
                         for note in notes:
                             self._error(result, f"{rec.folder}: {note}", count=False)
                         if progress_cb and result.count % 20 == 0:
@@ -1141,7 +1144,7 @@ class NativePstExportEngine(ExportEngine):
         spool_bytes = 0
         folder_names: Dict[str, str] = {}
         delims: Dict[str, str] = {}
-        for item in items:
+        for index, item in enumerate(items):
             if cancel_cb and cancel_cb():
                 return spooled, delims, True
             path = spooled.path(len(spooled))
@@ -1159,6 +1162,7 @@ class NativePstExportEngine(ExportEngine):
             folder = folder_names.setdefault(item.folder, item.folder)
             if not delims.get(folder):
                 delims[folder] = getattr(item, "delimiter", "") or ""
+            spooled.source.append(index)
             spooled.add(folder, item.size or len(item.raw), _flag_bits(item.flags), item.internaldate)
             spool_bytes += len(item.raw)
             if len(spooled) % 500 == 0:

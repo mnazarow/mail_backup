@@ -35,6 +35,7 @@ from ..errors import (DiskSpaceError, ImapConnectionError, ImapTimeoutError, Job
 from ..logging_setup import get_logger
 from ..models import Account
 from ..storage import MaildirStore
+from ..util import sha256_hex
 from .client import (ConnectOptions, ImapConnection, ReconnectingSession, folder_matches,
                      header_value)
 
@@ -100,7 +101,7 @@ class BackupResult:
     # Сколько раз пришлось переподключаться из-за обрыва связи.
     reconnects: int = 0
     # Письма, узнанные в архиве после смены UIDVALIDITY (переезд почты, пересозданная
-    # папка): привязаны к новым номерам на сервере вместо повторного скачивания.
+    # папка): привязаны к новым номерам на сервере после сверки SHA-256.
     messages_relinked: int = 0
     # Письма старше срока хранения ящика: на сервере есть, но не скачиваются —
     # ночная очистка всё равно удалила бы их из копии.
@@ -127,11 +128,14 @@ class BackupResult:
         # котором новых писем не было, но пара папок не открылась: раньше такой
         # прогон объявлялся полным провалом («failed»), хотя остальной ящик
         # проверен успешно.
-        if self.errors and (self.messages_new or self.folders_read):
-            return "partial"
-        if self.errors:
-            return "failed"
+        if self.errors or self.messages_failed or self.known_unreadable_folders or self.skipped_folders:
+            return "partial" if self.messages_new or self.folders_read else "failed"
         return "success"
+
+    @property
+    def complete(self) -> bool:
+        """Для отключения копирования и операций с оригиналами нужен полный проход."""
+        return self.status_label == "success" and self.folders_read > 0 and not self.messages_skipped
 
 
 def _duplicate_hint(name: str, all_names: List[str]) -> str:
@@ -323,16 +327,15 @@ class BackupEngine:
         """Папку прочитать не удалось, и письма в ней (возможно) есть.
 
         Первые ``unreadable_grace_runs`` суток это ошибка («КОПИЯ НЕПОЛНАЯ»),
-        дальше — «известная нечитаемая папка»: сообщаем, но задание неудачным
-        больше не помечаем, иначе предупреждение висит вечно и перестаёт что-либо
-        значить.
+        дальше — «известная нечитаемая папка». Меняется частота оповещения,
+        но копия по-прежнему неполная.
         """
         fails = self._note_unreadable(account, name, error_text or detail, delimiter)
         if self.unreadable_grace_runs and fails > self.unreadable_grace_runs:
             result.known_unreadable_folders.append(name)
             since = self._unreadable_since(account, name)
             emit("WARNING", f"Папка «{name}» {body}. Не открывается {fails}-й прогон "
-                            f"подряд{since} — ошибкой больше не считаем.{twin}")
+                            f"подряд{since} — повторно ошибкой не считаем, копия неполная.{twin}")
             if exc is not None:
                 self._explain_unreadable(emit, exc, duplicate=bool(twin))
             return
@@ -341,7 +344,7 @@ class BackupEngine:
             result.skipped_folders.append(name)
         left = (self.unreadable_grace_runs - fails + 1) if self.unreadable_grace_runs else 0
         tail = (f" Не открывается {fails}-й прогон подряд; ещё {left} — и папка перейдёт "
-                f"в «известные нечитаемые» (задание перестанет помечаться неполным)."
+                f"в «известные нечитаемые»."
                 if left > 0 else "")
         emit("WARNING", f"Пропуск папки «{name}»: {body}.{twin}{tail}")
         if exc is not None:
@@ -446,9 +449,9 @@ class BackupEngine:
                 return
             rows = list(pending)
             pending.clear()
-            try:
-                self.db.add_message_index_batch(rows)
-            except AttributeError:   # у заглушек БД в тестах метода может не быть
+            if hasattr(self.db, "add_message_index_batch"):
+                self.db.add_message_index_batch(rows, source_account=account)
+            else:   # у заглушек БД в тестах метода может не быть
                 for row in rows:
                     self.db.add_message_index(
                         row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7],
@@ -459,6 +462,9 @@ class BackupEngine:
         try:
             session.open()
             try:
+                sync_source = getattr(self.db, "sync_imap_source", None)
+                if sync_source and sync_source(account):
+                    emit("WARNING", "Источник IMAP изменился. Прежняя копия сохранена, UID сверяются заново.")
                 self._run_session(session, account, result, emit, emit_msg, check_cancel,
                                   pending, flush_index, progress_cb, started)
             finally:
@@ -487,8 +493,8 @@ class BackupEngine:
             shown = ", ".join(result.known_unreadable_folders[:MAX_SKIPPED_FOLDERS_IN_SUMMARY])
             rest = len(result.known_unreadable_folders) - MAX_SKIPPED_FOLDERS_IN_SUMMARY
             tail = f" и ещё {rest}" if rest > 0 else ""
-            summary += (f" Известные нечитаемые папки ({len(result.known_unreadable_folders)}): "
-                        f"{shown}{tail} — сервер не открывает их давно, ошибкой не считаем.")
+            summary += (f" КОПИЯ НЕПОЛНАЯ. Известные нечитаемые папки ({len(result.known_unreadable_folders)}): "
+                        f"{shown}{tail} — сервер не открывает их давно.")
         if result.container_folders:
             shown = ", ".join(result.container_folders[:MAX_SKIPPED_FOLDERS_IN_SUMMARY])
             rest = len(result.container_folders) - MAX_SKIPPED_FOLDERS_IN_SUMMARY
@@ -675,7 +681,7 @@ class BackupEngine:
             if old_uidvalidity:
                 emit("WARNING", f"UIDVALIDITY папки «{f.name}» изменился "
                                 f"({old_uidvalidity} → {uidvalidity}): письма, которые уже есть в архиве, "
-                                f"будут узнаны по Message-ID, размеру и дате и повторно не скачаются; остальные "
+                                f"будут сверены по SHA-256 и повторно не запишутся; остальные "
                                 f"скачаются заново. Ранее скачанные файлы и записи индекса сохраняются — "
                                 f"ничего не удаляется.")
             else:
@@ -734,10 +740,8 @@ class BackupEngine:
                 result: BackupResult, emit: EventCB) -> Set[int]:
         """После смены UIDVALIDITY узнать письма сервера, которые уже есть в архиве.
 
-        Сравниваем Message-ID, размер и дату: совпавшая запись индекса получает новые
-        UID и UIDVALIDITY (файл остаётся тем же), и письмо не скачивается второй
-        раз. Раньше переезд почты на другой сервер удваивал архив: всё скачивалось
-        заново, а прежние записи оставались «историческими».
+        Message-ID, размер и дата определяют только кандидатов. Обновлять UID
+        можно после сравнения содержимого на сервере, на диске и в индексе.
 
         Привязываем только ОДНОЗНАЧНЫЕ совпадения — пара «Message-ID, размер»
         встречается ровно один раз и в архиве, и на сервере. Сканеры и рассылки
@@ -793,11 +797,23 @@ class BackupEngine:
             emit("INFO", f"Папка «{f.name}»: писем, которые уже есть в архиве, на сервере не найдено — "
                          f"скачиваются все {len(wanted)}.")
             return set()
-        done = self.db.rekey_messages(uidvalidity, pairs)
+        by_id = {int(row["id"]): row for row in candidates}
+        by_uid = {uid: by_id[mid] for mid, uid in pairs}
+        confirmed = []
+        for msg in conn.fetch_messages(list(by_uid), skip_larger_than=self.skip_larger_than):
+            row = by_uid[msg["uid"]]
+            if not msg.get("raw") or sha256_hex(msg["raw"]) != row["sha256"]:
+                continue
+            try:
+                self.store.verify_message(account.id, row)
+            except (MailArchiverError, OSError, EOFError):
+                continue
+            confirmed.append((int(row["id"]), msg["uid"]))
+        done = self.db.rekey_messages(uidvalidity, confirmed, source_account=account)
         relinked = {uid for _id, uid in done}
         result.messages_relinked += len(relinked)
-        text = (f"Папка «{f.name}»: писем, которые уже есть в архиве (совпали Message-ID, размер и дата), — "
-                f"{len(relinked)}: привязаны к новым номерам на сервере без повторного скачивания; "
+        text = (f"Папка «{f.name}»: писем, которые уже есть в архиве (подтверждены по SHA-256), — "
+                f"{len(relinked)}: привязаны к новым номерам на сервере без повторной записи; "
                 f"скачать осталось {len(wanted) - len(relinked)}.")
         if ambiguous:
             text += (f" Писем, которые однозначно не сопоставить (одинаковые Message-ID, размер и дата у "
@@ -903,6 +919,11 @@ class BackupEngine:
                                        on_skipped=on_skipped):
             check_cancel()
             uid = msg["uid"]
+            if msg.get("missing"):
+                # Если проверка UID оборвётся, при переподключении повторяем и FETCH.
+                missing.append(uid)
+                missing_info[uid] = msg
+                continue
             handled.add(uid)
             if msg.get("error") is not None:
                 # Сервер отказался отдать именно это письмо (повреждено на
@@ -919,11 +940,6 @@ class BackupEngine:
                 state["done"] += 1
                 emit_msg("WARNING", f"Письмо UID {uid} в «{f.name}» пустое на сервере (0 байт) — сохранять нечего"
                                     + (f" ({msg['detail']})." if msg.get("detail") else "."))
-                continue
-            if msg.get("missing"):
-                missing.append(uid)
-                missing_info[uid] = msg
-                state["done"] += 1
                 continue
             if msg.get("recovered"):
                 emit_msg("INFO", f"Письмо UID {uid} в «{f.name}» сервер отдал только при повторном запросе — сохранено.")
@@ -982,6 +998,8 @@ class BackupEngine:
 
         if missing:
             self._report_missing(conn, f.name, missing, result, emit_msg, missing_info)
+            handled.update(missing)
+            state["done"] += len(missing)
         # Индекс папки фиксируем ДО обновления её состояния: иначе при обрыве
         # last_uid ушёл бы вперёд, а писем в индексе не было бы.
         flush_index()

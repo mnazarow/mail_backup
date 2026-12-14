@@ -16,8 +16,8 @@ MailArchiver принимает её по SMTP и кладёт в архив я�
   ящики находятся по адресам из From, To, Cc и конверта.
 
 Ящик находится по адресу: логину ящика или адресу сотрудника из справочника. Письма
-других адресов не сохраняются (считаются в «без ящика»). Одно и то же письмо (Message-ID)
-в одном ящике не сохраняется дважды.
+других адресов не сохраняются (считаются в «без ящика»). Повторную доставку одного
+и того же EML (SHA-256) в ту же папку регистрируем без второй копии файла.
 
 Принимать письма можно только с адресов ``journal.allowed_ips`` (почтовые серверы); с
 сертификатом (``journal.tls_cert``/``tls_key``) включается STARTTLS, а ``journal.require_tls``
@@ -50,6 +50,7 @@ from .util import decode_mime_header, utcnow_iso
 log = get_logger("journal")
 
 MAX_RCPTS = 1000
+JOURNAL_UIDVALIDITY = -4  # отдельное пространство, не пересекается с реальными UID IMAP
 _lock = threading.Lock()
 #: запись в архив ящика — под блокировкой этого ящика, а не общей (1.21.0): письма разным
 #: ящикам сохраняются параллельно
@@ -66,6 +67,18 @@ CREATE TABLE IF NOT EXISTS journal_receipts (
     client_cert TEXT NOT NULL DEFAULT '',    -- субъект сертификата клиента
     env_from    TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS journal_redeliveries (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id  INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    received_at TEXT NOT NULL,
+    ip          TEXT NOT NULL DEFAULT '',
+    helo        TEXT NOT NULL DEFAULT '',
+    auth_user   TEXT NOT NULL DEFAULT '',
+    tls         INTEGER NOT NULL DEFAULT 0,
+    client_cert TEXT NOT NULL DEFAULT '',
+    env_from    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_journal_redeliveries ON journal_redeliveries(message_id);
 """
 
 
@@ -197,33 +210,39 @@ def store(svc, raw: bytes, envelope_from: str = "", envelope_rcpts: Optional[Lis
     stored = dup = 0
     sha = hashlib.sha256(raw).hexdigest()
     src = source or {}
+    delivery = (utcnow_iso(), str(src.get("ip") or "")[:64], str(src.get("helo") or "")[:255],
+                str(src.get("auth_user") or "")[:255], 1 if src.get("tls") else 0,
+                str(src.get("client_cert") or "")[:500], (envelope_from or "")[:320])
     for account_id in sorted(accounts):
         with _account_lock(account_id):
-            if info["message_id"] and svc.db.query_one(
-                    "SELECT 1 FROM messages WHERE account_id=? AND folder=? AND message_id=?",
-                    (account_id, folder, info["message_id"])):
-                dup += 1
-                continue
-            if not info["message_id"] and svc.db.query_one(
-                    "SELECT 1 FROM messages WHERE account_id=? AND folder=? AND sha256=?", (account_id, folder, sha)):
+            # Старый журнал использовал UIDVALIDITY=1. Его письма узнаём по первичной квитанции.
+            existing = svc.db.query_one(
+                "SELECT id, stored_path, size, sha256 FROM messages m WHERE account_id=? AND folder=? AND sha256=? "
+                "AND (uidvalidity=? OR EXISTS (SELECT 1 FROM journal_receipts j WHERE j.message_id=m.id)) LIMIT 1",
+                (account_id, folder, sha, JOURNAL_UIDVALIDITY))
+            if existing is not None:
+                # Если файл не читается, SMTP должен ответить временным отказом, а не подтвердить доставку.
+                svc.store.verify_message(account_id, existing)
+                svc.db.execute("INSERT INTO journal_redeliveries(message_id, received_at, ip, helo, auth_user, "
+                               "tls, client_cert, env_from) VALUES(?,?,?,?,?,?,?,?)", (int(existing["id"]), *delivery))
                 dup += 1
                 continue
             uid = int(svc.db.scalar("SELECT COALESCE(MAX(uid), 0) FROM messages WHERE account_id=? AND folder=? "
-                                    "AND uidvalidity=1", (account_id, folder)) or 0) + 1
+                                    "AND uidvalidity=?", (account_id, folder, JOURNAL_UIDVALIDITY)) or 0) + 1
             rel, digest, size = svc.store.store_message(account_id, folder, "/", uid, raw)
-            svc.db.add_message_index_batch([(account_id, folder, 1, uid, info["message_id"], size, info["date"],
+            inserted = svc.db.add_message_index_batch([(account_id, folder, JOURNAL_UIDVALIDITY, uid,
+                                             info["message_id"], size, info["date"],
                                              "\\Seen", rel, digest, info["subject"][:1000], info["from"][:1000],
                                              1 if info["has_attach"] else 0)])
-            pk = svc.db.scalar("SELECT id FROM messages WHERE account_id=? AND folder=? AND uidvalidity=1 AND uid=?",
-                               (account_id, folder, uid))
+            if inserted != 1:
+                raise RuntimeError("Письмо SMTP не записано в индекс. Требуется повтор доставки.")
+            pk = svc.db.scalar("SELECT id FROM messages WHERE account_id=? AND folder=? AND uidvalidity=? AND uid=?",
+                               (account_id, folder, JOURNAL_UIDVALIDITY, uid))
             if pk:
                 try:
                     svc.db.execute("INSERT OR REPLACE INTO journal_receipts(message_id, received_at, ip, helo, auth_user, "
                                    "tls, client_cert, env_from) VALUES(?,?,?,?,?,?,?,?)",
-                                   (int(pk), utcnow_iso(), str(src.get("ip") or "")[:64],
-                                    str(src.get("helo") or "")[:255], str(src.get("auth_user") or "")[:255],
-                                    1 if src.get("tls") else 0, str(src.get("client_cert") or "")[:500],
-                                    (envelope_from or "")[:320]))
+                                   (int(pk), *delivery))
                 except Exception as exc:  # noqa: BLE001 - источник — дополнение, письмо уже сохранено
                     log.debug("Источник письма журнала не записан: %s", exc)
             stored += 1

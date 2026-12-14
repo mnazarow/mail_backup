@@ -18,7 +18,7 @@
 """
 from __future__ import annotations
 
-import hashlib
+import json
 import os
 import random
 import sqlite3
@@ -37,11 +37,9 @@ MAX_SAMPLE = 1000
 def _check_message(svc, row) -> str:
     """'' — письмо читается и цело; иначе — что не так."""
     try:
-        raw = svc.store.read_message(int(row["account_id"]), row["stored_path"])
+        raw = svc.store.read_verified(int(row["account_id"]), row)
     except Exception as exc:  # noqa: BLE001 - нет файла, нет ключа, сбой диска
         return f"не читается: {getattr(exc, 'message', None) or exc}"
-    if row["sha256"] and hashlib.sha256(raw).hexdigest() != row["sha256"]:
-        return "содержимое изменилось (SHA-256 не совпадает с записанной при сохранении)"
     try:
         msg = message_from_bytes(raw, policy=policy.default)
         for part in msg.walk():
@@ -60,11 +58,15 @@ def _snapshot_drill(svc, event=None) -> Dict:
     pg = bool(getattr(svc.db, "is_pg", False))
     snaps = [s for s in snapshots.list_snapshots(svc.cfg) if s["kind"] == ("postgresql" if pg else "sqlite")]
     if not snaps:
+        if int(svc.rt("replica", "db_snapshot_keep") or 0) > 0:
+            out["notes"].append("снимок базы для проверки восстановления не найден")
         return out
     snap = snaps[0]
     name = out["name"] = snap["name"]
     if snap.get("future"):
         out["notes"].append(f"снимок {name}: дата в имени впереди часов сервера — других снимков нет")
+    elif datetime.now(timezone.utc) - datetime.fromisoformat(snap["created_at"]) > timedelta(days=2):
+        out["notes"].append(f"снимок {name} старше двух суток")
     sig = snapshots.verify_signature(svc.db.secret, snap["path"])
     if sig["status"] == "missing" and not snap["encrypted"]:
         # 1.27.2: раньше — только заметка, и снимок всё равно разворачивался; файл без подписи мог прийти из
@@ -100,7 +102,7 @@ def _snapshot_drill(svc, event=None) -> Dict:
                                    f"{getattr(exc, 'message', None) or exc}")
             return out
         if trial.get("skipped"):
-            out["info"] += f"; во временную базу не развёрнут: {trial['skipped']}"
+            out["notes"].append(f"снимок {name} во временную базу не развёрнут: {trial['skipped']}")
         else:
             if (trial["accounts"], trial["messages"]) != (accounts, messages):
                 out["problems"].append(f"снимок {name}: в выгрузке ящиков {accounts} и писем {messages}, а "
@@ -162,14 +164,14 @@ def run(svc, *, progress=None, cancelled=None, event=None) -> Dict:
     for n, acc in enumerate(accounts, start=1):
         if cancelled is not None and cancelled():
             break
-        total = int(svc.db.scalar("SELECT COUNT(*) FROM messages WHERE account_id=? AND stored_path<>''",
+        total = int(svc.db.scalar("SELECT COUNT(*) FROM messages WHERE account_id=?",
                                   (acc.id,)) or 0)
         if not total:
             continue
         offsets = sorted(rng.sample(range(total), min(sample, total)))
         for off in offsets:
-            row = svc.db.query_one("SELECT id, account_id, stored_path, sha256 FROM messages WHERE account_id=? "
-                                   "AND stored_path<>'' ORDER BY id LIMIT 1 OFFSET ?", (acc.id, off))
+            row = svc.db.query_one("SELECT id, account_id, stored_path, size, sha256 FROM messages WHERE account_id=? "
+                                   "ORDER BY id LIMIT 1 OFFSET ?", (acc.id, off))
             if row is None:
                 continue
             checked += 1
@@ -182,6 +184,7 @@ def run(svc, *, progress=None, cancelled=None, event=None) -> Dict:
         if progress is not None:
             progress(n, len(accounts), f"Проверено ящиков: {n} из {len(accounts)}, писем: {checked}")
     notes: List[str] = []
+    last_replica = {}
     checks = [("db_snapshot", "снимок базы", False)]
     try:
         checks.append(("replicate", "копия вне сервера", bool(svc.rt("replica", "enabled"))))
@@ -191,11 +194,15 @@ def run(svc, *, progress=None, cancelled=None, event=None) -> Dict:
         try:
             row = svc.db.query_one("SELECT finished_at, status FROM jobs WHERE type=? AND finished_at IS NOT NULL "
                                    "ORDER BY id DESC LIMIT 1", (job_type,))
+            if job_type == "replicate":
+                last_replica = json.loads(svc.db.get_meta("replica_last_run") or "{}")
+                if last_replica and (row is None or row["finished_at"] < last_replica["finished_at"]):
+                    row = last_replica
             if row is None:
                 if required:
                     notes.append(f"{what}: включена, но ещё ни разу не делалась")
                 continue
-            if row["status"] not in ("success", "partial"):
+            if row["status"] != "success":
                 notes.append(f"{what}: последний раз — со статусом «{row['status']}»")
                 continue
             age = datetime.now(timezone.utc) - datetime.fromisoformat(row["finished_at"])
@@ -203,6 +210,8 @@ def run(svc, *, progress=None, cancelled=None, event=None) -> Dict:
                 notes.append(f"{what}: последний раз {age.days} дн. назад")
         except Exception as exc:  # noqa: BLE001 - сведения о копиях — дополнение
             log.debug("%s: состояние не проверено: %s", what, exc)
+            if required:
+                notes.append(f"{what}: не удалось подтвердить состояние")
     try:
         from . import settings_backup
         if bool(svc.rt("settings_backup", "enabled")):
@@ -218,6 +227,20 @@ def run(svc, *, progress=None, cancelled=None, event=None) -> Dict:
         except Exception as exc:  # noqa: BLE001
             log.exception("Учебное разворачивание снимка не удалось")
             snap["problems"].append(f"снимок базы не проверен: {exc}")
+        if (svc.rt("replica", "enabled") and svc.rt("replica", "target") == "dir"
+                and svc.rt("replica", "include_db") and int(svc.rt("replica", "db_snapshot_keep") or 0) > 0
+                and (cancelled is None or not cancelled())):
+            try:
+                from .replica import generation
+                trial = generation.trial(svc, sample, last_replica.get("generation", ""))
+                snap["replica"] = trial
+                info = (f"внешняя копия {trial['snapshot']} проверена по описи: "
+                        f"файлов в индексе {trial['indexed']}, прочитано {trial['checked']}")
+                snap["info"] = ". ".join(filter(None, (snap["info"], info)))
+                if event is not None:
+                    event("INFO", info)
+            except Exception as exc:  # noqa: BLE001 - ошибка на внешней копии не отменяет отчёт о локальной
+                snap["problems"].append(f"внешняя копия не прошла проверку: {exc}")
         for text in snap["problems"]:
             bad += 1
             problems.append(text)

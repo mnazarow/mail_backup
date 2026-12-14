@@ -309,6 +309,28 @@ class MaildirStore:
         except OSError as exc:
             raise StorageError(f"Не удалось прочитать копию письма: {exc}", cause=exc) from exc
 
+    @staticmethod
+    def check_index(row, digest: str, size: int) -> None:
+        """Сверять исходный EML после расшифровки и распаковки, в том числе в сухом прогоне."""
+        try:
+            expected_size = int(row["size"])
+            expected_digest = str(row["sha256"]).lower()
+        except (TypeError, ValueError, IndexError, KeyError) as exc:
+            raise StorageError("В индексе нет размера или SHA-256 письма.", cause=exc) from exc
+        if size <= 0 or expected_size != size or expected_digest != digest:
+            raise StorageError("Нарушена целостность письма: размер или SHA-256 не совпадает с индексом.",
+                               hint="Проверьте целостность архива и восстановите файл из исправной копии.")
+
+    def read_verified(self, account_id: int, row) -> bytes:
+        """Получить именно те байты, для которых проверен индекс, без повторного открытия файла."""
+        raw = self.read_message(account_id, row["stored_path"])
+        self.check_index(row, sha256_hex(raw), len(raw))
+        return raw
+
+    def verify_message(self, account_id: int, row) -> None:
+        """Проверить размер и SHA-256 копии потоком, например перед удалением оригинала."""
+        self.check_index(row, *self.hash_message(account_id, row["stored_path"]))
+
     def open_message(self, account_id: int, relpath: str):
         """Открыть копию письма как двоичный поток (распаковка — на лету).
 

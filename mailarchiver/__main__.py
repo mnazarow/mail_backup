@@ -813,7 +813,7 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("db-migrate", help="перенести базу службы из SQLite в PostgreSQL")
     p.add_argument("--to", metavar="АДРЕС", help="адрес PostgreSQL (по умолчанию — database.url)")
-    p.add_argument("--force", action="store_true", help="очистить схему PostgreSQL, если в ней уже есть данные")
+    p.add_argument("--force", action="store_true", help="заменить существующие данные только в выделенной схеме MailArchiver")
     p.set_defaults(func=cmd_db_migrate)
 
     p = sub.add_parser("replica-ssh-key", help="SSH-ключ службы для копии по rsync (создаётся при первом вызове)")

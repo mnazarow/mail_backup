@@ -29,6 +29,7 @@ import os
 import shutil
 import tempfile
 import zipfile
+from array import array
 from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -85,6 +86,14 @@ CREATE TABLE IF NOT EXISTS case_exports (
     format     TEXT NOT NULL DEFAULT 'eml',    -- eml | pst (1.21.0)
     protected  INTEGER NOT NULL DEFAULT 0      -- архив под паролем (1.21.0)
 );
+CREATE INDEX IF NOT EXISTS idx_case_exports_job ON case_exports(job_id);
+-- Фиксируем результат запроса при постановке в очередь. Исчезнувшее письмо
+-- должно попасть в число пропусков, поэтому каскадной связи с messages нет.
+CREATE TABLE IF NOT EXISTS case_export_items (
+    export_id INTEGER NOT NULL REFERENCES case_exports(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL, account_id INTEGER NOT NULL, sha256 TEXT,
+    PRIMARY KEY(export_id, message_id)
+);
 """
 
 #: Причина удержания, которую ставит дело (``accounts.hold_reason``).
@@ -105,6 +114,16 @@ def ensure_schema(conn) -> None:
     for col, decl in (("format", "TEXT NOT NULL DEFAULT 'eml'"), ("protected", "INTEGER NOT NULL DEFAULT 0")):
         if col not in have:                                   # база 1.20.0
             conn.execute(f"ALTER TABLE case_exports ADD COLUMN {col} {decl}")
+    # Совместимость с отменёнными и завершёнными выдачами прежних выпусков.
+    if not conn.execute("SELECT 1 FROM meta WHERE key='case_job_cleanup_v1'").fetchone():
+        old = conn.execute("SELECT id, status, params, error FROM jobs WHERE type='case_export' "
+                           "AND status NOT IN ('queued','running')").fetchall()
+        for job_id, status, params, error in old:
+            finish_export_job(conn, job_id, status, params, error or "")
+        conn.execute("UPDATE case_exports SET status='failed' WHERE status IN ('pending','running') "
+                     "AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id=case_exports.job_id AND j.type='case_export')")
+        conn.execute("INSERT INTO meta(key,value) VALUES('case_job_cleanup_v1','1') ON CONFLICT(key) DO NOTHING")
+        conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +186,7 @@ def create_case(svc, actor: str, *, name: str, description: str = "", query: str
         case_id = int(cur.lastrowid)
         conn.executemany("INSERT OR IGNORE INTO case_custodians(case_id, account_id, added_at, added_by) "
                          "VALUES(?,?,?,?)", [(case_id, i, now, actor) for i in ids])
-    sync_holds(svc)
+        _sync_holds(svc, conn)
     svc.db.add_audit(actor, "case_create", f"case={case_id} «{name}», ящиков: {len(ids)}"
                      + ((", удержание" + (" писем по условиям" if hold_scope == "matching" else "")) if hold else ""))
     return case_id
@@ -206,10 +225,11 @@ def update_case(svc, actor: str, case_id: int, fields: Dict) -> None:
         sets["hold_scope"] = _scope(fields["hold_scope"])
     if not sets:
         return
-    svc.db.execute(f"UPDATE cases SET {', '.join(k + '=?' for k in sets)} WHERE id=?",
-                   (*sets.values(), int(case_id)))
-    if "hold" in sets:
-        sync_holds(svc)
+    with svc.db.transaction() as conn:
+        conn.execute(f"UPDATE cases SET {', '.join(k + '=?' for k in sets)} WHERE id=?",
+                     (*sets.values(), int(case_id)))
+        if "hold" in sets:
+            _sync_holds(svc, conn)
     changed = ", ".join(sorted(sets))
     svc.db.add_audit(actor, "case_update", f"case={int(case_id)} «{row['name']}»: {changed}")
 
@@ -230,7 +250,7 @@ def set_custodians(svc, actor: str, case_id: int, add: Iterable[int] = (), remov
         conn.executemany("DELETE FROM case_custodians WHERE case_id=? AND account_id=?",
                          [(int(case_id), i) for i in remove_ids])
         removed = conn.total_changes - before
-    sync_holds(svc)
+        _sync_holds(svc, conn)
     if added or removed:
         svc.db.add_audit(actor, "case_custodians", f"case={int(case_id)} «{row['name']}»: +{added} −{removed}")
     return {"added": added, "removed": removed}
@@ -238,16 +258,17 @@ def set_custodians(svc, actor: str, case_id: int, add: Iterable[int] = (), remov
 
 def close_case(svc, actor: str, case_id: int, reopen: bool = False) -> None:
     row = get_case(svc, case_id)
-    if reopen:
-        if row["status"] == "open":
-            return
-        svc.db.execute("UPDATE cases SET status='open', closed_at='', closed_by='' WHERE id=?", (int(case_id),))
-    else:
-        if row["status"] != "open":
-            return
-        svc.db.execute("UPDATE cases SET status='closed', closed_at=?, closed_by=? WHERE id=?",
-                       (utcnow_iso(), actor, int(case_id)))
-    sync_holds(svc)
+    with svc.db.transaction() as conn:
+        if reopen:
+            if row["status"] == "open":
+                return
+            conn.execute("UPDATE cases SET status='open', closed_at='', closed_by='' WHERE id=?", (int(case_id),))
+        else:
+            if row["status"] != "open":
+                return
+            conn.execute("UPDATE cases SET status='closed', closed_at=?, closed_by=? WHERE id=?",
+                           (utcnow_iso(), actor, int(case_id)))
+        _sync_holds(svc, conn)
     svc.db.add_audit(actor, "case_reopen" if reopen else "case_close", f"case={int(case_id)} «{row['name']}»")
 
 
@@ -261,7 +282,7 @@ def delete_case(svc, actor: str, case_id: int) -> None:
         conn.execute("DELETE FROM case_exports WHERE case_id=?", (int(case_id),))
         conn.execute("DELETE FROM case_custodians WHERE case_id=?", (int(case_id),))
         conn.execute("DELETE FROM cases WHERE id=?", (int(case_id),))
-    sync_holds(svc)
+        _sync_holds(svc, conn)
     svc.db.add_audit(actor, "case_delete", f"case={int(case_id)} «{row['name']}»")
 
 
@@ -310,35 +331,47 @@ def sync_holds(svc) -> Dict[str, int]:
     Ящик, которого не держит больше ни одно дело, получает назад удержание,
     которое было у него до дела (или то, что поставили за время дела).
     """
+    with svc.db.transaction() as conn:
+        return _sync_holds(svc, conn)
+
+
+def _sync_holds(svc, conn) -> Dict[str, int]:
+    """Защита и изменение дела фиксируются одним коммитом."""
     from .employees import HOLD_FOREVER
     held = released = 0
     now = utcnow_iso()
-    with svc.db.transaction() as conn:
-        # чтение — внутри транзакции с блокировкой записи: другой процесс не изменит удержание между
-        # чтением и записью (1.21.0)
-        want = set(held_accounts(svc))
-        have = {int(r["account_id"]): r for r in conn.execute("SELECT * FROM case_holds").fetchall()}
-        for account_id in sorted(want - set(have)):
-            acc = conn.execute("SELECT hold_until, hold_reason FROM accounts WHERE id=?", (account_id,)).fetchone()
-            if acc is None:
-                continue
-            conn.execute("INSERT OR REPLACE INTO case_holds(account_id, prev_until, prev_reason, since) "
-                         "VALUES(?,?,?,?)", (account_id, acc[0] or "", acc[1] or "", now))
-            conn.execute("UPDATE accounts SET hold_until=?, hold_reason=?, updated_at=? WHERE id=?",
-                         (HOLD_FOREVER, HOLD_REASON, now, account_id))
-            held += 1
-        for account_id in sorted(set(have) - want):
-            prev = have[account_id]
-            until, reason = prev["prev_until"] or "", (prev["prev_reason"] or "manual") if prev["prev_until"] else ""
-            if reason == "dismissed":
-                # сотрудника вернули на работу за время дела — удержание «уволен» не возвращается
-                acc = conn.execute("SELECT dismissed_at FROM accounts WHERE id=?", (account_id,)).fetchone()
-                if acc is not None and not acc[0]:
-                    until, reason = "", ""
-            conn.execute("UPDATE accounts SET hold_until=?, hold_reason=?, updated_at=? WHERE id=?",
-                         (until, reason, now, account_id))
-            conn.execute("DELETE FROM case_holds WHERE account_id=?", (account_id,))
-            released += 1
+    # чтение — внутри транзакции с блокировкой записи: другой процесс не изменит удержание между
+    # чтением и записью (1.21.0)
+    want = set(held_accounts(svc))
+    have = {int(r["account_id"]): r for r in conn.execute("SELECT * FROM case_holds").fetchall()}
+    # Восстановить флаг, если старый импорт затёр его в карточке. Сохранённое
+    # ручное удержание в case_holds должно пережить такую синхронизацию.
+    conn.execute("UPDATE accounts SET hold_until=?, hold_reason=?, updated_at=? "
+                 "WHERE id IN (SELECT h.account_id FROM case_holds h JOIN case_custodians cc "
+                 "ON cc.account_id=h.account_id JOIN cases c ON c.id=cc.case_id WHERE c.status='open' AND c.hold=1) "
+                 "AND (COALESCE(hold_until, '')<>? OR COALESCE(hold_reason, '')<>?)",
+                 (HOLD_FOREVER, HOLD_REASON, now, HOLD_FOREVER, HOLD_REASON))
+    for account_id in sorted(want - set(have)):
+        acc = conn.execute("SELECT hold_until, hold_reason FROM accounts WHERE id=?", (account_id,)).fetchone()
+        if acc is None:
+            continue
+        conn.execute("INSERT OR REPLACE INTO case_holds(account_id, prev_until, prev_reason, since) "
+                     "VALUES(?,?,?,?)", (account_id, acc[0] or "", acc[1] or "", now))
+        conn.execute("UPDATE accounts SET hold_until=?, hold_reason=?, updated_at=? WHERE id=?",
+                     (HOLD_FOREVER, HOLD_REASON, now, account_id))
+        held += 1
+    for account_id in sorted(set(have) - want):
+        prev = have[account_id]
+        until, reason = prev["prev_until"] or "", (prev["prev_reason"] or "manual") if prev["prev_until"] else ""
+        if reason == "dismissed":
+            # сотрудника вернули на работу за время дела — удержание «уволен» не возвращается
+            acc = conn.execute("SELECT dismissed_at FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if acc is not None and not acc[0]:
+                until, reason = "", ""
+        conn.execute("UPDATE accounts SET hold_until=?, hold_reason=?, updated_at=? WHERE id=?",
+                     (until, reason, now, account_id))
+        conn.execute("DELETE FROM case_holds WHERE account_id=?", (account_id,))
+        released += 1
     return {"held": held, "released": released}
 
 
@@ -363,12 +396,10 @@ def protected_ids(svc, case_rows: List, account_id: int, ids: List[int]) -> set:
     if not ids:
         return out
     marks = ",".join("?" * len(ids))
-    if any((r["query"] or "").strip() for r in case_rows):
-        # запрос ищется по индексу: письма, до которых индексация ещё не дошла, — тоже под удержанием
-        from .search import _META_WATERMARK
-        watermark = int(svc.db.get_meta(_META_WATERMARK) or 0)
-        out.update(int(i) for i in ids if int(i) > watermark)
+    from .search import incomplete_ids
     for row in case_rows:
+        if row["query"]:
+            out.update(incomplete_ids(svc, ids, row["query"]))
         found = _select(svc, row, [int(account_id)], "m.id", f"AND m.id IN ({marks})", tuple(int(i) for i in ids))
         out.update(int(r["id"]) for r in found)
     return out
@@ -419,10 +450,13 @@ def _where(svc, row, ids: List[int]) -> Tuple[str, List, str]:
             where.append("(ma_lower(COALESCE(m.subject,'')) LIKE ? OR ma_lower(COALESCE(m.from_addr,'')) LIKE ?)")
             args += [f"%{word}%", f"%{word}%"]
         match = ""
+    if match:
+        from .search import address_filters
+        address_filters(row["query"], where, args)
     return " AND ".join(where), args, match
 
 
-def _select(svc, row, ids: List[int], cols: str, tail: str, extra_args: Tuple = ()) -> List:
+def _selection_sql(svc, row, ids: List[int], cols: str, tail: str, extra_args: Tuple = ()) -> Tuple[str, tuple]:
     from .search import FTS_TABLE, is_pg
     where, args, match = _where(svc, row, ids)
     if match:
@@ -433,6 +467,11 @@ def _select(svc, row, ids: List[int], cols: str, tail: str, extra_args: Tuple = 
     else:
         sql = f"SELECT {cols} FROM messages m JOIN accounts a ON a.id = m.account_id WHERE {where} {tail}"
         params = args + list(extra_args)
+    return sql, tuple(params)
+
+
+def _select(svc, row, ids: List[int], cols: str, tail: str, extra_args: Tuple = ()) -> List:
+    sql, params = _selection_sql(svc, row, ids, cols, tail, extra_args)
     try:
         return svc.db.query(sql, tuple(params))
     except Exception as exc:  # noqa: BLE001 - синтаксис FTS5
@@ -528,18 +567,28 @@ def export_dict(row) -> Dict:
 # ---------------------------------------------------------------------------
 #  Выгрузка
 # ---------------------------------------------------------------------------
+def finish_export_job(conn, job_id: int, status: str, raw_params: str, error: str) -> None:
+    """Закрыть выдачу и убрать секрет в той же транзакции, что и само задание."""
+    try:
+        params = json.loads(raw_params or "{}")
+        if not isinstance(params, dict):
+            params = {}
+    except (TypeError, ValueError):
+        params = {}
+    params.pop("password_enc", None)
+    conn.execute("UPDATE jobs SET params=? WHERE id=?", (json.dumps(params, ensure_ascii=False), job_id))
+    conn.execute("UPDATE case_exports SET status=?, error=? WHERE job_id=? AND status IN ('pending','running')",
+                 (status, error[:500], job_id))
+    conn.execute("DELETE FROM case_export_items WHERE export_id IN (SELECT id FROM case_exports WHERE job_id=?)",
+                 (job_id,))
+
+
+def _export_scope(row, ids):
+    return {"query": row["query"], "date_from": row["date_from"], "date_to": row["date_to"], "accounts": ids}
+
+
 def start_export(svc, actor: str, case_id: int, *, fmt: str = "eml", password: str = "") -> Dict:
     from .models import JobType
-    row = get_case(svc, case_id)
-    ids = custodian_ids(svc, case_id)
-    if not ids:
-        raise ValidationError("В деле нет ни одного ящика.", hint="Добавьте ящики сотрудников, чья переписка нужна.")
-    if not count_messages(svc, row, ids)["count"]:
-        raise ValidationError("По условиям дела не найдено ни одного письма.")
-    busy = svc.db.query_one("SELECT job_id FROM case_exports WHERE case_id=? AND status IN ('pending','running')",
-                            (int(case_id),))
-    if busy is not None:
-        raise ValidationError(f"Выгрузка этого дела уже идёт (задание #{busy['job_id']}).")
     fmt = (fmt or "eml").lower()
     if fmt not in EXPORT_FORMATS:
         raise ValidationError("Формат выгрузки — EML или PST.")
@@ -549,15 +598,34 @@ def start_export(svc, actor: str, case_id: int, *, fmt: str = "eml", password: s
     password = password or ""
     if password and len(password) < 8:
         raise ValidationError("Пароль архива — не короче 8 знаков.")
-    params: Dict = {"case_id": int(case_id), "format": fmt}
+    params: Dict = {"case_id": int(case_id), "format": fmt, "snapshot": True}
     if password:
         params["password_enc"] = svc.db.secret.encrypt(password)    # в задании — зашифрованным ключом сервиса
-    job_id = svc.queue.enqueue(JobType.CASE_EXPORT, None, params, priority=4, created_by=actor)
-    svc.db.execute("INSERT INTO case_exports(case_id, job_id, status, created_at, created_by, params, format, "
-                   "protected) VALUES(?,?,?,?,?,?,?,?)",
-                   (int(case_id), int(job_id), "pending", utcnow_iso(), actor,
-                    json.dumps({"query": row["query"], "date_from": row["date_from"], "date_to": row["date_to"],
-                                "accounts": ids}, ensure_ascii=False), fmt, 1 if password else 0))
+    # Рабочий процесс увидит задание только после фиксации списка писем.
+    with svc.db.transaction() as conn:
+        if svc.db.is_pg:
+            conn.execute("SELECT id FROM cases WHERE id=? FOR UPDATE", (case_id,))
+        row = get_case(svc, case_id)
+        ids = custodian_ids(svc, case_id)
+        if not ids:
+            raise ValidationError("В деле нет ни одного ящика.", hint="Добавьте ящики сотрудников, чья переписка нужна.")
+        busy = conn.execute("SELECT job_id FROM case_exports WHERE case_id=? AND status IN ('pending','running')",
+                            (int(case_id),)).fetchone()
+        if busy is not None:
+            raise ValidationError(f"Выгрузка этого дела уже идёт (задание #{busy['job_id']}).")
+        job_id = svc.db.enqueue_job(JobType.CASE_EXPORT, None, params, priority=4, created_by=actor, conn=conn)
+        scope = _export_scope(row, ids)
+        scope["snapshot"] = True
+        cur = conn.execute("INSERT INTO case_exports(case_id, job_id, status, created_at, created_by, params, format, "
+                           "protected) VALUES(?,?,?,?,?,?,?,?)",
+                           (int(case_id), int(job_id), "pending", utcnow_iso(), actor,
+                            json.dumps(scope, ensure_ascii=False), fmt, 1 if password else 0))
+        export_id = int(cur.lastrowid)
+        sql, args = _selection_sql(svc, row, ids, "?, m.id, m.account_id, m.sha256", "")
+        conn.execute("INSERT INTO case_export_items(export_id,message_id,account_id,sha256) " + sql,
+                     (export_id, *args))
+        if not conn.execute("SELECT 1 FROM case_export_items WHERE export_id=? LIMIT 1", (export_id,)).fetchone():
+            raise ValidationError("По условиям дела не найдено ни одного письма.")
     svc.db.add_audit(actor, "case_export", f"case={int(case_id)} «{row['name']}»: задание #{job_id}, {fmt}"
                      f"{', под паролем' if password else ''}")
     return {"job_id": int(job_id)}
@@ -629,18 +697,27 @@ def signing_key(svc):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     row = svc.db.query_one("SELECT value FROM meta WHERE key=?", (SIGN_KEY_META,))
-    if row is not None and row["value"]:
-        try:
-            pem = svc.db.secret.decrypt(row["value"]).encode("ascii")
-            return serialization.load_pem_private_key(pem, password=None)
-        except Exception as exc:  # noqa: BLE001 - ключ сервиса заменили: подпись прежним ключом не восстановить
-            log.warning("Ключ подписи выгрузок дел не прочитан (%s) — создаётся новый", exc)
-    key = Ed25519PrivateKey.generate()
-    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                            serialization.NoEncryption()).decode("ascii")
-    svc.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (SIGN_KEY_META, svc.db.secret.encrypt(pem)))
-    svc.db.add_audit("system", "case_sign_key", f"создан ключ подписи выгрузок дел {public_key_info_of(key)['fingerprint']}")
-    return key
+    if row is None:
+        # Две первые одновременные выгрузки должны получить один и тот же ключ.
+        key = Ed25519PrivateKey.generate()
+        pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()).decode("ascii")
+        inserted = svc.db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)",
+                                  (SIGN_KEY_META, svc.db.secret.encrypt(pem)))
+        if inserted.rowcount:
+            svc.db.add_audit("system", "case_sign_key", "создан ключ подписи выгрузок дел "
+                             f"{public_key_info_of(key)['fingerprint']}")
+            return key
+        row = svc.db.query_one("SELECT value FROM meta WHERE key=?", (SIGN_KEY_META,))
+    try:
+        pem = svc.db.secret.decrypt(row["value"]).encode("ascii")
+        key = serialization.load_pem_private_key(pem, password=None)
+        if not isinstance(key, Ed25519PrivateKey):
+            raise ValueError("Ed25519")
+        return key
+    except Exception as exc:  # noqa: BLE001
+        log.error("Ключ подписи выгрузок дел не прочитан, автоматическая замена запрещена")
+        raise ValidationError("Ключ подписи выгрузок дел не прочитан. Проверьте ключ шифрования службы.") from exc
 
 
 def public_key_info_of(key) -> Dict:
@@ -679,36 +756,57 @@ def handle_export(ctx) -> Dict:
     password = ""
     if ctx.params.get("password_enc"):
         password = svc.db.secret.decrypt(str(ctx.params["password_enc"]))
-    row = get_case(svc, case_id)
-    exp = svc.db.query_one("SELECT id FROM case_exports WHERE job_id=?", (ctx.job_id,))
+    row = dict(get_case(svc, case_id))
+    ids = custodian_ids(svc, case_id)
+    exp = svc.db.query_one("SELECT * FROM case_exports WHERE job_id=?", (ctx.job_id,))
     if exp is None:
+        if ctx.params.get("snapshot"):
+            raise ValidationError("В выбранном составе нет писем. Запустите выгрузку заново.")
         cur = svc.db.execute("INSERT INTO case_exports(case_id, job_id, status, created_at) VALUES(?,?,?,?)",
                              (case_id, ctx.job_id, "pending", utcnow_iso()))
         export_id = int(cur.lastrowid)
     else:
         export_id = int(exp["id"])
+        saved = json.loads(exp["params"])
+        reason = ""
+        if (exp["status"] not in ("pending", "running") or not saved.get("snapshot")
+                or any(saved.get(k) != v for k, v in _export_scope(row, ids).items())):
+            reason = "Условия дела или состав ящиков изменились. Запустите выгрузку заново."
+        elif bool(exp["protected"]) != bool(password) or exp["format"] != fmt or exp["case_id"] != case_id:
+            reason = "Параметры защиты или формата выдачи не совпадают с заданием."
+        if reason:
+            svc.db.execute("UPDATE case_exports SET status='failed', error=? WHERE id=? AND status IN "
+                           "('pending','running')", (reason, export_id))
+            return {"final_status": JobStatus.FAILED, "summary": reason, "errors": 1, "count": 0}
+        row["snapshot_id"] = export_id
     svc.db.execute("UPDATE case_exports SET status='running', format=?, protected=? WHERE id=?",
                    (fmt, 1 if password else 0, export_id))
-    ids = custodian_ids(svc, case_id)
-    total = count_messages(svc, row, ids)["count"] if ids else 0
+    if "snapshot_id" in row:
+        total = int(svc.db.scalar("SELECT COUNT(*) FROM case_export_items WHERE export_id=?", (export_id,)))
+    else:
+        total = count_messages(svc, row, ids)["count"] if ids else 0
+    if not total:
+        raise ValidationError("В выбранном составе нет писем. Запустите выгрузку заново.")
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     base = f"case_{case_id}_{safe_filename(row['name'], 60, 'case')}_{ts}_{ctx.job_id}"
     os.makedirs(svc.cfg.exports_dir, exist_ok=True)
     final_path = os.path.join(svc.cfg.exports_dir, base + ".zip")
     tmp_path = final_path + ".part"
     man_path = final_path + ".manifest.part"
+    omitted_path = final_path + ".omissions.part"
     work_dir = ""
     ctx.event("INFO", f"Выгрузка дела «{row['name']}»: ящиков {len(ids)}, писем по условиям — {total}, формат "
                       f"{fmt.upper()}{', архив под паролем' if password else ''}.")
     done = errors = 0
     used: set = set()
-    problems: List[str] = []
     ok = False
     sign = bool(svc.rt("cases", "sign_exports")) if svc.rt("cases", "sign_exports") is not None else True
     from .aeszip import AesZipWriter
     try:
         # опись — сразу на диск: у дела могут быть сотни тысяч писем (1.21.0)
-        with open(man_path, "w", encoding="utf-8-sig", newline="") as man:
+        with open(man_path, "w", encoding="utf-8-sig", newline="") as man, \
+                open(omitted_path, "w", encoding="utf-8-sig", newline="") as omitted:
+            omissions = _Omissions(ctx, omitted)
             mw = csv.writer(man)
             mw.writerow(["file", "sha256", "size", "account", "folder", "date_utc", "from", "subject", "message_id",
                          "archive_id", "archive_sha256", "gone_from_server", "journal_source"])
@@ -716,24 +814,37 @@ def handle_export(ctx) -> Dict:
             try:
                 if fmt == "pst":
                     work_dir = tempfile.mkdtemp(prefix="case_pst_", dir=svc.cfg.tmp_dir)
-                    done, errors = _export_pst(ctx, svc, row, ids, base, work_dir, zw, mw, problems, total)
+                    done = _export_pst(ctx, svc, row, ids, base, work_dir, zw, mw, omissions, total)
                 else:
-                    done, errors = _export_eml(ctx, svc, row, ids, base, zw, mw, used, problems, total)
-                man.flush()
+                    done = _export_eml(ctx, svc, row, ids, base, zw, mw, used, omissions, total)
+                errors, problems = omissions.count, omissions.preview
+                if done + errors != total:
+                    raise ValidationError("Счётчики выдачи не совпадают с составом дела.")
                 man.close()
+                omitted.close()
                 zw.write_file(f"{base}/manifest.csv", man_path)
                 man_sha = _file_sha256(man_path)
                 zw.writestr(f"{base}/manifest.sha256", f"{man_sha}  manifest.csv\n".encode())
+                omitted_sha = ""
+                if errors:
+                    zw.write_file(f"{base}/omissions.csv", omitted_path)
+                    omitted_sha = _file_sha256(omitted_path)
                 key_info = None
                 if sign:
                     key = signing_key(svc)
-                    with open(man_path, "rb") as fh:
-                        signature = key.sign(fh.read())
                     key_info = public_key_info_of(key)
-                    zw.writestr(f"{base}/manifest.sig", signature)
+                    with open(man_path, "rb") as fh:
+                        zw.writestr(f"{base}/manifest.sig", key.sign(fh.read()))
+                    if errors:
+                        with open(omitted_path, "rb") as fh:
+                            zw.writestr(f"{base}/omissions.sig", key.sign(fh.read()))
                     zw.writestr(f"{base}/signing_key.pem", key_info["pem"].encode("ascii"))
-                zw.writestr(f"{base}/report.txt", _report(svc, row, ids, ctx, done, errors, problems, fmt=fmt,
-                                                          protected=bool(password), key_info=key_info).encode("utf-8"))
+                # Подпись отчёта связывает обе описи с конкретным заданием и условиями отбора.
+                report = _report(svc, row, ids, ctx, done, errors, problems, fmt=fmt, protected=bool(password),
+                                 key_info=key_info, manifest_sha=man_sha, omissions_sha=omitted_sha).encode("utf-8")
+                zw.writestr(f"{base}/report.txt", report)
+                if sign:
+                    zw.writestr(f"{base}/report.sig", key.sign(report))
                 zw.close()
             except BaseException:
                 zw.abort()
@@ -750,6 +861,7 @@ def handle_export(ctx) -> Dict:
         if not ok:
             _unlink(tmp_path)
         _unlink(man_path)
+        _unlink(omitted_path)
         if work_dir:
             shutil.rmtree(work_dir, ignore_errors=True)
     digest = _file_sha256(final_path)
@@ -767,19 +879,40 @@ def handle_export(ctx) -> Dict:
 
 
 _BATCH_COLS = ("m.id, m.account_id, m.folder, m.internaldate, m.subject, m.from_addr, m.message_id, m.stored_path, "
-               "m.sha256, m.gone, m.flags, a.name AS account_name")
+               "m.size, m.sha256, m.gone, m.flags, a.name AS account_name")
 
 
-def _batches(ctx, svc, row, ids):
+def _batches(ctx, svc, row, ids, omissions):
     last_id = 0
     while ids:
         if ctx.is_cancelled():
             from .errors import JobCancelled
             raise JobCancelled("Выгрузка дела отменена.")
-        batch = _select(svc, row, ids, _BATCH_COLS, "AND m.id > ? ORDER BY m.id LIMIT ?", (last_id, BATCH))
-        if not batch:
-            return
-        last_id = int(batch[-1]["id"])
+        if "snapshot_id" in row:
+            selected = svc.db.query(f"SELECT {_BATCH_COLS}, i.message_id AS selected_id, "
+                                    "i.account_id AS selected_acc, i.sha256 AS selected_sha "
+                                    "FROM case_export_items i LEFT JOIN messages m ON "
+                                    "m.id=i.message_id AND m.account_id=i.account_id AND "
+                                    "COALESCE(m.sha256,'')=COALESCE(i.sha256,'') "
+                                    "LEFT JOIN accounts a ON a.id=m.account_id "
+                                    "WHERE i.export_id=? AND i.message_id>? ORDER BY i.message_id LIMIT ?",
+                                    (row["snapshot_id"], last_id, BATCH))
+            if not selected:
+                return
+            last_id = int(selected[-1]["selected_id"])
+            batch = []
+            for msg in selected:
+                if msg["id"] is None:
+                    omissions.record({"id": msg["selected_id"], "account_id": msg["selected_acc"],
+                                      "sha256": msg["selected_sha"]}, "removed_or_changed",
+                                     "Письмо удалено или изменено после постановки в очередь")
+                else:
+                    batch.append(msg)
+        else:
+            batch = _select(svc, row, ids, _BATCH_COLS, "AND m.id > ? ORDER BY m.id LIMIT ?", (last_id, BATCH))
+            if not batch:
+                return
+            last_id = int(batch[-1]["id"])
         yield batch
 
 
@@ -806,16 +939,30 @@ def _manifest_row(mw, name: str, sha: str, size: int, msg, svc=None) -> None:
                  _journal_source(svc, msg["id"]) if svc is not None else ""])
 
 
-def _problem(ctx, problems: List[str], msg_id, exc, errors: int) -> None:
-    text = str(getattr(exc, "message", None) or exc)
-    problems.append(f"#{msg_id}: {text}")
-    if errors <= 20:
-        ctx.event("ERROR", f"Письмо #{msg_id} не выгружено: {text}")
+class _Omissions:
+    """Все пропуски — в ведомость, в памяти — только начало для отчёта."""
+
+    def __init__(self, ctx, stream):
+        self.ctx = ctx
+        self.count = 0
+        self.preview: List[str] = []
+        self.writer = csv.writer(stream)
+        self.writer.writerow(["archive_id", "account_id", "archive_sha256", "reason"])
+
+    def record(self, msg, reason, exc):
+        self.count += 1
+        msg_id = msg["id"]
+        self.writer.writerow([msg_id, msg["account_id"], msg["sha256"] or "", reason])
+        if self.count <= 200:
+            text = str(getattr(exc, "message", None) or exc)
+            self.preview.append(f"#{msg_id}: {text}")
+            if self.count <= 20:
+                self.ctx.event("ERROR", f"Письмо #{msg_id} не выгружено: {text}")
 
 
-def _export_eml(ctx, svc, row, ids, base, zw, mw, used, problems, total) -> Tuple[int, int]:
-    done = errors = 0
-    for batch in _batches(ctx, svc, row, ids):
+def _export_eml(ctx, svc, row, ids, base, zw, mw, used, omissions, total) -> int:
+    done = 0
+    for batch in _batches(ctx, svc, row, ids, omissions):
         for msg in batch:
             acc_dir = safe_filename(msg["account_name"] or f"account_{msg['account_id']}", 80, "account")
             day = (msg["internaldate"] or "")[:10] or "nodate"
@@ -824,60 +971,85 @@ def _export_eml(ctx, svc, row, ids, base, zw, mw, used, problems, total) -> Tupl
                 name = name[:-4] + f"_{len(used)}.eml"
             used.add(name)
             if not msg["stored_path"]:
-                errors += 1
-                problems.append(f"#{msg['id']}: нет файла копии")
+                omissions.record(msg, "missing_file", "нет файла копии")
                 continue
-            try:
-                with svc.store.open_message(msg["account_id"], msg["stored_path"]) as src:
-                    hr = _HashingReader(src)
-                    zw.write_stream(name, hr, size_hint=-1, mtime=_epoch(msg["internaldate"]))
-            except Exception as exc:  # noqa: BLE001 - нет файла, нет ключа шифрования
-                errors += 1
-                _problem(ctx, problems, msg["id"], exc, errors)
-                continue
+            # Проверяем именно те байты, которые войдут в ZIP. Частично прочитанное
+            # письмо не должно остаться в архиве даже при ошибке в конце потока.
+            with tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024, dir=svc.cfg.tmp_dir) as copy:
+                try:
+                    with svc.store.open_message(msg["account_id"], msg["stored_path"]) as src:
+                        hr = _HashingReader(src)
+                        shutil.copyfileobj(hr, copy, length=1024 * 1024)
+                    svc.store.check_index(msg, hr.hash.hexdigest(), hr.size)
+                except Exception as exc:  # noqa: BLE001 - нет файла, нет ключа, повреждено письмо
+                    omissions.record(msg, "read_or_integrity_error", exc)
+                    continue
+                copy.seek(0)
+                zw.write_stream(name, copy, size_hint=hr.size, mtime=_epoch(msg["internaldate"]))
             _manifest_row(mw, name[len(base) + 1:], hr.hash.hexdigest(), hr.size, msg, svc)
             done += 1
-        ctx.progress(done + errors, max(total, done + errors), f"Выгружено писем: {done} из {total}")
-    return done, errors
+        ctx.progress(done + omissions.count, total, f"Выгружено писем: {done} из {total}")
+    return done
 
 
-def _export_pst(ctx, svc, row, ids, base, work_dir, zw, mw, problems, total) -> Tuple[int, int]:
+def _export_pst(ctx, svc, row, ids, base, work_dir, zw, mw, omissions, total) -> int:
     """Письма дела — в файл Outlook (.pst): папки «Ящик/Папка»; опись — с суммами исходных писем."""
     from .export.base import MailItem
     from .export.registry import resolve_engine
     engine = resolve_engine("auto", "pst")
-    counters = {"done": 0, "errors": 0}
+    # Движок группирует по папкам и может писать части в другом порядке.
+    # На письмо нужен только номер части, метаданные храним во временном файле.
+    written = array("I")
 
-    def items():
-        for batch in _batches(ctx, svc, row, ids):
+    def acknowledge(index, part):
+        if written[index] or part < 1:
+            raise ValidationError("Недостоверное подтверждение записи PST.")
+        written[index] = part
+
+    def items(ledger):
+        for batch in _batches(ctx, svc, row, ids, omissions):
             for msg in batch:
-                try:
-                    raw = svc.store.read_message(msg["account_id"], msg["stored_path"]) if msg["stored_path"] else None
-                    if raw is None:
-                        raise ValidationError("нет файла копии")
-                except Exception as exc:  # noqa: BLE001
-                    counters["errors"] += 1
-                    _problem(ctx, problems, msg["id"], exc, counters["errors"])
+                if not msg["stored_path"]:
+                    omissions.record(msg, "missing_file", "нет файла копии")
                     continue
-                acc = safe_filename(msg["account_name"] or f"account_{msg['account_id']}", 80, "account")
-                _manifest_row(mw, "mailbox.pst", hashlib.sha256(raw).hexdigest(), len(raw), msg, svc)
-                counters["done"] += 1
+                try:
+                    raw = svc.store.read_verified(msg["account_id"], msg)
+                except Exception as exc:  # noqa: BLE001
+                    omissions.record(msg, "read_or_integrity_error", exc)
+                    continue
+                acc = safe_filename(msg["account_name"] or f"account_{msg['account_id']}", 80, "case")
+                ledger.write(json.dumps(dict(msg), ensure_ascii=False) + "\n")
+                written.append(0)
                 yield MailItem(folder=f"{acc}/{msg['folder'] or 'INBOX'}", raw=raw,
                                flags=[f for f in (msg["flags"] or "").split() if f],
                                internaldate=_epoch(msg["internaldate"]), message_id=msg["message_id"] or "",
                                size=len(raw), delimiter="/")
+
     out = os.path.join(work_dir, "mailbox.pst")
     options = {"pst_format": svc.rt("export", "pst_format"), "aspose_license_path": svc.rt("export",
-               "aspose_license_path"), "tmp_dir": svc.cfg.tmp_dir,
+               "aspose_license_path"), "tmp_dir": svc.cfg.tmp_dir, "item_written": acknowledge,
                "pst_split_size_mb": svc.rt("export", "pst_split_size_mb"), "pst_display_name": row["name"]}
-    res = engine.export(items(), out, options=options, progress_cb=ctx.progress, cancel_cb=ctx.is_cancelled,
-                        total_hint=total)
-    if ctx.is_cancelled():
-        from .errors import JobCancelled
-        raise JobCancelled("Выгрузка дела отменена.")
-    for part in (res.parts if len(res.parts or []) > 1 else [out]):
-        zw.write_file(f"{base}/{os.path.basename(part)}", part)
-    return counters["done"], counters["errors"]
+    with tempfile.TemporaryFile(mode="w+", dir=work_dir, encoding="utf-8") as ledger:
+        res = engine.export(items(ledger), out, options=options, progress_cb=ctx.progress, cancel_cb=ctx.is_cancelled,
+                            total_hint=total)
+        if ctx.is_cancelled():
+            from .errors import JobCancelled
+            raise JobCancelled("Выгрузка дела отменена.")
+        parts = res.parts or [out]
+        skipped = written.count(0)
+        if res.count != len(written) - skipped or res.errors != skipped or max(written, default=0) > len(parts):
+            raise ValidationError("Движок PST не подтвердил состав выдачи. Выгрузка не опубликована.")
+        ledger.seek(0)
+        for part, line in zip(written, ledger):
+            msg = json.loads(line)
+            if not part:
+                omissions.record(msg, "pst_write_failed", "Движок PST не записал письмо")
+                continue
+            name = os.path.basename(parts[part - 1])
+            _manifest_row(mw, name, msg["sha256"], msg["size"], msg, svc)
+        for path in parts:
+            zw.write_file(f"{base}/{os.path.basename(path)}", path)
+    return res.count
 
 
 def _file_sha256(path: str) -> str:
@@ -889,7 +1061,8 @@ def _file_sha256(path: str) -> str:
 
 
 def _report(svc, row, ids: List[int], ctx, done: int, errors: int, problems: List[str], *, fmt: str = "eml",
-            protected: bool = False, key_info: Optional[Dict] = None) -> str:
+            protected: bool = False, key_info: Optional[Dict] = None, manifest_sha: str = "",
+            omissions_sha: str = "") -> str:
     from .search import pending_count
     from .version import __version__
     job = svc.db.get_job(ctx.job_id)
@@ -907,12 +1080,18 @@ def _report(svc, row, ids: List[int], ctx, done: int, errors: int, problems: Lis
         f"{'открыто' if row['status'] == 'open' else 'закрыто'}",
         f"Ящики ({len(names)}): " + ", ".join(names),
         "",
-        f"Выгружено писем: {done}; не выгружено: {errors}.",
+        f"Писем в отборе: {done + errors}. Выгружено писем: {done}; не выгружено: {errors}.",
+        f"{manifest_sha}  manifest.csv",
     ]
+    if omissions_sha:
+        lines += [f"{omissions_sha}  omissions.csv",
+                  "omissions.csv — полная ведомость пропусков с номерами писем и исходными контрольными суммами.",
+                  "removed_or_changed — удалено или изменено, missing_file — нет пути к файлу,",
+                  "read_or_integrity_error — ошибка чтения или проверки, pst_write_failed — ошибка записи PST."]
     if (row["query"] or "").strip():
         pending = pending_count(svc.db)
         if pending:
-            lines.append(f"Внимание: на момент выгрузки индекс поиска не охватывал {pending} новейших писем "
+            lines.append(f"Внимание: на момент выгрузки индекс поиска не охватывал {pending} писем "
                          f"архива — письма, подходящие под запрос, среди них могли не попасть в выгрузку.")
     if fmt == "pst":
         lines += ["",
@@ -933,12 +1112,14 @@ def _report(svc, row, ids: List[int], ctx, done: int, errors: int, problems: Lis
                   f"Отпечаток ключа: {key_info['fingerprint']} — сверьте с отпечатком, который сообщила организация",
                   "(MailArchiver → «Дела» → «Ключ подписи»): иначе подпись не доказывает, откуда выгрузка.",
                   "Проверка (OpenSSL 3): openssl pkeyutl -verify -pubin -inkey signing_key.pem -rawin "
-                  "-in manifest.csv -sigfile manifest.sig"]
+                  "-in manifest.csv -sigfile manifest.sig",
+                  "Так же проверьте report.txt по report.sig и при наличии omissions.csv по omissions.sig.",
+                  "Сверьте SHA-256 описи и ведомости пропусков с суммами в этом отчёте."]
     if protected:
         lines += ["", "Архив зашифрован паролем (AES-256, WinZip AES): открывается 7-Zip, WinRAR, WinZip, Keka.",
                   "Пароль в архиве и в базе архива не хранится — его передают получателю отдельно."]
     if problems:
-        lines += ["", "Не выгружены:"] + [f"  {p}" for p in problems[:200]]
+        lines += ["", "Не выгружены (первые 200):"] + [f"  {p}" for p in problems[:200]]
     return "\n".join(lines) + "\n"
 
 

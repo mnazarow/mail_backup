@@ -157,6 +157,8 @@ class QueueManager:
     def retry(self, job_id: int) -> None:
         """Ручной «Повторить»: снова все попытки и снятый флаг отмены."""
         row = self.db.get_job(job_id)
+        if row is not None and row["type"] == JobType.CASE_EXPORT:
+            raise ValidationError("Запустите новую выгрузку из дела: состав выдачи и пароль относятся к одному заданию.")
         if row is not None and row["type"] in JobType.NOT_RESUMABLE:
             raise ValidationError(JobType.NO_RETRY_TEXT)
         if row is not None and row["type"] == JobType.BACKUP and row["status"] == JobStatus.SUCCESS:

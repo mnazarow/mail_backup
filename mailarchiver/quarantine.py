@@ -184,6 +184,8 @@ def is_safe_to_delete(check: Optional[Dict[str, Any]],
                        f"сначала «Вернуть письма из прежних копий»")
     if unreadable:
         return False, f"{unreadable} файлов прежней копии не удалось прочитать при сравнении"
+    if not check.get("new_copy_complete"):
+        return False, "полнота новой копии ещё не подтверждена. Повторите копирование и сравнение"
     return True, ""
 
 
@@ -321,9 +323,8 @@ def new_copy_complete(svc, account_id: int, qpath: str) -> bool:
     копии «с нуля» — и этой прежней копии, и более поздних.
 
     Пока нет, «только в прежней копии» окажутся и письма папок, которые новая
-    копия ещё не прочитала, — вернуть их значило бы получить их дважды. Ошибки
-    отдельных писем (сервер не отдаёт одно письмо) полноту не нарушают: иначе
-    одно битое письмо на сервере навсегда запрещало бы возврат.
+    копия ещё не прочитала, — вернуть их значило бы получить их дважды.
+    Ошибки отдельных писем и пропуски по размеру не дают подтвердить полноту.
     """
     since = [svc.store.quarantine_created_at(qpath), _iso_epoch(svc.db.get_meta(f"{REBUILD_META}{account_id}") or "")]
     since = [x for x in since if x is not None]
@@ -558,8 +559,7 @@ def rescue(svc, account, qpath: str, *,
             f"Письма из «{os.path.basename(qpath)}» не возвращаются: после копии «с нуля» копирование ещё не "
             f"прочитало все папки ящика.",
             hint="Письма из папок, которые новая копия ещё не прочитала, выглядели бы «только в прежней копии» и "
-                 "попали бы в архив дважды. Дождитесь копирования, которое прочитает все папки (ошибки отдельных "
-                 "писем не мешают), и повторите.")
+                 "попали бы в архив дважды. Дождитесь копирования без пропусков и ошибок и повторите.")
     found = compare(svc, account.id, qpath, collect=True, progress=progress, cancelled=cancelled)
     files: List[QFile] = found.pop("unique_files")
     blocked_rels = _problem_folder_rels(svc, account.id)

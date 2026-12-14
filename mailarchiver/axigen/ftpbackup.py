@@ -56,6 +56,9 @@ log = get_logger("axigen.backup")
 FTP_UIDVALIDITY = axstore.FTP_UIDVALIDITY
 DELIMITER = "/"
 INDEX_BATCH = 200
+# Старые метки tar ставились даже при ошибке отдельного письма. В новой
+# метке UID содержит число полностью обработанных элементов.
+TAR_COMPLETE = "tar_complete"
 #: Сколько раз подряд можно переподключаться, не скачав ни одного файла.
 MAX_STALLED_RECONNECTS = 3
 
@@ -192,8 +195,8 @@ class FtpBackupEngine(BackupEngine):
             summary += f" Переподключений после обрыва связи: {result.reconnects}."
         if result.known_unreadable_folders:
             shown = ", ".join(result.known_unreadable_folders[:MAX_SKIPPED_FOLDERS_IN_SUMMARY])
-            summary += (f" Известные нечитаемые папки ({len(result.known_unreadable_folders)}): {shown} — "
-                        f"сервер не открывает их давно, ошибкой не считаем.")
+            summary += (f" КОПИЯ НЕПОЛНАЯ. Известные нечитаемые папки ({len(result.known_unreadable_folders)}): {shown} — "
+                        f"сервер не открывает их давно.")
         if result.skipped_folders:
             shown = ", ".join(result.skipped_folders[:MAX_SKIPPED_FOLDERS_IN_SUMMARY])
             rest = len(result.skipped_folders) - MAX_SKIPPED_FOLDERS_IN_SUMMARY
@@ -369,16 +372,19 @@ class _Run:
                 "tar": tar, "new": []}
         if tar is not None:
             row = known.get(tar.wire)
-            if row is not None and row["kind"] == "tar" and int(row["size"]) == (tar.size if tar.size is not None
-                                                                                 else -1) \
-                    and (row["mtime"] or "") == tar.mtime_iso:
-                return None                      # пакет не менялся
+            members = [r for n, r in known.items() if n.startswith(TAR_NAME + "/")]
+            if (row is not None and row["kind"] == TAR_COMPLETE and tar.mtime_iso
+                    and tar.size is not None and int(row["size"]) == tar.size
+                    and row["mtime"] == tar.mtime_iso and int(row["uid"]) == len(members)
+                    and all(self.is_done(r, None, present) for r in members)):
+                return None
             return item
         listed = {f.wire for f in files}
         gone = [n for n, row in known.items() if n not in listed]
         if gone:
             self.forget(folder, known, gone)
-        item["new"] = [f for f in files if not self.is_done(known.get(f.wire), f.size, present)]
+        item["new"] = [f for f in files if not self.is_done(known.get(f.wire), f.size, present)
+                       or (f.mtime_iso and f.mtime_iso != known[f.wire]["mtime"])]
         return item
 
     @staticmethod
@@ -464,6 +470,10 @@ class _Run:
         """Записать один файл (письмо или служебный)."""
         folder = item["folder"]
         real_size = len(raw)
+        if size is not None and size != real_size:
+            self.result.add_error(f"«{folder}», файл {label}: получено {real_size} из {size} байт")
+            self.step()
+            return
         if not looks_like_message(raw):
             self.result.other_files += 1
             self.file_rows.append((self.acc.id, folder, name, real_size, mtime_iso, 0, 0, "other"))
@@ -474,7 +484,7 @@ class _Run:
             self.retire(folder, name, real_size, mtime_iso)
             return
         digest = sha256_hex(raw)
-        twin = self.find_twin(folder, raw, digest)
+        twin = self.find_twin(folder, digest)
         if twin is not None:
             self.result.messages_recognized += 1
             self.file_rows.append((self.acc.id, folder, name, real_size, mtime_iso, twin[0], twin[1], "mail"))
@@ -506,26 +516,19 @@ class _Run:
         if len(self.index_rows) >= INDEX_BATCH:
             self.flush()
 
-    def find_twin(self, folder: str, raw: bytes, digest: str) -> Optional[Tuple[int, int]]:
-        """Письмо архива с тем же содержимым в этой папке (или с тем же Message-ID, размером и датой)."""
-        row = self.db.query_one("SELECT uidvalidity, uid FROM messages WHERE account_id=? AND folder=? AND sha256=? "
-                                "LIMIT 1", (self.acc.id, folder, digest))
-        if row is not None:
+    def find_twin(self, folder: str, digest: str) -> Optional[Tuple[int, int]]:
+        """Только проверенное письмо архива с тем же SHA-256 в этой папке."""
+        rows = self.db.query("SELECT uidvalidity, uid, stored_path, size, sha256 FROM messages "
+                             "WHERE account_id=? AND folder=? AND sha256=?", (self.acc.id, folder, digest))
+        for row in rows:
+            try:
+                self.store.verify_message(self.acc.id, row)
+            except (MailArchiverError, OSError, EOFError):
+                continue
             return int(row["uidvalidity"]), int(row["uid"])
         for pending in self.index_rows:
             if pending[1] == folder and pending[9] == digest:
                 return int(pending[2]), int(pending[3])
-        message_id = BackupEngine._extract_message_id(raw)
-        if not message_id:
-            return None
-        rows = self.db.query("SELECT uidvalidity, uid, stored_path FROM messages WHERE account_id=? AND folder=? "
-                             "AND message_id=? AND size=? LIMIT 3", (self.acc.id, folder, message_id, len(raw)))
-        if len(rows) != 1:
-            return None
-        date = " ".join(next((v for n, v in _headers(raw) if n == "date"), "").split())[:120]
-        archived = self.e._archived_date(self.acc, rows[0]["stored_path"])
-        if date and archived == date:
-            return int(rows[0]["uidvalidity"]), int(rows[0]["uid"])
         return None
 
     def allocate(self, folder: str) -> int:
@@ -550,6 +553,9 @@ class _Run:
     def load_tar(self, item: Dict) -> None:
         folder, tar = item["folder"], item["tar"]
         known = item["known"]
+        if tar.wire in known:
+            axstore.ftp_forget(self.db, self.acc.id, folder, [tar.wire])
+        before = (self.result.errors, self.result.messages_skipped)
         self.emit("INFO", f"Папка «{folder}»: письма упакованы сервером в {TAR_NAME} — читаем пакет целиком "
                           f"({tar.size if tar.size is not None else '?'} Б).")
         seen: Set[str] = set()
@@ -561,8 +567,6 @@ class _Run:
                     self.check_cancel()
                     name = f"{TAR_NAME}/{member}"
                     seen.add(name)
-                    if self.is_done(known.get(name), size, item["present"]):
-                        continue
                     if data is None:
                         self.skip_size(folder, member, size)
                         continue
@@ -580,8 +584,9 @@ class _Run:
         gone = [n for n in known if n.startswith(TAR_NAME + "/") and n not in seen]
         if gone:
             self.forget(folder, known, gone)
-        axstore.ftp_save(self.db, [(self.acc.id, folder, tar.wire, -1 if tar.size is None else tar.size,
-                                    tar.mtime_iso, 0, 0, "tar")])
+        if before == (self.result.errors, self.result.messages_skipped) and tar.mtime_iso and tar.size is not None:
+            axstore.ftp_save(self.db, [(self.acc.id, folder, tar.wire, tar.size,
+                                        tar.mtime_iso, 0, len(seen), TAR_COMPLETE)])
 
     # -- учёт ----------------------------------------------------------------
     def step(self) -> None:
@@ -655,7 +660,8 @@ def _archive_folder_name(svc, account: Account, server_name: str) -> str:
     return "INBOX" if low == "inbox" else server_name
 
 
-def folder_gaps(svc, account: Account, folder: str, files: List[Entry]) -> Tuple[List[str], int, str, int]:
+def folder_gaps(svc, account: Account, folder: str, files: List[Entry], *,
+                client: AxigenFTP, path: str) -> Tuple[List[str], int, str, int]:
     """Чего из файлов папки сервера нет в архиве.
 
     Возвращает (имена писем, которых нет в архиве; файлов-не-писем; причина «нельзя
@@ -669,8 +675,9 @@ def folder_gaps(svc, account: Account, folder: str, files: List[Entry]) -> Tuple
     if any(f.name.lower() == TAR_NAME for f in files):
         return [], 0, "письма папки упакованы сервером в messages.tar — полноту копии по файлам проверить нельзя", 0
     known = axstore.ftp_files(svc.db, account.id, folder)
-    in_index = {(int(r["uidvalidity"]), int(r["uid"])) for r in svc.db.query(
-        "SELECT uidvalidity, uid FROM messages WHERE account_id=? AND folder=?", (account.id, folder))}
+    in_index = {(int(r["uidvalidity"]), int(r["uid"])): r for r in svc.db.query(
+        "SELECT uidvalidity, uid, stored_path, size, sha256 FROM messages WHERE account_id=? AND folder=?",
+        (account.id, folder))}
     missing: List[str] = []
     other = unseen = 0
     for entry in files:
@@ -680,8 +687,17 @@ def folder_gaps(svc, account: Account, folder: str, files: List[Entry]) -> Tuple
             unseen += 1
         elif row["kind"] != "mail":
             other += 1
-        elif (int(row["uidvalidity"]), int(row["uid"])) not in in_index:
-            missing.append(entry.name)
+        else:
+            msg = in_index.get((int(row["uidvalidity"]), int(row["uid"])))
+            if msg is None:
+                missing.append(entry.name)
+                continue
+            try:
+                svc.store.verify_message(account.id, msg)
+                if client.hash_file(join(path, entry.wire)) != msg["sha256"]:
+                    missing.append(entry.name)
+            except (MailArchiverError, OSError, EOFError):
+                missing.append(entry.name)
     return missing, other, "", unseen
 
 
@@ -709,7 +725,7 @@ def verify_folder(svc, st: AxigenSettings, account: Account, server_name: str) -
         if path is None:
             return False, "папки нет на FTP Backup", False
         files = [e for e in client.listdir(path) if not e.is_dir]
-    missing, other, problem, unseen = folder_gaps(svc, account, folder, files)
+        missing, other, problem, unseen = folder_gaps(svc, account, folder, files, client=client, path=path)
     if problem:
         return False, problem, False
     if other:
@@ -740,7 +756,7 @@ def mailbox_coverage(svc, st: AxigenSettings, account: Account) -> Dict:
         for name, _path, files in walk_folders(client, root, excluded=lambda n: folder_matches(n, excluded, "/"),
                                                on_error=on_error):
             folder = _archive_folder_name(svc, account, name)
-            missing, other, problem, unseen = folder_gaps(svc, account, folder, files)
+            missing, other, problem, unseen = folder_gaps(svc, account, folder, files, client=client, path=_path)
             report.append({"name": name, "files": len(files), "missing": len(missing), "other": other,
                            "unseen": unseen, "problem": problem, "sample": missing[:3]})
     total_missing = sum(r["missing"] + r["other"] for r in report)

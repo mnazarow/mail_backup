@@ -57,7 +57,6 @@ class Ctx:
         self.warnings: List[str] = []
         self._totals = None
         self._active = None
-        self._keeps: Dict[int, Tuple[bool, str]] = {}
 
     @property
     def totals(self) -> Dict[int, Dict[str, int]]:
@@ -78,10 +77,8 @@ class Ctx:
 
     def keeps(self, acc) -> Tuple[bool, str]:
         """Хранит ли архив ящика все письма навсегда (условие удаления с сервера)."""
-        if acc.id not in self._keeps:
-            from ..axigen.jobs import archive_keeps_everything
-            self._keeps[acc.id] = archive_keeps_everything(self.svc, acc)
-        return self._keeps[acc.id]
+        from ..axigen.jobs import archive_keeps_everything
+        return archive_keeps_everything(self.svc, acc)
 
     def axigen(self):
         """Настройки Axigen (загружаются один раз)."""

@@ -1,5 +1,5 @@
 """
-Смена UIDVALIDITY (переезд почты, пересозданная папка) без повторного скачивания
+Смена UIDVALIDITY (переезд почты, пересозданная папка) без повторной записи
 и отсев писем старше срока хранения ящика — на заглушке IMAP с настоящими БД и
 хранилищем.
 """
@@ -130,14 +130,14 @@ def test_uidvalidity_change_relinks_known_messages(services, monkeypatch):
     after = _index(services, acc)
     assert [(v, u) for v, u, _p in after] == [(1000, 3), (1000, 4), (2000, 101), (2000, 102),
                                               (2000, 103), (2000, 104), (2000, 105)]
-    # перепривязанные записи указывают на ТЕ ЖЕ файлы — ничего не скачано и не переписано
+    # перепривязанные записи указывают на ТЕ ЖЕ файлы после сверки содержимого
     old_paths = {u: p for _v, u, p in before}
     new_paths = {u: p for _v, u, p in after if _v == 2000}
     assert new_paths[101] == old_paths[1] and new_paths[102] == old_paths[2]
     assert set(files_before) <= set(_files(services, acc)) and len(_files(services, acc)) == 7
-    assert any(lvl == "INFO" and "уже есть в архиве (совпали Message-ID, размер и дата), — 2:" in m and "скачать осталось 3" in m
+    assert any(lvl == "INFO" and "уже есть в архиве (подтверждены по SHA-256), — 2:" in m and "скачать осталось 3" in m
                for lvl, m in events)
-    assert any(lvl == "WARNING" and "повторно не скачаются" in m for lvl, m in events)
+    assert any(lvl == "WARNING" and "сверены по SHA-256" in m for lvl, m in events)
 
     # Следующий прогон — обычный: ничего не качается и не сверяется повторно.
     third, _ = _run(services, acc)
@@ -408,7 +408,7 @@ def test_backup_that_read_no_folders_is_not_complete(services, monkeypatch):
     job_id = services.db.enqueue_job(JobType.BACKUP, acc.id, {}, 5, 1, "tester")
     out = jobs_mod._backup_account(JobContext(services, job_id, JobType.BACKUP, acc.id, {}), acc)
     assert out["final_status"] == "success"
-    assert services.db.get_meta(f"backup_complete_at:{acc.id}") is None
+    assert not services.db.complete_backup_at(acc.id)
 
 
 def test_forget_retired_mail_per_mailbox(client, monkeypatch):

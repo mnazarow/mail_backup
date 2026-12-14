@@ -241,7 +241,8 @@ def test_held_account_jobs_are_not_claimed(services):
 def test_final_copy_by_admin_disables_only_after_success(services, monkeypatch):
     a, b = _acc(services, "A"), _acc(services, "B")
     monkeypatch.setattr(jobs_mod, "_handle_backup",
-                        lambda ctx: {"final_status": "success" if ctx.account_id == a else "failed", "summary": "x"})
+                        lambda ctx: {"final_status": "success" if ctx.account_id == a else "failed",
+                                     "complete": ctx.account_id == a, "summary": "x"})
     for acc_id in (a, b):
         job_id = services.db.enqueue_job(JobType.BACKUP, acc_id, {"disable_after": True}, 5, 1, "t")
         jobs_mod.handle_backup(JobContext(services, job_id, JobType.BACKUP, acc_id, {"disable_after": True}))

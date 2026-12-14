@@ -515,19 +515,40 @@ def _conflict_clause(tr: Translated, catalog) -> str:
 # ===========================================================================
 _SETUP_SQL = [
     # функции SQLite, которых нет в PostgreSQL
-    "CREATE OR REPLACE FUNCTION public.ma_lower(text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE "
+    "CREATE FUNCTION public.ma_lower(text) RETURNS text LANGUAGE sql IMMUTABLE PARALLEL SAFE "
     "AS $$ SELECT lower($1 COLLATE \"und-x-icu\") $$",
     # STABLE, как и приведение к timestamptz внутри (зависит от часового пояса сеанса): объявленная IMMUTABLE,
     # функция не подставлялась в запрос и вызывалась на каждую строку — длительность 45 000 заданий в аналитике
     # системы считалась 0,3 с (1.27.0)
-    "CREATE OR REPLACE FUNCTION public.julianday(text) RETURNS double precision LANGUAGE sql STABLE PARALLEL SAFE "
+    "CREATE FUNCTION public.julianday(text) RETURNS double precision LANGUAGE sql STABLE PARALLEL SAFE "
     "AS $$ SELECT extract(epoch FROM $1::timestamptz) / 86400.0 + 2440587.5 $$",
-    "CREATE OR REPLACE FUNCTION public.instr(text, text) RETURNS integer LANGUAGE sql IMMUTABLE "
+    "CREATE FUNCTION public.instr(text, text) RETURNS integer LANGUAGE sql IMMUTABLE "
     "AS $$ SELECT strpos($1, $2) $$",
-    "CREATE OR REPLACE FUNCTION public.round(double precision, integer) RETURNS double precision "
+    "CREATE FUNCTION public.round(double precision, integer) RETURNS double precision "
     "LANGUAGE sql IMMUTABLE AS $$ SELECT round($1::numeric, $2)::double precision $$",
-    "CREATE OR REPLACE FUNCTION public.char(integer) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT chr($1) $$",
+    "CREATE FUNCTION public.char(integer) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT chr($1) $$",
 ]
+
+
+def _ensure_helpers(conn, definitions):
+    """Не заменять одноимённые функции других приложений в общей схеме public."""
+    existing = conn.execute(
+        "SELECT p.proname, pg_catalog.oidvectortypes(p.proargtypes), p.prosrc, l.lanname "
+        "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace "
+        "JOIN pg_catalog.pg_language l ON l.oid=p.prolang WHERE n.nspname='public' "
+        "AND p.proname=ANY(%s)", ([stmt.split("public.", 1)[1].split("(", 1)[0] for stmt in definitions],)
+    ).fetchall()
+    bodies = {f"public.{name}({args})": (body.strip(), lang) for name, args, body, lang in existing}
+    create = []
+    for stmt in definitions:
+        signature = stmt.split(" RETURNS ", 1)[0].removeprefix("CREATE FUNCTION ")
+        if signature not in bodies:
+            create.append(stmt)
+        elif bodies[signature] != (stmt.split("$$", 2)[1].strip(), "sql"):
+            raise sqlite3.OperationalError(
+                f"Функция {signature} занята другим приложением. Выберите отдельную базу PostgreSQL.")
+    for stmt in create:
+        conn.execute(stmt)
 
 
 def _map_error(exc: Exception) -> Exception:
@@ -623,9 +644,8 @@ class Engine:
                         f"нужен PostgreSQL 16 или новее, а сервер — {ver // 10000}.{ver % 10000 // 100}")
                 conn.execute("SELECT pg_advisory_lock(%s)", (WRITE_LOCK_KEY + 1,))
                 try:
+                    _ensure_helpers(conn, _SETUP_SQL)
                     conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{self.schema}"')
-                    for stmt in _SETUP_SQL:
-                        conn.execute(stmt)
                     have = conn.execute("SELECT 1 FROM pg_collation WHERE collname = 'nocase' "
                                         "AND collnamespace = 'public'::regnamespace").fetchone()
                     if not have:

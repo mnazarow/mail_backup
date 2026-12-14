@@ -95,6 +95,8 @@ def add_mailboxes(svc, conn: store.Connection, emails: Sequence[str], *, user: s
                                  f"с паролем вручную («Почтовые ящики»)")})
             continue
         acc.enabled = enable
+        # Учитываем уже обработанное в этом запросе и в плане, и при создании.
+        linked[email] = acc
         if preview:
             out.append({"email": email, "status": "ok", "text": f"будет заведён ящик «{acc.name}»"})
             continue

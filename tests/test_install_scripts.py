@@ -1029,6 +1029,28 @@ def _report(proc) -> str:
 #  update.sh
 # ---------------------------------------------------------------------------
 @needs_root
+def test_update_equal_file_times_and_sizes(sandbox):
+    """Даты релиза могут быть нормализованы, а номера версий — равной длины."""
+    sandbox.install_old()
+    src = sandbox.sources(NEW, "src_new")
+    for root in (src, sandbox.app_dir):
+        os.utime(os.path.join(root, "mailarchiver", "version.py"), (1700000000, 1700000000))
+    proc = sandbox.run("update.sh", src)
+    assert proc.returncode == 0, _report(proc)
+    assert sandbox.wait_version() == NEW
+
+
+@needs_root
+def test_update_version_mismatch_rolls_back(sandbox):
+    sandbox.install_old()
+    src = sandbox.sources(NEW, "src_new")
+    _write(os.path.join(src, "mailarchiver", "version.py"), MINI["version.py"].replace("@VERSION@", OLD))
+    proc = sandbox.run("update.sh", src)
+    assert proc.returncode != 0 and "ожидалась" in proc.stdout + proc.stderr, _report(proc)
+    assert sandbox.wait_version() == OLD
+
+
+@needs_root
 def test_update_from_archive_with_restricted_permissions(sandbox):
     """Исходники с правами 0700/0600 (архив, собранный с umask 077) не ломают обновление."""
     sandbox.install_old()
@@ -2753,7 +2775,9 @@ def test_update_checks_owners_of_the_whole_archive_before_stopping_the_service(s
     scan = out.index("Проверка владельца файлов в каталоге данных (служба пока работает")
     assert scan < out.index("Останавливаю службу"), out
     # обход сообщает о ходе работы и итоге
-    assert "…проверено файлов:" in out[scan:out.index("Останавливаю службу")], out
+    # У маленького дерева счётчик find может остаться в буфере до завершения обхода.
+    progress = out[scan:out.index("Останавливаю службу")]
+    assert "…проверено файлов:" in progress or "…проверка идёт" in progress, out
     assert re.search(r"Владелец возвращён службе у файлов: 3 из \d+ ", out), out
     assert os.stat(mail).st_uid == uid and os.stat(folder).st_uid == uid
     assert os.stat(os.path.dirname(folder)).st_uid == uid
