@@ -98,7 +98,9 @@ def session(acc, settings):
 def backup(archive, client):
     names = client.inventory()
     items = {name: archive.put(client.get(name), active=active) for name, active in names.items()}
-    require(names == client.inventory(), "Список сценариев изменился во время копирования.")
+    require(names == client.inventory()
+            and all(client.get(name) == archive.read(item) for name, item in items.items()),
+            "Список или содержимое сценариев изменились во время копирования.")
     return items, {}
 
 
@@ -118,10 +120,14 @@ def restore(archive, client, items, apply, activate):
     written, activated = 0, False
     if apply:
         for name in missing:
-            client.create(name, archive.read(items[name]))
+            raw = archive.read(items[name])
+            client.create(name, raw)
+            require(client.get(name) == raw, "Не удалось подтвердить созданный сценарий.")
             written += 1
         if activate and active and not conflicts and not existing.get(active):
-            require(client.get(active) == archive.read(items[active]))
+            require(client.inventory() == {**existing, **dict.fromkeys(missing, False)}
+                    and all(client.get(name) == archive.read(item) for name, item in items.items()),
+                    "Сценарии изменились перед активацией. Проверьте правила на сервере.")
             client.activate(active)
             require(client.inventory().get(active), "Не удалось подтвердить активацию сценария.")
             activated = True

@@ -30,6 +30,8 @@ server:                  # задаётся ТОЛЬКО здесь; после 
 security:
   auth_enabled: true
   dual_control: false        # для согласования нужны два разных администратора
+  require_export_context: false # обязательные цель и получатель при выгрузке писем
+  download_alert: 0          # предупредить один раз при достижении порога за минуту
   downloads_per_minute: 0    # 0 отключает ограничение, иначе от 1 до 100000
   session_ttl_hours: 12
   session_idle_minutes: 60
@@ -63,6 +65,8 @@ storage:
   encryption_key_file: ""   # абсолютный путь, напр. "/etc/mailarchiver/storage.key"
 
 backup:
+  background_slots: 0       # до 16 одновременных фоновых задач, 0 без отдельного лимита
+  adaptive_slots: false     # учитывать нагрузку процессора при выдаче фоновых задач
   max_concurrent_jobs: 2     # 1–16; с одним ящиком одновременно работает одно задание
   fetch_batch_size: 200
   connect_timeout_s: 30
@@ -159,6 +163,8 @@ history:
   native: []                # например ["1:graph", "2:caldav", "2:acl"]
   compression: gzip         # gzip или zstd, только новые объекты
   verify_after: true
+  assurance_after: false    # проверять UID и локальные SHA-256 после полных копий IMAP
+  loss_percent: 10          # при такой доле исчезнувших UID блокировать очистку до разбора
   trial_after: false        # восстановление каждой версии во временный ящик со сверкой SHA-256
   heal_live: false          # разрешить исправление файлов рабочего архива перед копированием
   rpo_hours: 24
@@ -205,6 +211,8 @@ search:                      # поиск по письмам (docs/ru/15-search
   attachment_max_kb: 10240   # вложения крупнее не разбираются
   attachment_text_kb: 64     # текста вложений одного письма в индексе, КБ
   attachment_time_s: 10      # предел времени на разбор одного вложения, секунд
+  defer_attachments: false  # прочитать вложения и сканы отдельным заданием после текста письма
+  distributed_vectors: false # отдельные процессы построения поискового индекса PostgreSQL
   semantic: false            # локальный индекс и ссылки на письма, см. docs/ru/15-search.md
   ocr: false                 # распознавать сканы и картинки (нужны tesseract-ocr, tesseract-ocr-rus, poppler-utils)
   ocr_lang: "rus+eng"

@@ -715,6 +715,9 @@ async function exportModal(a){
       <div class="form-row"><label>Дата по ${H('date_to')}</label><input id="e-dt" type="date"></div>
     </div>
     <div class="form-row"><label>Только папки (через запятую, пусто = все) ${H('folders')}</label><input id="e-folders" type="text" placeholder="INBOX, Отправленные"></div>
+    <div class="grid cols-2"><label>Цель выгрузки<input id="exportGoal" maxlength="250"></label>
+      <label>Получатель выгрузки<input id="exportRecipient" maxlength="180"></label></div>
+    <div class="hint">Для журнала действий. Автоматической отправки нет.</div>
     <div class="hint">Файл будет доступен для скачивания в разделе «Экспорт» после завершения.</div>`;
   const m=modal(`Экспорт: ${a.name}`, body, {wide:true, footer:`<button class="btn ghost" data-c>Отмена</button><button class="btn primary" data-go>Начать экспорт</button>`});
   const g=x=>m.body.querySelector(x);
@@ -733,6 +736,7 @@ async function exportModal(a){
     const body={engine:g('#e-engine').value, format:e?e.fmt:'pst', pst_format:(e&&e.name==='native')?'unicode':g('#e-pst').value,
       date_from:g('#e-df').value||null, date_to:g('#e-dt').value||null,
       folders:g('#e-folders').value.split(',').map(s=>s.trim()).filter(Boolean)};
+    body.purpose=g('#exportGoal').value.trim(); body.recipient=g('#exportRecipient').value.trim();
     if(!body.folders.length) body.folders=null;
     const btn=m.foot.querySelector('[data-go]'); if(btn.disabled) return; btn.disabled=true;
     try{ await api(`/accounts/${a.id}/export`,{method:'POST',body}); toast('Экспорт запущен','Следите за прогрессом в очереди'); m.close(); location.hash='#/jobs'; }catch(e){toastErr(e);}

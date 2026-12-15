@@ -240,6 +240,8 @@ def render_prometheus(svc, *, per_account: bool = True) -> str:
     out.metric("mailarchiver_jobs", "Задания в очереди и выполняющиеся", "gauge",
                [({"status": "queued"}, jobs["queued"]), ({"status": "running"}, jobs["running"])])
     out.metric("mailarchiver_jobs_failed_24h", "Заданий с ошибкой за сутки", "gauge", [({}, jobs["failed_24h"])])
+    out.metric("mailarchiver_assurance_blocked", "Ящиков с блокировкой очистки после сверки", "gauge",
+               [({}, svc.db.scalar("SELECT COUNT(*) FROM assurance_gate"))])
     out.metric("mailarchiver_disk_free_bytes", "Свободно на диске с письмами, байт", "gauge",
                [({}, data["disk"]["free"])])
     out.metric("mailarchiver_disk_total_bytes", "Размер диска с письмами, байт", "gauge",

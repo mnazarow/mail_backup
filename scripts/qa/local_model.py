@@ -100,6 +100,13 @@ def _archive(svc, folder, ocr):
     np.testing.assert_allclose([first["score"], second["score"]], [1, 2**-0.5], atol=1e-6)
     assert semantic.find(svc, "счёт", account_id=b)["items"] == [second]
     assert not semantic.find(svc, "неизвестно")["items"]
+    dense = "x " * 260 + "оплата " + "x " * 120
+    _insert(svc, a, 3, "Граница", dense)
+    assert search.index_pending(svc)["indexed"] == semantic.index(svc) == 1
+    assert insight_text._semantic("счёт", [dense]) == ("onnx", [1.0])
+    for fast in (False, True):
+        hits = semantic.find(svc, "счёт", hybrid=fast)["items"]
+        assert any(hit["subject"] == "Граница" and "оплата" in hit["excerpt"] for hit in hits)
     if ocr:
         _ocr(svc)
     # Замена весов под тем же именем должна сбросить и индекс, и кэш ONNX Runtime.

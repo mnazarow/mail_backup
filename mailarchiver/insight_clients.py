@@ -17,8 +17,11 @@ _SCAN = 300
 _BATCH = 400
 _COMPLAINT = re.compile(r"\b(?:жалоб\w*|претензи\w*|недовол\w*|рекламаци\w*|complain\w*|unhappy)\b", re.I)
 _OFFER = re.compile(r"\b(?:коммерческ\w+\s+предложени\w*|кп|смет[ауые]|quotation|price quote|proposal)\b", re.I)
-FOCUS = {"", "dormant", "unanswered", "repeat_complaint", "offer", "promise", "review", "forgotten"}
+FOCUS = {"", "dormant", "unanswered", "repeat_complaint", "offer", "promise", "review", "forgotten",
+         "risk", "repeat", "lost", "silent", "open_complaint"}
 KIND = {"", "complaint", "offer", "promise", "review", "unanswered"}
+_STATUSES = {"promise": {"pending", "kept", "cancelled", "dismissed"},
+             "complaint": {"pending", "resolved", "dismissed"}}
 
 
 def _address(svc, anchor):
@@ -38,7 +41,7 @@ def _text_allowed(svc):
     return bool(svc.rt("search", "enabled")) and search.bodies_enabled(svc) and search.fts_available(svc.db)
 
 
-def _messages(svc, peers, end, read_text):
+def _messages(svc, peers, end, read_text, *, message_id=None):
     """Дубликаты из копий скрываются, у связанных сообщений сохраняется связь с обращением."""
     marks = ",".join("?" * len(peers))
     field = "substr(t.body,1,6000)" if read_text else "NULL"
@@ -46,8 +49,11 @@ def _messages(svc, peers, end, read_text):
                  f"LEFT JOIN {search.FTS_TABLE} t ON t.rowid=s.message_id ") if read_text else ""
     sql = (
         "SELECT r.id,r.account_id,r.peer,r.mid,r.dir,r.ts,r.root,r.parent,m.subject,m.folder,a.name AS mailbox,"
+        "p.status AS promise_status,p.revision AS promise_rev,z.status AS complaint_status,z.revision AS complaint_rev,"
         f"c.id AS card_id,c.waiting_since,c.state,c.owner,c.closed_at,{field} AS body "
         "FROM reply_msgs r JOIN messages m ON m.id=r.id JOIN accounts a ON a.id=r.account_id "
+        "LEFT JOIN insight_reviews p ON p.message_id=r.id AND p.signal='promise' "
+        "LEFT JOIN insight_reviews z ON z.message_id=r.id AND z.signal='complaint' "
         "LEFT JOIN insight_members im ON im.message_id=r.id LEFT JOIN insight_cards c ON c.id=im.card_id "
         "LEFT JOIN reply_retry f ON f.message_id=r.id " + text_join +
         f"WHERE r.peer IN ({marks}) AND r.kind=? AND r.dir IN (1,2) AND r.ts>0 AND r.ts<? "
@@ -56,6 +62,9 @@ def _messages(svc, peers, end, read_text):
         "AND (im.card_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM reply_msgs rr "
         "JOIN insight_members ii ON ii.message_id=rr.id WHERE rr.mid=r.mid AND rr.peer=r.peer)) ")
     args = (*peers, replies.PERSONAL, end)
+    if message_id is not None:
+        sql += "AND r.id=? "
+        args = (*args, message_id)
     tail = "ORDER BY r.peer DESC,r.ts DESC,r.id DESC LIMIT ?"
     cursor: tuple = ()
     while True:
@@ -93,6 +102,7 @@ def _history(rows, since, now, tz, idle_days, *, details=False, kind="", offset=
             counts["current"] += 1
         elif previous is not None and ts >= previous:
             counts["previous"] += 1
+            counts["previous_incoming"] += incoming
         mailboxes.add(row["mailbox"])
         if details:
             month = datetime.fromtimestamp(ts, tz).strftime("%Y-%m")
@@ -101,14 +111,17 @@ def _history(rows, since, now, tz, idle_days, *, details=False, kind="", offset=
             for token in (row["parent"], row["root"]):
                 if token is not None:
                     later.setdefault(token, ts)
+        # При ручном возврате ожидание начинается с действия оператора, а не с даты письма.
         unanswered = (incoming and row["card_id"] is not None and row["state"] not in insights.CLOSED
-                      and ts == row["waiting_since"])
+                      and row["waiting_since"] is not None and row["card_id"] not in waiting)
         if row["card_id"] is not None:
             cards.add(row["card_id"])
-            if unanswered and row["card_id"] not in waiting:
+            if unanswered:
                 waiting.add(row["card_id"])
                 counts["unanswered"] += 1
-                counts["forgotten"] += int(not row["owner"] and now - ts >= 3 * DAY)
+                age = now - row["waiting_since"]
+                counts["forgotten"] += int(not row["owner"] and age >= 3 * DAY)
+                counts["lost"] += int(age >= 7 * DAY)
         body = insight_text._SIGN.split(search.strip_quotes(row["body"] or ""), 1)[0]
         counts["with_body"] += bool(body)
         value = (row["subject"] or "")[:512] + "\n" + body
@@ -118,8 +131,12 @@ def _history(rows, since, now, tz, idle_days, *, details=False, kind="", offset=
         promises = []
         if insight_text._PROMISE.search(value):
             promises = insight_text._annotate(row, value, now, tz)["promises"]
+        if row["promise_status"] not in (None, "pending"):
+            for p in promises:
+                p["check"] = False
         review = any(v["check"] for v in promises)
         counts["complaints"] += complaint
+        counts["open_complaints"] += int(complaint and row["complaint_status"] in (None, "pending"))
         counts["offers"] += offer
         counts["promises"] += len(promises)
         counts["review"] += sum(bool(v["check"]) for v in promises)
@@ -129,12 +146,21 @@ def _history(rows, since, now, tz, idle_days, *, details=False, kind="", offset=
         counts["matched"] += 1
         if offset < counts["matched"] <= offset + limit:
             item = {k: row[k] for k in ("id", "card_id", "mailbox", "ts", "account_id", "dir", "folder", "subject")}
-            items.append(dict(item, promises=promises, complaint=complaint, offer=offer, unanswered=unanswered))
+            reviews = {k: {"status": row[k+"_status"] or "pending", "revision": row[k+"_rev"] or 0}
+                       for k, present in (("complaint", complaint), ("promise", promises)) if present}
+            items.append(dict(item, promises=promises, complaint=complaint, offer=offer, unanswered=unanswered,
+                              reviews=reviews))
     if last is None:
         return None
+    silent = bool(counts["previous_incoming"] and not counts["current"])
+    risks = [key for key, condition in (("lost", counts["lost"]), ("forgotten", counts["forgotten"]),
+             ("review", counts["review"]), ("repeat_complaint", counts["open_complaints"] >= 2),
+             ("offer", counts["offers"]), ("silent", silent)) if condition]
     return dict(anchor=anchor, peer=peer, last=last, incoming=counts["incoming"], outgoing=counts["outgoing"],
                 current=counts["current"], previous=counts["previous"] if since is not None else None,
                 cards=len(cards), accounts=sorted(mailboxes), unanswered=counts["unanswered"],
+                repeat=len(cards) > 1, lost=counts["lost"], silent=silent, risks=risks,
+                open_complaints=counts["open_complaints"],
                 forgotten=counts["forgotten"], complaints=counts["complaints"], offers=counts["offers"],
                 promises=counts["promises"], review=counts["review"], with_body=counts["with_body"],
                 dormant=bool(counts["incoming"] and now - last >= idle_days * DAY),
@@ -147,8 +173,89 @@ def _complete(svc, now):
     return insights._complete(svc.db, {"pending": 0}, svc.db.scalar("SELECT 1 FROM insight_pending LIMIT 1"), now)
 
 
+def review(svc, message_id, actor, *, signal, status, revision, with_text=False, now=None):
+    """Решение по всем совпадениям одного типа в письме. Цитаты в БД не сохраняем."""
+    if status not in _STATUSES.get(signal, set()) or revision < 0:
+        raise ValidationError("Проверьте тип и результат проверки.")
+    now = int(time.time() if now is None else now)
+    peer = _address(svc, message_id)
+    item = None
+    if _eligible(svc)(peer):
+        rows = _messages(svc, [peer], now+1, with_text and _text_allowed(svc), message_id=message_id)
+        item = _history(rows, None, now, svc.local_tz(), 30, details=True, kind=signal)
+    if not item or not item["matched"]:
+        raise ValidationError("Отметка недоступна. Обновите переписку и проверьте настройки чтения.")
+    with svc.db.transaction() as conn:
+        if revision:
+            cursor = conn.execute("UPDATE insight_reviews SET status=?,revision=revision+1,at_ts=?,actor=? "
+                                  "WHERE message_id=? AND signal=? AND revision=?",
+                                  (status, now, actor, message_id, signal, revision))
+        else:
+            cursor = conn.execute("INSERT INTO insight_reviews(message_id,signal,status,revision,at_ts,actor) "
+                                  "VALUES(?,?,?,1,?,?) ON CONFLICT(message_id,signal) DO NOTHING",
+                                  (message_id, signal, status, now, actor))
+        if cursor.rowcount != 1:
+            raise ValidationError("Отметку уже изменили. Обновите переписку.")
+    svc.db.add_audit(actor, "insight_review", f"#{message_id} {signal} {status}")
+    return {"status": status, "revision": revision + 1}
+
+
+def _matches(data, focus):
+    return not focus or bool({
+        "dormant": data["dormant"], "repeat_complaint": data["complaints"] >= 2,
+        "offer": data["offers"], "promise": data["promises"], "review": data["review"],
+        "unanswered": data["unanswered"], "forgotten": data["forgotten"], "lost": data["lost"],
+        "repeat": data["repeat"], "risk": data["risks"], "open_complaint": data["open_complaints"],
+        "silent": data["silent"]}[focus])
+
+
+def _domain_sql(db):
+    if db.is_pg:
+        return "split_part(r.peer,'@',2)"
+    return "substr(r.peer,instr(r.peer,'@')+1)"
+
+
+def _companies(svc, where, args, since, now, limit, focus, idle_days, read):
+    """Ограничиваем страницу доменами. Один крупный домен читаем порциями по индексу адресов."""
+    accept, tz = _eligible(svc), svc.local_tz()
+    expr = _domain_sql(svc.db)
+    source = " FROM reply_msgs r WHERE " + " AND ".join(where)
+    limit = min(limit, 20)
+    domains = svc.db.query(f"SELECT {expr} AS domain, MAX(r.id) AS anchor" + source +
+                           f" GROUP BY {expr} ORDER BY domain DESC LIMIT ?", (*args, limit+1))
+    selected = [r[0] for r in domains[:limit]]
+    groups: defaultdict[str, Counter] = defaultdict(Counter)
+    columns = ("incoming", "outgoing", "current", "previous", "cards", "unanswered", "forgotten", "lost",
+               "complaints", "open_complaints", "offers", "promises", "review", "repeat", "silent", "dormant")
+    last_peer = ""
+    while selected:
+        marks = ",".join("?" * len(selected))
+        candidates = svc.db.query("SELECT DISTINCT r.peer" + source +
+                                  f" AND {expr} IN ({marks}) AND r.peer>? ORDER BY r.peer LIMIT ?",
+                                  (*args, *selected, last_peer, _SCAN))
+        peers = [r[0] for r in candidates if accept(r[0])]
+        if peers:
+            rows = _messages(svc, peers, now+1, read)
+            for peer, hist in groupby(rows, key=lambda r: r["peer"]):
+                data = _history(hist, since, now, tz, idle_days)
+                if not data or not _matches(data, focus):
+                    continue
+                g = groups[peer.rsplit("@", 1)[-1]]
+                g["contacts"] += 1
+                g["last"] = max(g["last"], data["last"])
+                g["risk"] += bool(data["risks"])
+                for col in columns:
+                    g[col] += data[col] or 0
+        if len(candidates) < _SCAN:
+            break
+        last_peer = candidates[-1][0]
+    return {"items": [{"domain": d, **groups[d]} for d in selected if d in groups],
+            "next": domains[limit-1][1] if len(domains) > limit else None,
+            "with_text": read, "as_of": now, "complete": _complete(svc, now)}
+
+
 def clients(svc, *, since=None, now=None, account_id=None, department="", query="", focus="", after=None,
-            idle_days=30, with_text=False, limit=50):
+            idle_days=30, with_text=False, limit=50, by_domain=False, domain=""):
     """Фильтры находят клиента. Отсутствие ответа проверяется во всех ящиках, включая коллег."""
     if focus not in FOCUS or not 1 <= idle_days <= 3650 or not 1 <= limit <= 100:
         raise ValidationError("Проверьте отбор клиентов.")
@@ -157,8 +264,14 @@ def clients(svc, *, since=None, now=None, account_id=None, department="", query=
     where = ["r.kind=?", "r.dir IN (1,2)", "r.ts>0", "r.ts<=?", "r.peer<>''"]
     args = [replies.PERSONAL, now]
     if after:
-        where.append("r.peer<?")
-        args.append(_address(svc, after))
+        anchor = _address(svc, after)
+        where.append((_domain_sql(svc.db) if by_domain else "r.peer") + "<?")
+        args.append(anchor.rsplit("@", 1)[-1] if by_domain else anchor)
+    if by_domain:
+        where.append("r.peer LIKE '%@_%'")
+    if domain:
+        where.append(_domain_sql(svc.db) + "=?")
+        args.append(domain.strip().lower())
     if query.strip():
         where.append("r.peer LIKE ? ESCAPE '!'")
         q = query.strip().lower().replace("!", "!!").replace("%", "!%").replace("_", "!_")
@@ -170,9 +283,11 @@ def clients(svc, *, since=None, now=None, account_id=None, department="", query=
         where.append("r.account_id IN (SELECT a.id FROM accounts a LEFT JOIN employees e ON e.id=a.employee_id "
                      "WHERE COALESCE(NULLIF(TRIM(e.department),''),'Без отдела')=?)")
         args.append(department)
+    read = with_text and _text_allowed(svc)
+    if by_domain:
+        return _companies(svc, where, args, since, now, limit, focus, idle_days, read)
     candidates = svc.db.query("SELECT r.peer, MAX(r.id) AS anchor FROM reply_msgs r WHERE " +
                               " AND ".join(where) + " GROUP BY r.peer ORDER BY r.peer DESC LIMIT ?", (*args, _SCAN+1))
-    read = with_text and _text_allowed(svc)
     visible = [r for r in candidates[:_SCAN] if accept(r["peer"])]
     items, cursor = [], None
     if visible:
@@ -181,9 +296,7 @@ def clients(svc, *, since=None, now=None, account_id=None, department="", query=
             data = _history(group, since, now, tz, idle_days)
             if not data:
                 continue
-            if focus and not {"dormant": data["dormant"], "repeat_complaint": data["complaints"] >= 2,
-                              "offer": data["offers"], "promise": data["promises"], "review": data["review"],
-                              "unanswered": data["unanswered"], "forgotten": data["forgotten"]}[focus]:
+            if not _matches(data, focus):
                 continue
             items.append(data)
             if len(items) >= limit and data["peer"] != candidates[-1]["peer"]:

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -50,6 +51,33 @@ SINGLETON_JOB_TYPES = (JobType.SYNC_EMPLOYEES, JobType.CHECK_LOGINS, JobType.REP
 #: О каких заданиях не слать уведомления (служебные, по кнопке).
 _QUIET_TYPES = (JobType.TEST, JobType.CHECK_LOGINS, JobType.SEARCH_INDEX, JobType.DEDUP_REPORT,
                 JobType.QUARANTINE_CHECK, JobType.FOLDERS_CHECK, JobType.SEARCH_REINDEX, JobType.REPLY_INDEX)
+
+
+_BACKGROUND = frozenset((JobType.SEARCH_INDEX, JobType.SEARCH_ATTACH, JobType.SEARCH_REINDEX,
+                         JobType.DEDUP_REPORT, JobType.REPLY_INDEX, JobType.ANALYZE,
+                         JobType.EXPORT, JobType.CASE_EXPORT, JobType.STORAGE_CONVERT, JobType.VERIFY))
+
+
+def _skip(svc, running, size):
+    """Лимиты выдачи, без остановки работающих заданий. В пуле всегда доступно хотя бы одно место для фона."""
+    kinds = [info["type"] for info in running]
+    skip = set(SINGLETON_JOB_TYPES).intersection(kinds)
+    # Массовый сброс и повторное чтение одних и тех же вложений несовместимы.
+    readers = {JobType.SEARCH_REINDEX, JobType.SEARCH_INDEX, JobType.SEARCH_ATTACH}
+    if readers.intersection(kinds):
+        skip.update(readers)
+    limit = min(size, int(svc.cfg.get("backup", "background_slots", 0)) or size)
+    if svc.cfg.get("backup", "adaptive_slots", False):
+        limit = min(limit, max(1, size-1))
+        try:
+            load = os.getloadavg()[0] / (os.cpu_count() or 1)
+        except (AttributeError, OSError):
+            load = 0
+        if load >= 0.85:
+            limit = max(1, limit // 2)
+    if sum(kind in _BACKGROUND for kind in kinds) >= max(1, limit):
+        skip.update(_BACKGROUND)
+    return sorted(skip)
 
 
 class QueueManager:
@@ -248,12 +276,12 @@ class QueueManager:
                             busy = sorted({info["account_id"] for info in self._running.values()
                                            if info.get("account_id") is not None
                                            and info.get("type") in LOCAL_JOB_TYPES} | set(self._held))
-                            running_types = {info.get("type") for info in self._running.values()}
+                            skipped = _skip(self.services, self._running.values(), self._pool_size)
                         if free <= 0:
                             break
                         job = self.db.claim_next_job_filtered(
                             "worker", busy_accounts=busy, local_types=LOCAL_JOB_TYPES,
-                            skip_types=[t for t in SINGLETON_JOB_TYPES if t in running_types])
+                            skip_types=skipped)
                         if job is None:
                             break
                         self._submit(job)

@@ -35,7 +35,7 @@ dependencies = [
 [project.optional-dependencies]
 insights = ["onnxruntime>=1.18,<2", "numpy>=1.26,<3", "tokenizers>=0.20,<1"]
 pst = ["Aspose.Email-for-Python-via-NET>=24.0"]
-test = ["pytest>=8", "pytest-xdist>=3.5", "httpx>=0.28", "httpx2>=2.16; python_version >= '3.11'"]
+test = ["pyzipper>=0.3.6,<1", "pytest>=8", "pytest-xdist>=3.5", "httpx>=0.28", "httpx2>=2.16; python_version >= '3.11'"]
 
 [project.scripts]
 mailarchiver = "mailarchiver.__main__:main"

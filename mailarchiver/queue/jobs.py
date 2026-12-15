@@ -26,6 +26,7 @@ from ..models import AuthType, JobStatus, JobType
 from ..analytics import invalidate_mail_analytics_cache
 from ..util import human_size, safe_filename
 from ..version import __version__
+from .. import assurance
 from . import retention
 
 log = get_logger("jobs")
@@ -87,6 +88,8 @@ def purge_retention_days(svc, acc) -> Tuple[int, list]:
     не должно остаться только на сервере.
     """
     from .. import cases as cases_mod
+    if assurance.blocked(svc, acc.id):
+        return 0, []
     whole, rows = cases_mod.purge_protection(svc, acc.id)
     if whole:
         return 0, []
@@ -230,6 +233,7 @@ def _rebuild_missing(ctx: JobContext, acc) -> int:
     if lost:
         from .. import cases
         with ctx.db.transaction() as conn:
+            assurance.require_safe(ctx.services, acc.id, conn)
             fresh = ctx.db.get_account(acc.id)
             whole, scopes = cases.purge_protection(ctx.services, acc.id)
             if not fresh or fresh.on_hold() or whole or scopes:
@@ -508,6 +512,8 @@ def _backup_account(ctx: JobContext, acc, *, rebuild: str = "",
     label = {"missing": " (докачка потерянных писем)", "full": " (полностью заново)"}.get(rebuild, "")
     emit("INFO", f"Старт резервного копирования ящика «{acc.name}»{label}. "
                  f"MailArchiver {__version__}.")
+    if rebuild == "full":
+        assurance.require_safe(svc, acc.id)
     if rebuild == "full" and acc.on_hold():
         # Архив под удержанием (увольнение, проверка): стереть его ради копии
         # «с нуля» значило бы потерять письма, которых уже нет на сервере.
@@ -653,7 +659,21 @@ def _backup_account(ctx: JobContext, acc, *, rebuild: str = "",
     keep_runs = int(svc.rt("retention", "keep_last_runs") or 30)
     if keep_runs:
         ctx.db.purge_old_runs(acc.id, keep_runs)
-    return {"final_status": res.status_label, "summary": summary, "complete": res.complete,
+    status = res.status_label
+    if (res.complete and status == JobStatus.SUCCESS and acc.auth_type != AuthType.AXIGEN_FTP
+            and svc.cfg.get("history", "assurance_after")):
+        try:
+            check = assurance.run(svc, acc.id, cancelled=ctx.is_cancelled)
+            summary += " " + check["summary"]
+            if check["blocked"]:
+                status = JobStatus.PARTIAL
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            status = JobStatus.PARTIAL
+            summary += f" Сверка не завершена ({type(exc).__name__})."
+            emit("WARNING", summary)
+    return {"final_status": status, "summary": summary, "complete": res.complete,
             "messages_skipped": res.messages_skipped, "folders_read": res.folders_read,
             "messages_new": res.messages_new, "bytes_new": res.bytes_new, "errors": res.errors,
             "skipped_folders": res.skipped_folders,
@@ -2607,6 +2627,9 @@ def handle_cleanup(ctx: JobContext) -> Dict:
                        if j["account_id"] == acc_id and j["id"] != ctx.job_id and j["status"] == JobStatus.RUNNING]
             if running:
                 skip(name, "по ящику выполняется задание")
+                continue
+            if acc is not None and assurance.blocked(ctx.services, acc_id):
+                skip(name, assurance.HELD)
                 continue
             if what == "purge":
                 if acc is None:

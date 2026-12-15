@@ -14,6 +14,7 @@ from __future__ import annotations
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .. import assurance
 from ..errors import DiskSpaceError, JobCancelled, MailArchiverError, ValidationError
 from ..logging_setup import get_logger
 from ..models import Account, AuthType, JobStatus
@@ -357,6 +358,8 @@ def archive_keeps_everything(svc, acc: Account) -> Tuple[bool, str]:
     fresh = svc.db.get_account(acc.id)
     if fresh is None:
         return False, "ящик архива больше не найден"
+    if assurance.blocked(svc, acc.id):
+        return False, assurance.HELD
     acc = fresh
     if acc.hold_until == HOLD_FOREVER and acc.hold_reason != "case":
         return True, ""
@@ -486,6 +489,8 @@ def _do_delete(ctx, open_cli, acc, row, email, options, who, emit, before_remove
     from .common import RECEIVE_SERVICES
     svc = ctx.services
     allow_loss = bool(options.get("allow_loss"))
+    if assurance.blocked(svc, acc.id):
+        return "skip", assurance.HELD
     by_us = bool(row.get("blocked_at"))
     with open_cli(f"Проверка перед удалением {email}") as cli:
         current = actions.get_services(cli, email)
@@ -541,6 +546,9 @@ def _do_delete(ctx, open_cli, acc, row, email, options, who, emit, before_remove
                 keeps, why = archive_keeps_everything(svc, acc)
                 if not keeps:
                     return "skip", f"{why} — учётная запись не удалена"
+            # Даже явное разрешение неполной FTP-копии не снимает блокировку сверки.
+            if assurance.blocked(svc, acc.id):
+                return "skip", assurance.HELD
             actions.remove_account(cli, email)
         deleted = True
     finally:

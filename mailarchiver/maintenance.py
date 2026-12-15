@@ -148,6 +148,12 @@ def run_maintenance(svc) -> Dict[str, int]:
     now = datetime.now(timezone.utc)
     out: Dict[str, int] = {}
     try:
+        from .assurance import disk_rate
+        usage = shutil.disk_usage(svc.cfg.mail_root)
+        disk_rate(svc, {"free": usage.free, "total": usage.total})
+    except Exception:  # Не останавливаем остальные операции обслуживания при недоступном томе.
+        log.exception("Не удалось записать замер свободного места")
+    try:
         db.ensure_message_totals()            # первое заполнение счётчиков могло не удаться при запуске
     except Exception:  # noqa: BLE001
         log.exception("Не удалось завести счётчики писем по папкам")

@@ -6,7 +6,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import reports, recovery
+from .. import assurance, reports, recovery
 from ..errors import ValidationError
 from ..replica import history, runner
 from .auth import require_admin
@@ -31,6 +31,7 @@ class Filters(Input):
     mask: bool = False
     watermark: str = Field("", max_length=80)
     period_end: bool = False
+    formula: str = Field("", max_length=256)
 
 
 class Subscription(Input):
@@ -142,8 +143,25 @@ def restore(request: Request, aid: int, data: Confirmation, user=Depends(require
     return {"job_id": jid}
 
 
+@router.get("/recovery/{aid}/checks")
+def checks(request: Request, aid: int, before: Optional[int] = None):
+    return assurance.history(svc_dep(request), _bounded_id(aid), _bounded_id(before) if before is not None else None)
+
+
+class Release(Input):
+    check: int = Field(gt=0, le=_MAX)
+    confirm: Literal[True]
+
+
+@router.post("/recovery/{aid}/release")
+def release(request: Request, aid: int, data: Release, user=Depends(require_admin)):
+    assurance.release(svc_dep(request), _bounded_id(aid), data.check, user)
+    return {"ok": True}
+
+
 class Action(Input):
-    operation: Literal["capture", "verify", "heal", "trial", "native"]
+    operation: Literal["capture", "verify", "heal", "trial", "native", "assurance"]
+    strong: bool = False
     point: str = Field("", max_length=128)
     store: str = Field("", max_length=64)
     provider: str = Field("", max_length=20)
@@ -155,7 +173,15 @@ class Action(Input):
 def run(request: Request, aid: int, data: Action, user=Depends(require_admin)):
     svc = svc_dep(request)
     acc = svc.require_account(_bounded_id(aid))
-    if data.operation == "native":
+    params: dict
+    if data.operation == "assurance":
+        from ..native.reconcile import _source
+        from ..models import AuthType
+        if not acc.enabled or acc.auth_type == AuthType.AXIGEN_FTP:
+            raise ValidationError("Нужен включённый ящик IMAP.")
+        _source(svc, acc)
+        params = {"strong": data.strong}
+    elif data.operation == "native":
         if data.provider not in recovery.PROVIDERS or not acc.enabled:
             raise ValidationError("Проверьте источник и включите ящик.")
         params = {"provider": data.provider, "full": data.full}

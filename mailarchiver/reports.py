@@ -113,6 +113,8 @@ def pdf(report: dict) -> bytes:
                     content.append(cell("Состояние на " + _stamp(cutoff) + " UTC"))
                 if not report.get("complete", False):
                     content.extend([Spacer(1, 5), cell("Индекс неполный. Результаты могут измениться.", True)])
+                if report.get("estimated_staff"):
+                    content.append(cell("Для части писем использовано самое раннее известное назначение."))
                 content.append(Spacer(1, 14))
                 table = [[cell(report["columns"][0]["title"], header=True)]
                          + [cell(c["title"], header=True, numeric=True) for c in chunk]]
@@ -175,7 +177,7 @@ def create(svc, data, author):
         raise ValidationError("Укажите название отчёта без переносов строк.")
     filters = {k: v for k, v in data["filters"].items() if v is not None}
     if set(filters) - {"department", "account_id", "group_by", "metrics", "state", "owner", "priority",
-                       "mask", "watermark", "period_end"}:
+                       "mask", "watermark", "period_end", "formula"}:
         raise ValidationError("Недопустимые параметры отчёта.")
     if filters.get("account_id"):
         svc.require_account(int(filters["account_id"]))

@@ -232,6 +232,9 @@ def update_account(request: Request, account_id: int, body: AccountBody, user: d
     acc = _account_from_body(body, account_id, before)
     _validate_account(acc)
     _validate_server_auth(svc, acc)
+    if before and before.retention_days != acc.retention_days:
+        control.approval(svc, user, "retention_set", accounts=[account_id],
+                         options={"days": acc.retention_days, "before": before.retention_days, "edit": body.model_dump()})
     # Каждый секрет обновляется независимо: пустое поле НЕ затирает сохранённый секрет.
     svc.db.update_account(
         acc,
@@ -317,6 +320,8 @@ def delete_account(request: Request, account_id: int, user: dict = Depends(auth_
         # каждом письме, а файлы оставались бы сиротами.
         raise ValidationError("По ящику выполняется задание — дождитесь его окончания или отмените.",
                               hint="Ящик может копироваться в проходе «все ящики по очереди».")
+    from .. import assurance
+    assurance.require_safe(svc, account_id)
     control.approval(svc, user, "delete", accounts=[account_id])
     svc.db.delete_account(account_id)
     svc.db.add_audit(user["username"], "account_delete", acc.name)
@@ -350,6 +355,9 @@ def set_hold(request: Request, account_id: int, body: HoldBody, user: dict = Dep
         until = day.isoformat()
     else:
         until = ""
+    if acc.on_hold() and (not until or until < acc.hold_until):
+        control.approval(svc, user, "hold_shorten", accounts=[account_id],
+                         options={"until": until or "—", "before": acc.hold_until})
     svc.db.set_account_hold(account_id, until, "manual" if until else "")
     if until:
         after_hold_set(svc, account_id)
@@ -380,6 +388,8 @@ def purge_account(request: Request, account_id: int, body: PurgeBody, user: dict
     if not svc.queue.acquire_account(account_id, -account_id):
         raise ValidationError("По ящику выполняется задание — дождитесь его окончания или отмените.")
     try:
+        from .. import assurance
+        assurance.require_safe(svc, account_id)
         control.approval(svc, user, "purge", accounts=[account_id])
         files, size = svc.store.delete_account_files(account_id)
         try:
@@ -590,6 +600,8 @@ def delete_account_quarantine(request: Request, account_id: int, body: Quarantin
     if not safe and not body.force:
         raise ValidationError(f"Прежнюю копию не удаляем: {why}.",
                               hint="Если письма из неё точно не нужны, удалите с подтверждением потери писем.")
+    from .. import assurance
+    assurance.require_safe(svc, account_id)
     control.approval(svc, user, "quarantine_delete", accounts=[account_id], options=body.model_dump())
     # Удаление сотен тысяч файлов — минуты: фоновым заданием, как у группового действия.
     item = {"account_id": account_id, "name": acc.name, "what": "quarantine", "paths": [body.path],
@@ -745,8 +757,10 @@ def start_export(request: Request, account_id: int, body: ExportBody, user: dict
     params.pop("outlook_target", None)        # параметр ни на что не влиял
     if params.get("date_from") or params.get("date_to"):
         svc.day_bounds_utc(params.get("date_from"), params.get("date_to"))   # проверка формата дат
+    context = control.export_context(svc, params)
     control.approval(svc, user, "export", accounts=[account_id], options=params)
     jid = svc.queue.enqueue(JobType.EXPORT, account_id, params, created_by=user["username"])
+    control.export_audit(svc, user["username"], jid, context)
     svc.db.add_audit(user["username"], "export_start", f"account={account_id} engine={params.get('engine')}")
     return {"ok": True, "job_id": jid}
 
@@ -855,6 +869,9 @@ def set_retention(request: Request, account_id: int, body: RetentionBody, user: 
     days = int(body.days)
     if days < -1 or days > 36500:
         raise ValidationError("Срок хранения — от 0 до 36500 дней (0 — хранить всё, −1 — как в общих настройках).")
+    if before.retention_days != days:
+        control.approval(svc, user, "retention_set", accounts=[account_id],
+                         options={"days": days, "before": before.retention_days})
     svc.db.set_account_retention(account_id, days)
     _after_account_retention_change(svc, before, days)
     # Отдельное расписание очистки больше не заводим: ежедневная очистка по

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import secrets
@@ -15,6 +16,11 @@ from ..util import atomic_write_bytes
 EXTENSIONS = {"graph": "eml", "gmail": "eml", "ews": "eml", "caldav": "ics", "carddav": "vcf",
               "sieve": "sieve", "acl": "json"}
 SNAPSHOT = re.compile(r"[0-9]{20}-[a-f0-9]{16}")
+CHECKPOINT_PREFIX = "dr-native-v1:"
+
+
+def checkpoint(box, name, sha):
+    return hmac.digest(box.derive(CHECKPOINT_PREFIX), f"{name}:{sha}".encode(), "sha256").hex()
 
 
 def digest(data: bytes) -> str:
@@ -31,11 +37,13 @@ class Archive:
             raise ValidationError("Укажите источник и номер ящика.")
         self.provider = provider
         self.account = int(account_id)
+        self.db = getattr(svc, "db", None)
         self.root = Path(svc.cfg.data_dir) / "native" / str(self.account) / provider
         label = f"native-v1:{self.account}:{provider}"
         self.data = StorageCipher(svc.secret_box.derive(label + ":objects"))
         self.manifests = StorageCipher(svc.secret_box.derive(label + ":manifests"))
         self.fetched = 0
+        self.layout: list[list[str]] = []
         self.cancelled = cancelled
 
     def check_cancel(self):
@@ -100,8 +108,16 @@ class Archive:
             raise StorageError("Проверьте системное время. Предыдущий снимок новее текущего.")
         doc = {"version": 1, "account": self.account, "provider": self.provider, "snapshot": name,
                "source": source, "state": state, "items": items}
+        if self.layout:
+            doc["layout"] = self.layout
         self.check_cancel()
-        atomic_write_bytes(str(self.root / (name + ".snapshot")), self.manifests.encrypt(encode(doc)))
+        data = self.manifests.encrypt(encode(doc))
+        atomic_write_bytes(str(self.root / (name + ".snapshot")), data)
+        if self.db is not None:
+            # Независимая от каталога отметка. Пропажа даже целого источника
+            # должна быть видна при первой последующей аварийной копии.
+            point = f"{self.account}:{self.provider}:{name}"
+            self.db.set_meta(CHECKPOINT_PREFIX + point, checkpoint(self.db.secret, point, digest(data)))
         return {**self.summary(doc), "fetched": self.fetched}
 
     @staticmethod
@@ -123,5 +139,8 @@ class Archive:
                 exported.append(dict(item, file=name, key=key))
         if to is not None:
             # Не выгружать токены синхронизации. Имена сервера остаются только в JSON.
-            atomic_write_bytes(str(dest / "manifest.json"), encode({**self.summary(doc), "files": exported}))
+            manifest = {**self.summary(doc), "files": exported}
+            if "layout" in doc:
+                manifest["layout"] = doc["layout"]
+            atomic_write_bytes(str(dest / "manifest.json"), encode(manifest))
         return self.summary(doc)

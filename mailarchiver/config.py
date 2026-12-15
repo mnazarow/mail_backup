@@ -53,6 +53,8 @@ DEFAULTS: Dict[str, Any] = {
     },
     "security": {
         "dual_control": False,         # два администратора для выгрузки и опасных групповых действий
+        "require_export_context": False,  # цель и получатель в заявке, без пересылки
+        "download_alert": 0,            # предупредить независимо от блокировки
         "downloads_per_minute": 0,     # за 60 секунд для одного владельца, 0 без ограничения
         "auth_enabled": True,          # требовать вход в веб-интерфейс
         "session_ttl_hours": 12,       # срок жизни сессии
@@ -93,6 +95,8 @@ DEFAULTS: Dict[str, Any] = {
         "encryption_key_file": "",    # путь к ключу; пусто — <каталог данных>/storage.key
     },
     "backup": {
+        "background_slots": 0,        # параллельность тяжёлых фоновых задач, 0 без отдельного лимита
+        "adaptive_slots": False,       # ограничивать фон при высокой средней нагрузке CPU
         "max_concurrent_jobs": 2,      # сколько заданий выполняется одновременно
         "per_account_concurrency": 1,  # параллельных подключений к одному ящику
         "fetch_batch_size": 200,       # сколько писем запрашивать за раз (UID FETCH)
@@ -159,6 +163,8 @@ DEFAULTS: Dict[str, Any] = {
         "webhook_secret": "",          # подпись HMAC-SHA256 в заголовке X-MailArchiver-Signature
     },
     "search": {
+        "defer_attachments": False,     # чтение вложений и OCR отдельным заданием
+        "distributed_vectors": False,  # обработка поисковых векторов отдельными процессами PostgreSQL
         "semantic": False,             # отдельный локальный индекс с цитатами из разрешённых полей
         "enabled": True,               # индексировать письма для поиска (раздел «Почта» → поиск)
         "index_bodies": True,          # искать и по тексту писем (иначе — тема, адреса, вложения)
@@ -373,6 +379,7 @@ DEFAULTS: Dict[str, Any] = {
     "history": {
         "s3_lock_days": 0, "s3_lock_mode": "GOVERNANCE",
         "roots": [], "cron": "", "compression": "gzip", "heal_live": False, "verify_after": True,
+        "assurance_after": False, "loss_percent": 10,
         "rpo_hours": 24, "rto_minutes": 60, "native": [], "trial_after": False, "cold_cron": "",
     },
     "replica": {
@@ -454,6 +461,7 @@ VALUE_RANGES: Dict[str, tuple] = {
     "server.port": (1, 65535),
     "server.workers": (1, 64),
     # security
+    "security.download_alert": (0, 100000),
     "security.downloads_per_minute": (0, 100000),
     "security.session_ttl_hours": (1, 8760),
     "security.session_idle_minutes": (1, 10080),
@@ -464,6 +472,7 @@ VALUE_RANGES: Dict[str, tuple] = {
     # storage
     "storage.min_free_space_mb": (0, 10_000_000),
     # backup
+    "backup.background_slots": (0, 16),
     "backup.max_concurrent_jobs": (1, 16),
     "backup.per_account_concurrency": (1, 16),
     "backup.fetch_batch_size": (1, 10000),
@@ -522,6 +531,7 @@ VALUE_RANGES: Dict[str, tuple] = {
     "webmail.rules_interval_min": (0, 1440),
     "replica.db_snapshot_keep": (0, 365),
     "settings_backup.keep": (1, 365),
+    "history.loss_percent": (1, 100),
     "history.rpo_hours": (1, 8760),
     "history.s3_lock_days": (0, 3650),
     "history.rto_minutes": (1, 525600),
@@ -638,6 +648,8 @@ VALUE_CHOICES: Dict[str, tuple] = {
 #: интерфейс недоступным после перезапуска, а исправить это из него же нельзя.
 FILE_ONLY_SETTINGS = frozenset({
     *("history." + key for key in DEFAULTS["history"]),
+    "backup.background_slots", "backup.adaptive_slots", "search.distributed_vectors", "search.defer_attachments",
+    "security.require_export_context", "security.download_alert",
     "search.semantic", "security.dual_control", "security.downloads_per_minute",
     "replies.holidays", "replies.extra_workdays",
     "server.host", "server.port", "server.workers", "logging.to_stdout",
@@ -1215,6 +1227,8 @@ class Config:
         self._check_file_values()
         from .cronutil import crontab_trigger
         from pathlib import Path
+        if self.get("search", "distributed_vectors") and (not self.db_url or not self.get("search", "semantic")):
+            raise ConfigError("Для search.distributed_vectors нужны PostgreSQL и search.semantic.")
         history = self.section("history")
         for key in ("cron", "cold_cron"):
             if history.get(key):

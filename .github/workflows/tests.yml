@@ -52,6 +52,11 @@ jobs:
           mailarchiver/replica/history_restore.py mailarchiver/replica/history_gfs.py
           mailarchiver/control.py mailarchiver/web/control_api.py mailarchiver/disaster.py
           mailarchiver/semantic.py mailarchiver/insight_clients.py mailarchiver/insight_workload.py
+          mailarchiver/assurance.py mailarchiver/discovery.py mailarchiver/index_pool.py
+          mailarchiver/coordination.py mailarchiver/coordinator.py mailarchiver/audit_worm.py
+          mailarchiver/kms_wrap.py mailarchiver/insight_kpi.py mailarchiver/insight_staff.py
+          mailarchiver/disaster_drill.py mailarchiver/disaster_native.py mailarchiver/volume_move.py
+          scripts/qa/endurance.py
       - name: Проверка документов и локализации
         run: |
           python -m pytest -q tests/test_docs_generated.py tests/test_i18n.py
@@ -60,6 +65,7 @@ jobs:
         run: |
           python scripts/qa/archive_load.py --rows 100000
           python scripts/qa/history_restore.py --rows 500 --disk-full
+          python scripts/qa/endurance.py --profile smoke --run
       - name: Проверка интерфейса администратора
         run: |
           python -m playwright install --with-deps chromium firefox webkit
@@ -93,7 +99,7 @@ jobs:
           pip install -r requirements.txt
           pip install --no-deps -e .
           # httpx2 — клиент тестов Starlette 1.x (с httpx — предупреждение); на Python 3.10 его нет
-          pip install "pytest>=8" "httpx>=0.28" "httpx2>=2.16; python_version >= '3.11'"
+          pip install "pytest>=8" "pyzipper>=0.3.6,<1" "httpx>=0.28" "httpx2>=2.16; python_version >= '3.11'"
           pip check
       - name: Тесты
         if: matrix.python != '3.12' && matrix.python != '3.14'
@@ -132,7 +138,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install --no-deps -e .
-          pip install "pytest>=8" "pytest-xdist>=3.5" "httpx>=0.28" "httpx2>=2.16"
+          pip install "pytest>=8" "pyzipper>=0.3.6,<1" "pytest-xdist>=3.5" "httpx>=0.28" "httpx2>=2.16"
           sudo apt-get install -y postgresql-client
       - name: Тесты
         env:

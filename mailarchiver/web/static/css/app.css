@@ -825,6 +825,10 @@ table.tbl select[data-role]:focus { outline: none; border-color: var(--primary);
 .ix-lane h3 { min-height:2.4em; line-height:1.2; overflow-wrap:anywhere; font-size:.92rem; }
 .ix-lane button { font:inherit; font-size:.9rem; }
 .ix-lane button:hover { box-shadow:0 0 0 2px var(--primary); }
+#sem-form { display:flex; flex-wrap:wrap; align-items:center; }
+#sem-form .sem-options { flex:1 0 100%; gap:8px 24px; margin:0; }
+#sem-form .sem-options label { cursor:pointer; margin:0; max-width:100%; }
+#sem-form .sem-options input[type=checkbox] { flex:none; width:auto; margin:0; }
 #sem-form select { flex:1 1 12rem; }
 #sem-form input[type=search] { flex:3 1 18rem; }
 #sem-list { display:grid; gap:12px; grid-template-columns:minmax(0,1fr); overflow-wrap:anywhere; }

@@ -13,6 +13,8 @@ from . import cold, history
 
 def _eligible(svc, aid, conn):
     """Под блокировкой ящика повторно исключить ручные и судебные удержания."""
+    from .. import assurance
+    assurance.require_safe(svc, aid, conn)
     identity = history._source(svc, aid, conn)
     history._stable(svc, aid)
     until = conn.execute("SELECT hold_until FROM accounts WHERE id=?", (aid,)).fetchone()[0]

@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import islice
 from typing import Any
 
+from . import insight_kpi, insight_staff
 from . import replies as rp
 from .errors import ValidationError
 
@@ -29,7 +30,7 @@ FILTERS = {"backlog", "unassigned", "repeat", "answered_open", "escalated", "ove
            "day1", "day3", "day7", "flag", "fcr", "forwarded", "reopened"}
 DAY = 86400
 BATCH = 150
-RULES_VERSION = 2
+RULES_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS insight_pending (link INTEGER PRIMARY KEY);
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS insight_cards (
     initial_sla INTEGER, first_closed INTEGER, first_cycle_out INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_insight_date ON insight_cards(active,opened);
+CREATE INDEX IF NOT EXISTS idx_insight_closed ON insight_cards(active,state,closed_at,id);
 CREATE INDEX IF NOT EXISTS idx_insight_wait ON insight_cards(active,waiting_since);
 CREATE TABLE IF NOT EXISTS insight_members (
     message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
@@ -64,6 +66,11 @@ CREATE TABLE IF NOT EXISTS insight_events (
     at_ts INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_insight_events ON insight_events(card_id,id);
+CREATE TABLE IF NOT EXISTS insight_reviews (
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    signal TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL,
+    at_ts INTEGER NOT NULL, actor TEXT NOT NULL, PRIMARY KEY(message_id,signal)
+);
 CREATE TABLE IF NOT EXISTS insight_briefs (
     day_key TEXT PRIMARY KEY, created INTEGER NOT NULL, totals TEXT NOT NULL
 );
@@ -72,8 +79,10 @@ CREATE TABLE IF NOT EXISTS insight_briefs (
 
 def ensure_schema(conn):
     conn.executescript(_SCHEMA)
+    insight_staff.ensure_schema(conn)
     fields = {r[1] for r in conn.execute("PRAGMA table_info(insight_cards)").fetchall()}
     for name, decl in (("initial_sla", "INTEGER"), ("first_closed", "INTEGER"),
+                       ("estimated_department", "INTEGER NOT NULL DEFAULT 1"),
                        ("first_cycle_out", "INTEGER NOT NULL DEFAULT 0")):
         if name not in fields:
             conn.execute(f"ALTER TABLE insight_cards ADD COLUMN {name} {decl}")
@@ -207,8 +216,9 @@ def _timeline(group, events, initial_sla):
             close_interval(e["at_ts"])
             if change["state"] == "resolved" and data["first_closed"] is None:
                 data["first_closed"] = e["at_ts"]
-        if change.get("state") == "reopened" and data["waiting_since"] is None:
-            data["waiting_since"] = e["at_ts"]
+        restoring = data["state"] == "excluded" and change.get("state") in ("new", "working", "forwarded")
+        if (change.get("state") == "reopened" or restoring) and data["waiting_since"] is None:
+            data.update(waiting_since=e["at_ts"], due_at=None, escalated=None)
         for k in ("owner", "priority", "sla_seconds", "state", "reopens", "transfers", "closed_at",
                   "due_at", "escalated"):
             if k in change:
@@ -257,7 +267,9 @@ def _sync_group(conn, group, old, departments, opts, calendar, now):
     if old is None:
         card_id = first["id"]
         initial = int(opts["sla_hours"] * 3600)
-        values = dict(id=card_id, account_id=first["account_id"], department=departments[first["account_id"]],
+        opening = departments.at(first["account_id"], first["ts"])
+        values = dict(id=card_id, account_id=first["account_id"], department=opening[0] if opening else "Без отдела",
+                      estimated_department=int(departments.predates_history(first["account_id"], first["ts"])),
                       updated=now, initial_sla=initial, business=int(opts["sla_business"]), calendar=calendar,
                       **_timeline(group, (), initial))
         conn.execute(f"INSERT INTO insight_cards({','.join(values)}) VALUES({','.join('?' * len(values))})",
@@ -404,8 +416,9 @@ def refresh(svc, *, now=None, max_seconds=12):
             conn.execute("INSERT INTO insight_pending(link) SELECT DISTINCT mid FROM reply_msgs WHERE 1=1 "
                          "ON CONFLICT(link) DO NOTHING")
             conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('insights_scope',?)", (scope,))
-    departments = {r[0]: (r[1] or "").strip() or "Без отдела" for r in svc.db.query(
-        "SELECT a.id,e.department FROM accounts a LEFT JOIN employees e ON e.id=a.employee_id")}
+    with svc.db.transaction() as conn:
+        insight_staff.record(conn)
+    departments = insight_staff.Directory(svc.db)
     if svc.db.scalar("SELECT 1 FROM insight_future WHERE ready_at<=? LIMIT 1", (now,)):
         with svc.db.transaction() as conn:
             conn.execute("INSERT INTO insight_pending(link) SELECT DISTINCT link FROM insight_future WHERE ready_at<=? "
@@ -454,7 +467,8 @@ def edit(svc, card_id, actor, changes, *, revision, now=None):
                     updates.update(state="reopened", reopens=row["reopens"] + 1)
             elif state == "reopened":
                 raise ValidationError("Повторно открыть можно только решённое обращение.")
-            if state == "waiting" and row["waiting_since"] is not None:
+            if state == "waiting" and (row["waiting_since"] is not None or
+                                       (row["state"] == "excluded" and not row["first_reply"])):
                 raise ValidationError("В архиве нет ответа на последнее письмо клиента.")
         if state == "forwarded" and not updates.get("owner", row["owner"]):
             raise ValidationError("Укажите получателя передачи.")
@@ -607,7 +621,7 @@ def detail(svc, card_id, now=None):
 
 GROUPS = {"department": "Отдел", "owner": "Ответственный", "mailbox": "Ящик", "state": "Статус",
           "responder": "Сотрудник первого ответа", "reply_department": "Отдел первого ответа",
-          "peer": "Клиент",
+          "peer": "Клиент", "domain": "Домен клиента",
           "priority": "Приоритет", "day": "День", "month": "Месяц"}
 METRICS = {
     "total": "Обращения", "incoming": "Входящие", "outgoing": "Ответы", "backlog": "Открытые",
@@ -673,13 +687,15 @@ class _Aggregate:
 
 
 def report(svc, *, since, until, account_id=None, department="", group_by="department", metrics=None,
-           state="", owner="", priority="", now=None, as_of=None, period_end=False, mask=False, watermark=""):
+           state="", owner="", priority="", now=None, as_of=None, period_end=False, mask=False, watermark="",
+           formula=""):
     """Показатели по дате открытия. Срез возможен на общую дату либо на конец каждого периода."""
     if since is None or until <= since or until - since > 3660 * DAY:
         raise ValidationError("Для отчёта выберите период до десяти лет.")
     metrics = list(dict.fromkeys(metrics or DEFAULT_METRICS))
     if group_by not in GROUPS or not set(metrics).issubset(METRICS):
         raise ValidationError("Неверная группировка или метрика отчёта.")
+    custom = insight_kpi.compile_formula(formula, METRICS)
     now = int(time.time() if now is None else now)
     if (as_of is not None and (period_end or as_of > now or as_of < 1)) or (period_end and until <= 0):
         raise ValidationError("Проверьте дату среза. Можно выбрать один режим расчёта до текущего момента.")
@@ -694,23 +710,32 @@ def report(svc, *, since, until, account_id=None, department="", group_by="depar
         datetime.fromtimestamp(previous_since, timezone.utc)
     except (OverflowError, ValueError, OSError):
         raise ValidationError("Предыдущий период за пределами календаря.") from None
-    staff = {}
-    if group_by in ("responder", "reply_department"):
-        for r in svc.db.query("SELECT a.id,a.name,e.id AS employee,e.full_name,e.department "
-                              "FROM accounts a LEFT JOIN employees e ON e.id=a.employee_id"):
-            name = (f"{r['full_name']} · #{r['employee']}" if r['employee'] else f"{r['name']} · ящик #{r['id']}")
-            staff[r["id"]] = name if group_by == "responder" else (r["department"] or "Без отдела")
+    staff = insight_staff.Directory(svc.db) if group_by in ("responder", "reply_department") else None
     mask_key = svc.db.secret.derive("insights-groups-v1") if mask else None
 
+    def result(group):
+        data = group.result()
+        if custom:
+            data["kpi"] = custom(data)
+        return data
+
+    estimated_department = False
+
     def calculate(start, end, cutoff):
+        nonlocal estimated_department
         groups: defaultdict[str, _Aggregate] = defaultdict(_Aggregate)
         overall = _Aggregate()
         for c in _rows(svc, since=start, until=end, account_id=account_id, department=department, owner=owner,
                        state=state, priority=priority, now=cutoff, historical=period_end or as_of is not None):
+            if (department or group_by == "department") and c["estimated_department"]:
+                estimated_department = True
             if group_by in ("day", "month"):
                 key = datetime.fromtimestamp(c["opened"], tz).strftime("%Y-%m" if group_by == "month" else "%Y-%m-%d")
-            elif group_by in ("responder", "reply_department"):
-                key = staff.get(c["answered_by"], "Без первого ответа")
+            elif group_by == "domain":
+                key = c["peer"].rsplit("@", 1)[-1] if "@" in c["peer"] else "Без домена"
+            elif staff is not None:
+                assignment = staff.at(c["answered_by"], c["first_reply"])
+                key = assignment[int(group_by == "responder")] if assignment else "Без первого ответа"
             else:
                 key = c[group_by] or "Без ответственного"
                 if group_by in ("state", "priority"):
@@ -719,7 +744,7 @@ def report(svc, *, since, until, account_id=None, department="", group_by="depar
                 key = "Группа " + hmac.new(mask_key, (group_by + "\x00" + key).encode(), "sha256").hexdigest()[:12]
             groups[key].add(c)
             overall.add(c)
-        return [{"group": name, **group.result()} for name, group in sorted(groups.items())], overall.result()
+        return [{"group": name, **result(group)} for name, group in sorted(groups.items())], result(overall)
 
     selected_at = min(now, until - 1) if period_end else (as_of or now)
     previous_at = min(now, since - 1) if period_end else (as_of or now)
@@ -730,11 +755,14 @@ def report(svc, *, since, until, account_id=None, department="", group_by="depar
     if mask:
         coverage.pop("by_account", None)
     return {"columns": [{"key": "group", "title": GROUPS[group_by]}] +
-                       [{"key": k, "title": METRICS[k]} for k in metrics],
+                       [{"key": k, "title": METRICS[k]} for k in metrics] +
+                       ([{"key": "kpi", "title": "KPI · " + formula.strip()}] if custom else []),
+            "formula": formula.strip(),
             "rows": rows, "summary": summary, "previous_rows": previous_rows, "previous": previous,
             "since": since, "until": until, "as_of": selected_at, "previous_as_of": previous_at,
             "previous_since": previous_since, "previous_until": since, "period_end": period_end, "generated_at": now,
             "mask": bool(mask), "watermark": watermark, "coverage": coverage,
+            "estimated_staff": bool(estimated_department or (staff and staff.estimated)),
             "complete": _complete(svc.db, coverage, svc.db.scalar("SELECT 1 FROM insight_pending LIMIT 1"), now)}
 
 
@@ -786,6 +814,9 @@ def excel(result):
         info.append([k, datetime.fromtimestamp(result[k], timezone.utc).isoformat()])
     info.append(["Полные данные", result["complete"]])
     info.append(["Маскировка", bool(result.get("mask"))])
+    info.append(["Оценка по первому известному назначению", bool(result.get("estimated_staff"))])
+    if result.get("formula"):
+        info.append(["KPI", result["formula"]])
     if result.get("watermark"):
         mark = result["watermark"]
         for ws in wb.worksheets:

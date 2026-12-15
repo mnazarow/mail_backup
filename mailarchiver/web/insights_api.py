@@ -40,6 +40,16 @@ class LocalAnalysis(BaseModel):
     limit: int = Field(default=50, ge=1, le=300)
 
 
+class Similar(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    days: int = Field(default=0, ge=0, le=3660)
+    account_id: Optional[int] = Field(default=None, ge=1, le=_MAX_ID)
+    department: str = Field(default="", max_length=256)
+    with_text: bool = False
+    require_reply: bool = False
+    limit: int = Field(default=5, ge=1, le=20)
+
+
 class Clients(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str = Field(default="", max_length=256)
@@ -50,7 +60,17 @@ class Clients(BaseModel):
     idle_days: int = Field(default=30, ge=1, le=3650)
     focus: str = Field(default="", max_length=24)
     with_text: bool = False
+    by_domain: bool = False
+    domain: str = Field(default="", max_length=256)
     limit: int = Field(default=50, ge=1, le=100)
+
+
+class Review(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    signal: str = Field(max_length=16)
+    status: str = Field(max_length=16)
+    revision: int = Field(ge=0, lt=_MAX_ID)
+    with_text: bool = False
 
 
 def _svc(request):
@@ -70,7 +90,8 @@ def _period(svc, days, first, last):
 def meta(request: Request, user: dict = Depends(auth.require_admin)):
     svc = _svc(request)
     depts = [r[0] for r in svc.db.query(
-        "SELECT DISTINCT department FROM insight_cards WHERE active=1 ORDER BY department")]
+        "SELECT department FROM insight_cards WHERE active=1 "
+        "UNION SELECT department FROM insight_staff_history ORDER BY department")]
     owners = [r[0] for r in svc.db.query(
         "SELECT DISTINCT owner FROM insight_cards WHERE active=1 AND owner<>'' ORDER BY owner LIMIT 300")]
     return {"states": insights.STATES, "priorities": insights.PRIORITIES, "departments": depts,
@@ -114,6 +135,16 @@ def clients(request: Request, body: Clients, user: dict = Depends(auth.require_a
     return data
 
 
+@router.post("/cards/{card_id}/similar")
+def similar(request: Request, card_id: int, body: Similar, user: dict = Depends(auth.require_admin)):
+    svc = _svc(request)
+    since, until = _period(svc, body.days, "", "")
+    data = insight_text.similar(svc, card_id=_bounded_id(card_id), since=since, until=until,
+                                **body.model_dump(exclude={"days"}))
+    svc.db.add_audit(user["username"], "insight_similar", f"#{card_id} {data['method']} {data['examined']}")
+    return data
+
+
 @router.get("/clients/{anchor}")
 def profile(request: Request, anchor: int, days: int = 30, idle_days: int = Query(30, ge=1, le=3650),
             with_text: bool = False, kind: str = "", offset: int = Query(0, ge=0, le=100000000),
@@ -135,6 +166,11 @@ def workload(request: Request, days: int = 30, date_from: str = "", date_to: str
     start, end = _period(svc, days, date_from, date_to)
     return insight_workload.workload(svc, since=start, until=end, account_id=account_id,
                                      department=department, min_open=min_open, overdue_pct=overdue_pct)
+
+
+@router.patch("/reviews/{message_id}")
+def review(request: Request, message_id: int, body: Review, user: dict = Depends(auth.require_admin)):
+    return insight_clients.review(_svc(request), _bounded_id(message_id), user["username"], **body.model_dump())
 
 
 @router.patch("/cards/{card_id}")
@@ -161,7 +197,8 @@ def report(request: Request, days: int = 30, date_from: str = "", date_to: str =
            account_id: Optional[int] = Query(None, ge=1, le=_MAX_ID), department: str = "", state: str = "",
            owner: str = "", priority: str = "", group_by: str = "department", metrics: str = "",
            format: str = "json", mask: bool = False, watermark: str = Query("", max_length=80),
-           as_of: str = "", period_end: bool = False, user: dict = Depends(auth.require_admin)):
+           as_of: str = "", period_end: bool = False, formula: str = Query("", max_length=256),
+           user: dict = Depends(auth.require_admin)):
     svc = _svc(request)
     since, until = _period(svc, days, date_from, date_to)
     if since is None:
@@ -174,7 +211,7 @@ def report(request: Request, days: int = 30, date_from: str = "", date_to: str =
     result = insights.report(svc, since=since, until=until, account_id=account_id, department=department,
                              group_by=group_by, metrics=[k.strip() for k in metrics.split(",") if k.strip()],
                              owner=owner, priority=priority, state=state, mask=mask, watermark=watermark,
-                             as_of=cutoff, period_end=period_end)
+                             as_of=cutoff, period_end=period_end, formula=formula)
     if format == "json":
         return result
     if format == "pdf":

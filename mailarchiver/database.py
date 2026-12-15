@@ -310,7 +310,7 @@ class Database:
         return row[0] if row is not None else None
 
     # -- схема ---------------------------------------------------------------
-    def init_schema(self) -> None:
+    def init_schema(self, *, partition_terms=False) -> None:
         conn = self.connect()
         with self._write_lock:
             try:
@@ -331,7 +331,7 @@ class Database:
             # в сборке SQLite поиск работает по теме и отправителю.
             from .search import ensure_schema as _ensure_search_schema
             try:
-                self.fts_available = _ensure_search_schema(conn)
+                self.fts_available = _ensure_search_schema(conn, partition_terms=partition_terms)
                 conn.commit()
             except BaseException:
                 self._safe_rollback(conn)
@@ -356,6 +356,8 @@ class Database:
             from .replies import ensure_schema as _ensure_replies
             _ensure_replies(conn)
             from . import control, insights, reports
+            from . import assurance
+            assurance.ensure_schema(conn)
             control.ensure_schema(conn)
             insights.ensure_schema(conn)
             reports.ensure_schema(conn)
@@ -1514,7 +1516,11 @@ class Database:
         sets.append("updated_at=?")
         params.append(utcnow_iso())
         params.append(employee_id)
-        self.execute(f"UPDATE employees SET {', '.join(sets)} WHERE id=?", tuple(params))
+        from .insight_staff import record
+        with self.transaction() as conn:
+            conn.execute(f"UPDATE employees SET {', '.join(sets)} WHERE id=?", tuple(params))
+            if "department" in fields or "full_name" in fields:
+                record(conn, employee_id=employee_id)
 
     def get_employee(self, employee_id: int) -> Optional[sqlite3.Row]:
         return self.query_one(f"{_EMPLOYEE_SELECT} WHERE e.id=?", (employee_id,))
@@ -1595,7 +1601,12 @@ class Database:
     def delete_employee(self, employee_id: int) -> None:
         """Удалить карточку сотрудника. Почтовый ящик и локальные копии писем
         при этом НЕ трогаются — они живут своей жизнью (см. delete_account)."""
-        self.execute("DELETE FROM employees WHERE id=?", (employee_id,))
+        from .insight_staff import record
+        with self.transaction() as conn:
+            ids = [r[0] for r in conn.execute("SELECT id FROM accounts WHERE employee_id=?", (employee_id,))]
+            conn.execute("DELETE FROM employees WHERE id=?", (employee_id,))
+            for aid in ids:
+                record(conn, account_id=aid)
 
     def set_employee_account(self, employee_id: int, account_id: Optional[int]) -> None:
         """Совместимость с прежним кодом: ``account_id`` — добавить сотруднику ящик,
@@ -1650,6 +1661,8 @@ class Database:
         previous = row["employee_id"]
         with self.transaction() as conn:
             conn.execute("UPDATE accounts SET employee_id=? WHERE id=?", (employee_id, account_id))
+            from .insight_staff import record
+            record(conn, account_id=account_id)
             if previous is None or int(previous) != int(employee_id):
                 conn.execute("DELETE FROM sessions WHERE role='mailbox' AND account_id=?", (int(account_id),))
             known = conn.execute("SELECT known_logins FROM employees WHERE id=?", (employee_id,)).fetchone()
@@ -1666,7 +1679,10 @@ class Database:
     def unlink_employee_account(self, account_id: int) -> None:
         """Ящик больше не числится за сотрудником (сам ящик и его архив остаются). Уведомления на устройства,
         включённые входом паролем этого ящика, выключаются (1.25.0)."""
-        self.execute("UPDATE accounts SET employee_id=NULL WHERE id=?", (account_id,))
+        from .insight_staff import record
+        with self.transaction() as conn:
+            conn.execute("UPDATE accounts SET employee_id=NULL WHERE id=?", (account_id,))
+            record(conn, account_id=account_id)
         from .webpush import forget_logins
         forget_logins(self, [int(account_id)], reason="ящик отвязан от сотрудника")
 
@@ -2282,24 +2298,7 @@ class Database:
 
     def claim_next_job(self, worker_id: str) -> Optional[sqlite3.Row]:
         """Атомарно взять следующее задание из очереди (по приоритету и времени)."""
-        with self._write_lock:
-            conn = self.connect()
-            try:
-                row = conn.execute(
-                    """SELECT * FROM jobs WHERE status=? ORDER BY priority ASC, id ASC LIMIT 1""",
-                    (models.JobStatus.QUEUED,),
-                ).fetchone()
-                if row is None:
-                    return None
-                conn.execute(
-                    "UPDATE jobs SET status=?, started_at=?, worker_id=?, attempts=attempts+1 WHERE id=?",
-                    (models.JobStatus.RUNNING, utcnow_iso(), worker_id, row["id"]),
-                )
-                conn.commit()
-                return conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
-            except BaseException:
-                self._safe_rollback(conn)
-                raise
+        return self.claim_next_job_filtered(worker_id)
 
     def claim_next_job_filtered(self, worker_id: str, skip_accounts=(), *, busy_accounts=(),
                                 local_types=(), skip_types=()) -> Optional[sqlite3.Row]:
@@ -2332,22 +2331,19 @@ class Database:
             conds.append(f"type NOT IN ({','.join('?' * len(skip_types))})")
             params += skip_types
         sql = f"SELECT * FROM jobs WHERE {' AND '.join(conds)} ORDER BY priority ASC, id ASC LIMIT 1"
-        with self._write_lock:
-            conn = self.connect()
-            try:
-                row = conn.execute(sql, tuple(params)).fetchone()
-                if row is None:
-                    return None
-                conn.execute(
-                    "UPDATE jobs SET status=?, started_at=?, worker_id=?, attempts=attempts+1, run_after=NULL "
-                    "WHERE id=?",
-                    (models.JobStatus.RUNNING, utcnow_iso(), worker_id, row["id"]),
-                )
-                conn.commit()
-                return conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
-            except BaseException:
-                self._safe_rollback(conn)
-                raise
+        # Блокировка общей БД охватывает выбор и запись, включая запросы других процессов.
+        with self.transaction() as conn:
+            row = conn.execute(sql, tuple(params)).fetchone()
+            if row is None:
+                return None
+            changed = conn.execute(
+                "UPDATE jobs SET status=?, started_at=?, worker_id=?, attempts=attempts+1, run_after=NULL "
+                "WHERE id=? AND status=?",
+                (models.JobStatus.RUNNING, utcnow_iso(), worker_id, row["id"], models.JobStatus.QUEUED),
+            )
+            if changed.rowcount != 1:
+                return None
+            return conn.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
 
     def get_job(self, job_id: int) -> Optional[sqlite3.Row]:
         return self.query_one("SELECT * FROM jobs WHERE id=?", (job_id,))

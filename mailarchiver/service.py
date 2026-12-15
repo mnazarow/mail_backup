@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Dict, Iterator, List, Optional
 
 from .config import Config
+from .coordination import check_service
 from .database import Database
 from .errors import StorageError, ValidationError
 from .imap.client import ConnectOptions
@@ -27,6 +28,7 @@ log = get_logger("service")
 
 class Services:
     def __init__(self, cfg: Config) -> None:
+        check_service(cfg)
         self.cfg = cfg
         self.secret_box = SecretBox(cfg.secret_key())
         self.db = Database(
@@ -64,8 +66,9 @@ class Services:
         консольные команды обычно запускают от root, и созданный ими ключ
         (root:root 0600) служба потом не смогла бы прочитать.
         """
+        check_service(self.cfg)
         self.cfg.ensure_dirs()
-        self.db.init_schema()
+        self.db.init_schema(partition_terms=self.cfg.get("search", "distributed_vectors"))
         # Настройки из раздела «Настройки» (БД) перекрывают config.yaml. Раньше
         # параметры хранилища брались только из файла, и переключатели «Сжимать
         # письма», fsync, «Минимум свободного места», «Проверять после записи»
@@ -189,6 +192,7 @@ class Services:
     def start(self) -> None:
         if self._started:
             return
+        check_service(self.cfg)
         orphans = self.db.reset_orphan_jobs()
         stale_runs = self.db.reset_orphan_runs()
         try:

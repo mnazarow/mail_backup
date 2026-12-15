@@ -144,6 +144,7 @@ def graph(archive, api, account, previous):
         url = owner + "/messages/" + quote(mid, safe="")
         found = api.document(url, params={"$select": "id"}, headers=IMMUTABLE, expect=(200, 404))
         require(found is None, "Письмо переместили при копировании. Повторите снимок.")
+    archive.layout = sorted(folders.values())
     return items, state
 
 
@@ -211,7 +212,10 @@ def _gmail_changes(archive, api, previous):
 
 def gmail(archive, api, previous):
     items, state = _gmail_changes(archive, api, previous)
-    labels = {_id(label): label["name"] for label in api.document("/users/me/labels")["labels"]}
+    listed = api.document("/users/me/labels")["labels"]
+    labels = {_id(label): label["name"] for label in listed}
+    require(len(labels) == len(listed), "Повтор идентификатора метки Gmail.")
+    archive.layout = sorted(label["name"].split("/") for label in listed if label.get("type") == "user")
     for item in items.values():
         item["labels"] = [labels.get(key, key) for key in item["metadata"].get("labelIds", [])]
     return items, state

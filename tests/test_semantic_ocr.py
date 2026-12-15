@@ -227,3 +227,43 @@ def test_revoke_during_search_discards_result(scan, monkeypatch):
     with pytest.raises(ValidationError):
         semantic.find(svc, "zebra")
     assert not svc.db.scalar("SELECT count(*) FROM semantic_vectors")
+
+
+def test_defer_scan_and_schedule_once(scan, monkeypatch):
+    from mailarchiver.models import JobType
+    svc, aid, read = scan
+    svc.cfg.data["search"]["defer_attachments"] = True
+    assert not search.deferred_pending(svc)
+    assert search.index_pending(svc)["indexed"] == 1
+    assert search.deferred_pending(svc)
+    assert semantic.index(svc) == 1
+    assert semantic.find(svc, "переписка")["items"] and not semantic.find(svc, "оплата")["items"]
+    read.assert_not_called()
+    jid = svc.scheduler._search_index_tick()
+    assert svc.db.get_job(jid)["type"] == JobType.SEARCH_ATTACH
+    assert svc.scheduler._search_index_tick() is None
+    with monkeypatch.context() as m:
+        m.setattr(attachtext, "ocr_available", lambda: {"tesseract": False, "pdftoppm": False})
+        assert search.backfill_attachments(svc)["indexed"] == 1
+        assert not search.deferred_pending(svc)
+        assert not search.backfill_attachments(svc)["indexed"]
+    assert search.deferred_pending(svc)
+    assert search.backfill_attachments(svc)["indexed"] == 1
+    read.assert_called_once()
+    assert not search.deferred_pending(svc)
+    assert semantic.index(svc) == 1
+    assert semantic.find(svc, "оплата")["items"]
+
+
+def test_defer_timeout_preserves_text(scan):
+    svc, aid, read = scan
+    svc.cfg.data["search"]["defer_attachments"] = True
+    assert search.index_pending(svc)["indexed"] == 1
+    read.side_effect = TimeoutExpired("tesseract", 1)
+    search.backfill_attachments(svc)
+    assert search.deferred_pending(svc)
+    assert search.index_pending(svc)["indexed"] == 0
+    assert search.deferred_pending(svc)
+    read.side_effect = None
+    search.backfill_attachments(svc)
+    assert not search.deferred_pending(svc)

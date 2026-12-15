@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import monitoring
+from . import assurance, monitoring
 from .database import Database
 from .errors import JobCancelled, MailArchiverError, StorageError, ValidationError
 from .logging_setup import get_logger
@@ -90,7 +90,7 @@ def enqueue(svc, aid, operation, params, actor):
     source = _source(svc, aid)
     kind = JobType.NATIVE if operation == "native" else JobType.HISTORY
     jid = svc.queue.enqueue(kind, target, dict(params, operation=operation, origin=aid, identity=source),
-                            priority=7, created_by=actor)
+                            priority=1 if operation == "restore" else 7, created_by=actor)
     svc.db.add_audit(actor, "history_" + operation, f"#{jid}, {aid} → {target}")
     return jid
 
@@ -215,6 +215,7 @@ def _record_trial(svc, store, aid, result):
     stamp = json.dumps({"test": result, "signature": _trial_signature(svc, store, aid, result)})
     svc.db.set_meta(f"history_proof:{store}:{aid}:{result['point']}", stamp)
     svc.db.set_meta(f"history_trial_{store}_{aid}", stamp)
+    assurance.trial(svc, aid, store, result)
 
 
 def _proof(svc, store, aid, value, source, point=None):
@@ -312,6 +313,9 @@ def run_job(ctx):
         raise ValidationError("Источник ящика изменился. Создайте задание заново.")
     if ctx.is_cancelled():
         raise JobCancelled("Задание отменено.")
+    if op == "assurance":
+        result = assurance.run(svc, aid, strong=args.get("strong", False), cancelled=ctx.is_cancelled)
+        return {**result, "final_status": JobStatus.PARTIAL if result["blocked"] else JobStatus.SUCCESS}
     if op == "native":
         from .native import backup
         if args["provider"] not in PROVIDERS or not svc.require_account(aid).enabled:
@@ -412,8 +416,10 @@ def health(svc):
     evidence = {r['key']: r['value'] for r in svc.db.query(
         "SELECT key,value FROM meta WHERE key LIKE 'history_capture_%' OR key LIKE 'history_trial_%'")}
     protected = 0
+    held = {r[0] for r in svc.db.query("SELECT account_id FROM assurance_gate")}
     for item in accounts:
         aid = item["id"]
+        item["cleanup_blocked"] = aid in held
         item["versions"] = {}
         for key in mapping:
             try:
@@ -423,7 +429,7 @@ def health(svc):
             if (not isinstance(latest, dict) or not latest.get("source") or latest["source"] != sources.get(aid)
                     or not latest.get("index_sha256") or not latest.get("point")):
                 latest = {}
-            test = _proof(svc, key, aid, evidence.get(f"history_trial_{key}_{aid}"), sources.get(aid), latest)
+            test = _proof(svc, key, aid, evidence.get(f"history_trial_{key}_{aid}"), sources.get(aid), latest) if latest else None
             item["versions"][key] = {"last_capture": latest.get("created_at"), "point": latest.get("point"),
                                      "trial": test, "cold": coverage.get((key, aid))}
         last = monitoring._parse_iso(item["complete_at"])
@@ -432,13 +438,15 @@ def health(svc):
         protected += int(item["enabled"] and item["in_time"])
     daily = max(0, monitoring._daily_growth(svc, 28))
     disk = state["disk"]
-    return {"accounts": accounts, "in_time": protected, "enabled": state["accounts"]["enabled"],
+    measured = assurance.disk_rate(svc, disk)
+    growth = daily if measured is None else measured
+    return {"daily_disk": measured, "accounts": accounts, "in_time": protected, "enabled": state["accounts"]["enabled"],
             "messages": state["accounts"]["messages"], "bytes": state["accounts"]["bytes"],
             "rpo_hours": cfg["rpo_hours"], "rto_minutes": cfg["rto_minutes"],
             "encryption": state["encryption"], "last_drill": state["drill"],
             "replica": {k: state['replica'][k] for k in ("enabled", "target", "last_ok", "last_verify")},
             "history": [{"id": k, "path": str(v), "available": _available(svc, v)} for k, v in mapping.items()],
             "cron": cfg["cron"], "disk": disk, "daily_input": round(daily),
-            "forecast": [{"days": d, "input_bytes": round(d*daily), "free_after": round(disk["free"]-d*daily)}
+            "forecast": [{"days": d, "input_bytes": round(d*daily), "free_after": round(disk["free"]-d*growth)}
                          for d in (30, 90, 365)], "pending_cleanup": svc.db.scalar("SELECT COUNT(*) FROM retention_batches"),
             "providers": PROVIDERS}

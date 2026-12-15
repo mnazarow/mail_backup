@@ -4,12 +4,40 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import time
 
 from . import cases
 from .errors import ValidationError
 
-_ROLES = {"analyst", "auditor", "manager", "recovery", "mailbox", "case"}
+_ACCOUNT_ROLES = {"analyst", "recovery", "mailbox", "headers", "redacted", "attachments"}
+_ROLES = _ACCOUNT_ROLES | {"auditor", "manager", "case"}
+
+# По умолчанию скрыто каждое слово, включая неизвестные имена, коды и произвольные реквизиты.
+_WORDS = frozenset("""
+здравствуйте добрый день вечер утро спасибо пожалуйста прошу просим нужно необходимо
+сегодня завтра вчера отправим отправлю пришлите сообщите уточните подтверждаем подтвердите
+оплата оплату оплаты оплатили оплатим счёт счет счета договор договора заказ заказа доставку доставка
+согласование документы акт работы вопрос обращение обращению претензия жалоба ошибка проблема
+заявка заявке ответ ответа срок сроки сроков условия цена стоимость смета предложение
+проверить получили получить ожидаем ждём ждем нет есть готово решено срочно
+мы вы я ваш наш это не до по в от на за к у без с и или для о
+hello thank you thanks please confirm send sent received payment invoice delivery order contract
+quote proposal offer response request complaint problem resolved pending urgent today tomorrow
+we will can need to for by in on is the and or of not
+""".split())
+
+
+def redacted_text(value):
+    """Извлечение частых деловых слов без возврата исходных фрагментов и пунктуации."""
+    result: list[str] = []
+    for match in re.finditer(r"\S+", value[:12000]):
+        word = match.group().strip(".,!?;:()«»\"").casefold()
+        if word in _WORDS:
+            result.append(word)
+        elif not result or result[-1] != "•••":
+            result.append("•••")
+    return " ".join(result)
 
 
 def ensure_schema(conn):
@@ -49,7 +77,7 @@ def _case(svc, cid):
 
 
 def _grant_sign(svc, uid, author, kind, scope, expires):
-    if kind in ("mailbox", "recovery", "analyst"):
+    if kind in _ACCOUNT_ROLES:
         binding = _identity(svc, int(scope))
     elif kind == "case":
         binding = _case(svc, int(scope))
@@ -90,12 +118,17 @@ def grant(svc, actor, uid, kind, scope, hours):
 def require(svc, user, gid, kinds=None):
     row = svc.db.query_one("SELECT * FROM access_grants WHERE id=? AND user_id=? AND expires>?",
                            (gid, user["id"], int(time.time())))
-    if not row or user.get("role") != "limited" or (kinds and row["kind"] not in kinds):
+    if (not row or user.get("role") != "limited" or user.get("via_token") or row["kind"] not in _ROLES
+            or (kinds and row["kind"] not in kinds)):
         raise ValidationError("Разрешение отсутствует или истекло.")
     if not _active_admin(svc.db, row["author"]):
         raise ValidationError("Администратор, выдавший разрешение, недоступен.")
-    signature = _grant_sign(svc, row["user_id"], row["author"], row["kind"], row["scope"], row["expires"])
-    if not hmac.compare_digest(row["signature"], signature):
+    try:
+        signature = _grant_sign(svc, row["user_id"], row["author"], row["kind"], row["scope"], row["expires"])
+        valid = hmac.compare_digest(row["signature"], signature)
+    except (TypeError, ValueError, OverflowError):
+        valid = False
+    if not valid:
         raise ValidationError("Состав доступа изменился. Запросите разрешение заново.")
     return row
 
@@ -114,7 +147,8 @@ def approval(svc, user, action, *, accounts=(), options=None, case_id=None):
     case = _case(svc, case_id) if case_id else None
     label = f"{action} · " + (f"дело №{case_id}" if case_id else f"ящиков {len(ids)} · " + ", ".join(map(str, ids)))
     # В заявке показываем только явно разрешённые параметры, в подпись входят все.
-    allowed = ("format", "engine", "folders", "date_from", "date_to", "limit", "job", "what", "days", "name")
+    allowed = ("format", "engine", "folders", "date_from", "date_to", "limit", "job", "what", "days", "name",
+               "purpose", "recipient", "mode", "policy", "until", "remove")
     visible = (options or {}).get("params", options or {})
     if isinstance(visible, str):
         try:
@@ -174,9 +208,29 @@ def decide(svc, user, digest, allow):
     svc.db.add_audit(user["username"], "approval_allow" if allow else "approval_deny", digest[:12])
 
 
+def export_context(svc, params):
+    values = {}
+    for name, limit in (("purpose", 250), ("recipient", 180)):
+        raw = params.get(name) or ""
+        if not isinstance(raw, str) or len(raw) > limit or not raw.isprintable():
+            if raw:
+                raise ValidationError("Проверьте цель и получателя выгрузки.")
+        if raw.strip():
+            values[name] = raw.strip()
+    if (values or svc.cfg.get("security", "require_export_context")) and len(values) != 2:
+        raise ValidationError("Укажите цель и получателя выгрузки.")
+    return values
+
+
+def export_audit(svc, actor, job_id, values):
+    if values:
+        svc.db.add_audit(actor, "export_context", f"#{job_id} " + json.dumps(values, ensure_ascii=False))
+
+
 def download(svc, user):
     limit = int(svc.cfg.get("security", "downloads_per_minute", 0))
-    if not limit:
+    alert = int(svc.cfg.get("security", "download_alert", 0))
+    if not limit and not alert:
         return
     now = int(time.time())
     principal = f"box:{user['account_id']}" if user["role"] == "mailbox" else f"user:{user['id']}"
@@ -187,7 +241,11 @@ def download(svc, user):
                      "since=CASE WHEN excluded.since>=download_budgets.since+60 THEN excluded.since "
                      "ELSE download_budgets.since END", (principal, now))
         n = conn.execute("SELECT used FROM download_budgets WHERE principal=?", (principal,)).fetchone()[0]
-    if n > limit:
+    if n == alert:
+        svc.db.add_audit(user["username"], "download_alert", f"count={n}")
+        svc.notifier.notify_job_async("download_alert", "partial", "Массовое скачивание из архива",
+                                      f"Запросов за минуту {n}. Участник {principal}. Проверьте журнал действий.")
+    if limit and n > limit:
         if n == limit + 1:
             svc.db.add_audit(user["username"], "mass_download_blocked", f"limit={limit}")
         raise ValidationError("Исчерпан лимит скачиваний. Повторите через минуту.")

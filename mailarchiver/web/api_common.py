@@ -371,6 +371,8 @@ class RetentionBody(BaseModel):
 
 
 class ExportBody(BaseModel):
+    purpose: str = Field("", max_length=250)
+    recipient: str = Field("", max_length=180)
     engine: str = "auto"
     format: str = "pst"
     folders: Optional[List[str]] = None

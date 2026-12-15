@@ -886,6 +886,7 @@ class RefreshAction(ServerAction):
 # ---------------------------------------------------------------------------
 class AxPurgeAction(ServerAction):
     key = "ax_purge"
+    deletes = True
     label = "Удалить старые письма (Axigen)"
     group = "cleanup"
     icon = "🧹"
@@ -928,6 +929,7 @@ class AxPurgeAction(ServerAction):
 
 class AxDeleteAction(ServerAction):
     key = "ax_delete"
+    deletes = True
     label = "Удалить учётную запись"
     group = "cleanup"
     icon = "🗑️"

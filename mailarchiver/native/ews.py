@@ -10,6 +10,7 @@ NS = {"s": "http://schemas.xmlsoap.org/soap/envelope/",
       "m": "http://schemas.microsoft.com/exchange/services/2006/messages",
       "t": "http://schemas.microsoft.com/exchange/services/2006/types"}
 ENDPOINT = "/EWS/Exchange.asmx"
+MAX_PASSES = 4
 
 
 def connection(acc):
@@ -59,22 +60,22 @@ def _find(api, kind, parent):
     require(False, "Слишком много страниц Exchange.")
 
 
-def backup(archive, api, acc, previous):
-    parent = ('<t:DistinguishedFolderId Id="msgfolderroot"><t:Mailbox><t:EmailAddress>'
-              + escape(acc.username) + '</t:EmailAddress></t:Mailbox></t:DistinguishedFolderId>')
-    folders = []
-    for node, fid, _ in _find(api, "Folder", parent):
+def _scan(archive, api, parent, previous):
+    folders = {}
+    for node, fid, key in _find(api, "Folder", parent):
         if node.tag != "{" + NS["t"] + "}Folder":
             continue
         folder_class = node.findtext("t:FolderClass", default="", namespaces=NS)
         if not folder_class or folder_class.lower().startswith("ipf.note"):
-            folders.append((fid, node.findtext("t:DisplayName", default="", namespaces=NS)))
+            owner = node.find("t:ParentFolderId", NS)
+            folders[fid] = (node.findtext("t:DisplayName", default="", namespaces=NS),
+                            owner.get("Id") if owner is not None else None, key)
     require(folders, "Exchange не вернул почтовых папок.")
     items = {}
-    for fid, name in folders:
+    for fid, (name, _, _) in folders.items():
         for _, mid, version in _find(api, "Item", f"<t:FolderId Id={quoteattr(fid)}/>"):
             require(mid not in items)
-            prior = previous["items"].get(mid)
+            prior = previous.get(mid)
             if version and prior and prior["change_key"] == version:
                 items[mid] = dict(prior, folder_id=fid, folder=name)
                 continue
@@ -84,7 +85,23 @@ def backup(archive, api, acc, previous):
                              f"<m:ItemIds><t:ItemId Id={quoteattr(mid)}/></m:ItemIds>")
             node = required(response.find("m:Items/*", NS))
             ident = required(node.find("t:ItemId", NS))
-            require(ident.get("Id") == mid)
+            require(ident.get("Id") == mid and (not version or version == ident.get("ChangeKey")),
+                    "Письмо Exchange изменилось при получении. Повторите снимок.")
             raw = _mime(decode64(node.findtext("t:MimeContent", namespaces=NS)))
             items[mid] = archive.put(raw, folder_id=fid, folder=name, change_key=ident.get("ChangeKey"))
-    return items, {}
+    return folders, items
+
+
+def backup(archive, api, acc, previous):
+    parent = ('<t:DistinguishedFolderId Id="msgfolderroot"><t:Mailbox><t:EmailAddress>'
+              + escape(acc.username) + '</t:EmailAddress></t:Mailbox></t:DistinguishedFolderId>')
+    # Счётчики FindItem могут быть правильны в каждой папке, хотя письмо успели
+    # перенести из ещё не прочитанной папки в уже пройденную. Сравниваем весь
+    # ящик между двумя проходами этого запуска, включая пустые папки.
+    prior_folders, prior = None, previous["items"]
+    for _ in range(MAX_PASSES):
+        folders, items = _scan(archive, api, parent, prior)
+        if folders == prior_folders and items == prior:
+            return items, {}
+        prior_folders, prior = folders, items
+    require(False, "Изменения Exchange не удалось согласовать. Повторите снимок.")

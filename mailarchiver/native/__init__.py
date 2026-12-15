@@ -56,32 +56,36 @@ def backup(svc, account_id, provider, *, full=False, cancelled=None):
 
 
 def restore(svc, account_id, provider, *, snapshot=None, apply=False, activate=False,
-            confirm="", item_id="", retry_uncertain=False):
+            confirm="", item_id="", retry_uncertain=False, structure=False):
     """Сверить с источником. Записывать только отсутствующие объекты и только с apply."""
     if provider in ("gmail", "graph"):
         from .mail_restore import restore_mail
         require(not activate, "Активация применима только к Sieve.")
         return restore_mail(svc, Archive(svc, account_id, provider), snapshot, apply=apply,
-                            confirm=confirm, item_id=item_id, retry_uncertain=retry_uncertain)
+                            confirm=confirm, item_id=item_id, retry_uncertain=retry_uncertain, structure=structure)
     if (provider not in ("caldav", "carddav", "sieve") or (activate and provider != "sieve")
-            or confirm or item_id or retry_uncertain):
+            or confirm or structure or retry_uncertain):
         raise ValidationError("Проверьте источник и параметры восстановления.")
     archive = Archive(svc, account_id, provider)
     doc = archive.load(snapshot)
+    items = doc["items"]
+    if item_id:
+        require(item_id in items, "В снимке нет объекта с указанным идентификатором.")
+        items = {item_id: items[item_id]}
     acc = svc.require_account(archive.account, need_secret=True)
     api, identity = _connect(svc, acc, provider)
     require(doc["source"] == digest(encode(identity)), "Ящик или источник изменился. Восстановление остановлено.")
-    for item in doc["items"].values():
+    for item in items.values():
         archive.read(item)
     if apply:
         svc.db.add_audit("system", "native_restore_start",
                          f"{provider} #{account_id} {doc['snapshot']} activate={activate}")
     if provider == "sieve":
         with sieve.session(acc, api) as client:
-            result = sieve.restore(archive, client, doc["items"], apply, activate)
+            result = sieve.restore(archive, client, items, apply, activate)
     else:
-        result = dav.restore(archive, api, doc["items"], apply)
+        result = dav.restore(archive, api, items, apply)
     if apply:
         svc.db.add_audit("system", "native_restore_done",
                          f"{provider} #{account_id} {doc['snapshot']} {result['written']}")
-    return {**archive.summary(doc), **result, "dry_run": not apply}
+    return {**archive.summary(doc), **result, "selected": len(items), "dry_run": not apply}

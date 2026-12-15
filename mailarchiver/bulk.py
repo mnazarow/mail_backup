@@ -1424,6 +1424,8 @@ class ExportAction(Handler):
         if default not in [name for name, _t in engines]:
             default = engines[0][0] if engines else "eml"
         return (
+            Param("purpose", "Цель выгрузки", "text", ""),
+            Param("recipient", "Получатель выгрузки", "text", ""),
             Param("engine", "Формат / движок", "select", default, options=tuple(engines)),
             Param("pst_format", "Формат PST", "select", "unicode",
                   options=(("unicode", "Unicode — Outlook 2003 и новее"), ("ansi", "ANSI — Outlook 97–2002 (до 2 ГБ)")),
@@ -1480,7 +1482,11 @@ class ExportAction(Handler):
         if d["fmt"] == "pst":
             params["pst_format"] = (ctx.params.get("pst_format") or "unicode") if d["engine"] == "aspose" \
                 else "unicode"
+        from . import control
+        context = control.export_context(ctx.svc, ctx.params)
+        params.update(context)
         job_id = ctx.enqueue(JobType.EXPORT, acc.id, params)
+        control.export_audit(ctx.svc, ctx.username, job_id, context)
         ctx.db.add_audit(ctx.username, "export_start", f"account={acc.id} engine={d['engine']} — групповое действие")
         return "выгрузка в очереди", job_id
 
@@ -1783,6 +1789,9 @@ class DeleteAction(Handler):
             "Ящик, заведённый заново, начнёт архив с чистого листа — старые файлы он не подхватит.")
 
     def check(self, ctx, acc):
+        from . import assurance
+        if assurance.blocked(ctx.svc, acc.id):
+            return assurance.HELD
         if acc.on_hold():
             return f"архив удерживается ({_hold_label(acc.hold_until)}) — ящик не удаляем"
         if ctx.busy(acc.id):
@@ -1794,6 +1803,8 @@ class DeleteAction(Handler):
         return "ящик будет удалён" + (f"; файлы {n} писем ({human_size(ctx.size(acc.id))}) останутся на диске" if n else "")
 
     def apply(self, ctx, acc):
+        from . import assurance
+        assurance.require_safe(ctx.svc, acc.id)
         ctx.db.delete_account(acc.id)
         ctx.db.add_audit(ctx.username, "account_delete", f"{acc.name} — групповое действие")
         return "ящик удалён", None
@@ -1811,6 +1822,9 @@ class PurgeAction(Handler):
     params = (Param("with_quarantine", "Удалить и прежние копии (карантин)", "bool", True),)
 
     def check(self, ctx, acc):
+        from . import assurance
+        if assurance.blocked(ctx.svc, acc.id):
+            return assurance.HELD
         if acc.on_hold():
             return f"архив удерживается ({_hold_label(acc.hold_until)}) — удалить нельзя"
         if ctx.busy(acc.id):

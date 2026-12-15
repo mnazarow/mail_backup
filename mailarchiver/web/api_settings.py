@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 
+from .. import control
 from ..errors import MailArchiverError, ValidationError
 from ..accountops import longer_retention
 from ..models import Account, AuthType, JobType, Security
@@ -115,6 +116,10 @@ def update_settings(request: Request, body: SettingsBody, user: dict = Depends(a
                     hint="Сохранённый пароль не отправляется на новый адрес без подтверждения. Ничего не сохранено.")
     _require_axigen_password(svc, new_values)
 
+    policy = {k: v for k, v in new_values.items() if k.startswith("retention.") or k in
+              {"storage.encrypt", "storage.encryption_key_file", "export.keep_days"}}
+    if policy:
+        control.approval(svc, user, "storage_policy", options={"policy": policy, "changes": new_values})
     saved = save_settings_values(svc, new_values)
     changed, enc_state = saved["changed"], saved["enc_state"]
     shown = [k + ("=***" if k in SECRET_SETTINGS else "") for k in changed]
@@ -209,6 +214,8 @@ def settings_backup_export(request: Request, body: SettingsBackupBody, user: dic
     """Скачать копию настроек: без пароля — без секретов и учётных записей, с паролем — всё (зашифровано)."""
     from .. import settings_backup as sb
     svc = svc_dep(request)
+    if body.password:
+        control.approval(svc, user, "settings_secrets_export", options=body.model_dump())
     data, summary = sb.build(svc, password=body.password or "", sections=body.sections)
     parts = ", ".join(f"{k} {v}" for k, v in summary["counts"].items() if v)
     svc.db.add_audit(user["username"], "settings_backup",
@@ -238,6 +245,10 @@ def settings_backup_restore(request: Request, file: Optional[UploadFile] = File(
     opened = sb.open_backup(data, password=password or "", box=svc.db.secret)
     chosen = [p.strip() for p in str(sections or "").split(",") if p.strip()] or None
     dry = str(dry_run).strip().lower() not in ("false", "0", "no", "")
+    if not dry:
+        import hashlib
+        control.approval(svc, user, "settings_restore", options={"mode": mode, "sections": chosen,
+                                                               "file": hashlib.sha256(data).hexdigest()})
     report = sb.restore(svc, opened, mode=(mode or "add").strip(), sections=chosen, dry_run=dry,
                         actor=user["username"])
     report["file"] = info
@@ -276,7 +287,10 @@ def storage_convert(request: Request, body: StorageConvertBody, user: dict = Dep
                               hint="Сначала выключите «Шифровать письма», затем расшифруйте существующие.")
     busy = {j["account_id"] for j in svc.db.active_jobs() if j["type"] == JobType.STORAGE_CONVERT}
     jobs = []
-    for acc in svc.db.list_accounts():
+    accounts = svc.db.list_accounts()
+    control.approval(svc, user, "storage_convert", accounts=[a.id for a in accounts if a.id not in busy],
+                     options={"mode": mode})
+    for acc in accounts:
         if acc.id in busy:
             continue
         jobs.append(svc.queue.enqueue(JobType.STORAGE_CONVERT, acc.id, {"mode": mode},

@@ -5,11 +5,12 @@ import time
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import cases, control, insights, recovery, search, semantic
+from .. import cases, control, discovery, insights, recovery, search, semantic
 from ..errors import ValidationError
-from ..mailview import summarize_source
+from ..mailview import attachment_from_source, summarize_source
 from ..models import JobType
 from ..replica import history
 from . import auth
@@ -33,7 +34,8 @@ def _svc(request):
 class Grant(BaseModel):
     model_config = ConfigDict(extra="forbid")
     user_id: int = Field(ge=1, le=2**63-1)
-    kind: Literal["manager", "analyst", "case", "mailbox", "auditor", "recovery"]
+    kind: Literal["manager", "analyst", "case", "mailbox", "auditor", "recovery",
+                  "headers", "redacted", "attachments"]
     scope: str = Field("", max_length=250)
     hours: int = Field(24, ge=1, le=2160)
 
@@ -85,9 +87,16 @@ def decision(request: Request, body: Decision, user=Depends(auth.require_admin))
 @router.get("/limited")
 def permissions(request: Request, user=Depends(_limited)):
     svc = _svc(request)
-    return {"grants": [dict(r) for r in svc.db.query("SELECT id,kind,scope,expires FROM access_grants "
-                                                     "WHERE user_id=? AND expires>? ORDER BY id",
-                                                     (user["id"], int(time.time())))]}
+    now = int(time.time())
+    grants = []
+    for r in svc.db.query("SELECT id FROM access_grants WHERE user_id=? AND expires>? ORDER BY id",
+                          (user["id"], now)):
+        try:
+            grant = control.require(svc, user, r["id"])
+        except ValidationError:
+            continue
+        grants.append({key: grant[key] for key in ("id", "kind", "scope", "expires")})
+    return {"grants": grants, "now": now}
 
 
 @router.get("/limited/{gid}")
@@ -99,10 +108,15 @@ def inspect(request: Request, gid: int, offset: int = Query(0, ge=0, le=10000000
     svc.db.add_audit(user["username"], "limited_read", f"#{gid} {kind}")
     if kind == "case":
         return cases.list_messages(svc, int(scope), offset=offset, limit=50)
-    if kind == "mailbox":
-        selected = svc.db.query("SELECT id,subject,folder,internaldate AS date,from_addr AS sender FROM messages "
-                                "WHERE account_id=? ORDER BY id DESC LIMIT 51 OFFSET ?", (int(scope), offset))
-        return {"results": [dict(r) for r in selected[:50]], "more": len(selected) > 50}
+    if kind in ("mailbox", "headers", "redacted", "attachments"):
+        fields = "id,internaldate AS date"
+        if kind in ("mailbox", "headers"):
+            fields += ",subject,folder,from_addr AS sender"
+        condition = " AND has_attach=1" if kind == "attachments" else ""
+        selected = svc.db.query(f"SELECT {fields} FROM messages WHERE account_id=?{condition} "
+                                "ORDER BY id DESC LIMIT 51 OFFSET ?", (int(scope), offset))
+        control.require(svc, user, gid, (kind,))
+        return {"results": [dict(r) for r in selected[:50]], "more": len(selected) > 50, "kind": kind}
     if kind == "auditor":
         rows = svc.db.query("SELECT id,ts,user,action FROM audit ORDER BY id DESC LIMIT 51 OFFSET ?", (offset,))
         return {"audit": [dict(r) for r in rows[:50]], "more": len(rows) > 50}
@@ -131,10 +145,8 @@ def inspect(request: Request, gid: int, offset: int = Query(0, ge=0, le=10000000
     return {"totals": totals}
 
 
-@router.get("/limited/{gid}/messages/{mid}")
-def text(request: Request, gid: int, mid: int, user=Depends(_limited)):
-    svc = _svc(request)
-    grant = control.require(svc, user, _bounded_id(gid), ("mailbox", "case"))
+def _message(svc, user, gid, mid, kinds):
+    grant = control.require(svc, user, _bounded_id(gid), kinds)
     scope = int(grant["scope"])
     mid = _bounded_id(mid)
     if grant["kind"] == "case":
@@ -143,14 +155,66 @@ def text(request: Request, gid: int, mid: int, user=Depends(_limited)):
         if not ids or not cases._select(svc, rule, ids, "m.id", "AND m.id=?", (mid,)):
             raise HTTPException(404, "Письмо не найдено.")
     row = svc.db.get_message(mid)
-    if row is None or (grant["kind"] == "mailbox" and row["account_id"] != scope):
+    if row is None or (grant["kind"] != "case" and row["account_id"] != scope):
         raise HTTPException(404, "Письмо не найдено.")
+    return grant["kind"], row
+
+
+@router.get("/limited/{gid}/messages/{mid}")
+def text(request: Request, gid: int, mid: int, user=Depends(_limited)):
+    svc = _svc(request)
+    kind, row = _message(svc, user, gid, mid, ("mailbox", "case", "redacted", "attachments"))
     control.download(svc, user)
     aid, path = row["account_id"], row["stored_path"]
     data = summarize_source(lambda: svc.store.open_message(aid, path), svc.store.message_size(aid, path))
-    control.require(svc, user, gid, ("mailbox", "case"))
-    svc.db.add_audit(user["username"], "limited_message", f"#{gid} message={mid}")
-    return {"text": data["text"] or search.html_to_text(data["html"] or ""), "subject": row["subject"]}
+    _message(svc, user, gid, mid, (kind,))
+    svc.db.add_audit(user["username"], "limited_message", f"#{gid} {kind} message={mid}")
+    if kind == "attachments":
+        return {"attachments": [{k: item[k] for k in ("index", "filename", "size")} for item in data["attachments"]]}
+    body = data["text"] or search.html_to_text(data["html"] or "")
+    if kind == "redacted":
+        return {"text": control.redacted_text(body)}
+    return {"text": body, "subject": row["subject"]}
+
+
+@router.get("/limited/{gid}/messages/{mid}/attachments/{index}")
+def attachment(request: Request, gid: int, mid: int, index: int, user=Depends(_limited)):
+    from .api_accounts import _attachment_disposition
+
+    svc = _svc(request)
+    _, row = _message(svc, user, gid, mid, ("attachments",))
+    index = _bounded_id(index)
+    control.download(svc, user)
+    aid, path = row["account_id"], row["stored_path"]
+    found = attachment_from_source(lambda: svc.store.open_message(aid, path), svc.store.message_size(aid, path), index)
+    if found is None:
+        raise HTTPException(404, "Вложение не найдено.")
+    name, _, chunks, length = found
+    _message(svc, user, gid, mid, ("attachments",))
+    svc.db.add_audit(user["username"], "limited_attachment", f"#{gid} message={mid} index={index}")
+
+    def stream():
+        checked_at = None
+        try:
+            for chunk in chunks:
+                now = int(time.time())
+                if checked_at != now:
+                    try:
+                        _message(svc, user, gid, mid, ("attachments",))
+                    except (ValidationError, HTTPException):
+                        return
+                    checked_at = now
+                yield chunk
+        finally:
+            if hasattr(chunks, "close"):
+                chunks.close()
+
+    name = str(name or "attachment").replace("/", "_").replace("\\", "_")[:250]
+    headers = {"Content-Disposition": _attachment_disposition(name), "Cache-Control": "private, no-store",
+               "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"}
+    if length is not None:
+        headers["Content-Length"] = str(length)
+    return StreamingResponse(stream(), media_type="application/octet-stream", headers=headers)
 
 
 class Point(BaseModel):
@@ -187,6 +251,22 @@ class Question(BaseModel):
     query: str = Field(min_length=1, max_length=500)
     account_id: Optional[int] = Field(None, ge=1, le=2**63-1)
     after: int = Field(0, ge=0, le=2**63-1)
+    hybrid: bool = False
+
+
+class Rating(BaseModel):
+    query: str = Field(min_length=1, max_length=500)
+    message_id: int = Field(ge=1, le=2**63-1)
+    useful: bool
+
+
+@router.post("/semantic/feedback")
+def rate(request: Request, body: Rating, user=Depends(auth.require_admin)):
+    svc = _svc(request)
+    if not semantic.enabled(svc):
+        raise ValidationError("Включите search.semantic в конфигурации.")
+    discovery.feedback(svc, user["username"], body.query, body.message_id, body.useful, semantic._policy(svc)[0])
+    return {"ok": True}
 
 
 @router.get("/semantic")
@@ -212,4 +292,4 @@ def find(request: Request, body: Question, user=Depends(auth.require_admin)):
     svc = _svc(request)
     if body.after == 0:
         svc.db.add_audit(user["username"], "semantic_search", str(body.account_id or "all"))
-    return semantic.find(svc, body.query, account_id=body.account_id, after=body.after)
+    return semantic.find(svc, body.query, account_id=body.account_id, after=body.after, hybrid=body.hybrid)

@@ -237,7 +237,9 @@ def retry_job(request: Request, job_id: int, user: dict = Depends(auth_mod.requi
                                     "необработанные ящики — с проверкой перед запуском."
                                     if row["type"] == JobType.SERVER_ACTION else
                                     "История операций раздела → «Подробнее» покажет, что уже сделано."))
-    if (row["type"] in (JobType.EXPORT, JobType.CLEANUP, JobType.RETENTION)
+    if row["type"] == JobType.EXPORT:
+        control.export_context(svc, roles.job_params(row))
+    if (row["type"] in (JobType.EXPORT, JobType.CLEANUP, JobType.RETENTION, JobType.STORAGE_CONVERT)
             or row["type"] == JobType.BACKUP and roles.job_params(row).get("rebuild") == "full"):
         ids = [row["account_id"]] if row["account_id"] else []
         control.approval(svc, user, "retry_" + row["type"], accounts=ids,

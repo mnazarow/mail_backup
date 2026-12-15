@@ -29,7 +29,10 @@ def run(area, chrome, screenshots, engine="chromium"):
                                    "logging": {"to_stdout": False}, "server": {"ui_language": "ru"}}))
     os.environ.update(MAILARCHIVER_CONFIG=str(cfg), MAILARCHIVER_DATA=str(area / "data"),
                       MAILARCHIVER_WORKER_PROCESS="0")
-    from mailarchiver import insights, replies, search, semantic
+    from pytest import MonkeyPatch
+    from mailarchiver import assurance, insights, replies, search, semantic
+    from mailarchiver.native import acl
+    from test_imap_folders import FakeIMAP, _patch_connection
     from mailarchiver.replica import history
     from mailarchiver.security import hash_password
     from mailarchiver.web.app import app
@@ -49,7 +52,8 @@ def run(area, chrome, screenshots, engine="chromium"):
             svc = app.state.services
             assert Path(svc.cfg.data_dir) == area / "data" and not svc.db.is_pg
             aid = _acc(svc, "QA")
-            _put(svc, aid, "INBOX", 1, _raw("Тарифы <тест>", mid="qa@example.test"))
+            raw = _raw("Тарифы <тест>", mid="qa@example.test")
+            _put(svc, aid, "INBOX", 1, raw)
             replies.index_pending(svc)
             insights.refresh(svc)
             search.index_pending(svc)
@@ -80,6 +84,24 @@ def run(area, chrome, screenshots, engine="chromium"):
                     page.click("#rc-savings")
                     page.locator("#rc-saved").get_by_text("Совпадающие письма").wait_for()
                     shot("health")
+                    page.click("#rc-assurance")
+                    page.wait_for_selector("#rc-check")
+                    page.locator("#rc-log").get_by_text("Нет недавней сверки").wait_for()
+                    with MonkeyPatch.context() as m:
+                        mailbox = {1: raw}
+                        fake = FakeIMAP([((), "/", "INBOX")], {"INBOX": mailbox}, uidvalidity=100)
+                        m.setattr(acl, "ImapConnection", _patch_connection(m, fake))
+                        assert not assurance.run(svc, aid, strong=True)["blocked"]
+                        mailbox.clear()
+                        assert assurance.run(svc, aid)["blocked"]
+                    page.click("#rc-refresh")
+                    page.wait_for_selector("[data-release]")
+                    shot("assurance")
+                    page.click("[data-release]")
+                    page.click(".modal [data-ok]")
+                    page.locator("#rc-log").get_by_text("Блокировка снята", exact=False).wait_for()
+                    assert not assurance.blocked(svc, aid)
+                    page.click("#rc-home")
                     page.click("[data-versions]")
                     page.fill("#rc-day", "2001-01-01")
                     page.locator("#rc-day").dispatch_event("change")
@@ -118,10 +140,18 @@ def run(area, chrome, screenshots, engine="chromium"):
                     page.locator("[data-card]").first.drag_to(page.locator('[data-lane="working"]'))
                     page.wait_for_selector('[data-lane="working"] [data-card]')
                     page.locator("[data-card]").first.click()
+                    page.click("#ixSimilar >> xpath=../summary")
+                    page.click("#ixSimilar button")
+                    page.wait_for_selector("#ixSimilarResults [data-match-source]")
+                    shot("similar")
                     page.fill("#ixOwner", "Дежурный")
                     page.click("#ixSave")
                     page.wait_for_selector("#ixSave", state="detached")
                     page.click("[data-tab=clients]")
+                    page.wait_for_selector("[data-client]")
+                    page.select_option("#ixClients [name=view]", "domains")
+                    page.click("#ixClients button")
+                    page.click("[data-domain]")
                     page.wait_for_selector("[data-client]")
                     customer = page.locator("[data-client]").first.inner_text()
                     assert "@" in customer
@@ -139,10 +169,23 @@ def run(area, chrome, screenshots, engine="chromium"):
                     page.wait_for_selector("#ixStaff table")
                     shot("workload")
                     page.fill("#ixCapacity [name=min_open]", "1")
+                    prior_table = page.wait_for_selector("#ixStaff table")
                     page.click("#ixCapacity button")
+                    page.wait_for_function("el => !el.isConnected", arg=prior_table)
+                    page.wait_for_selector("#ixStaff table")
                     page.set_viewport_size({"width": 390, "height": 900})
                     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
-                    assert page.locator("#ixStaff table").first.evaluate("el=>el.scrollWidth>el.parentNode.clientWidth")
+                    page.wait_for_function("""() => {
+                        const table = document.querySelector("#ixStaff table");
+                        return table && table.scrollWidth > table.parentNode.clientWidth;
+                    }""")
+                    assert page.locator("#ixStaff table").first.evaluate("""el => {
+                        const wrap = el.parentNode;
+                        wrap.scrollLeft = 60;
+                        const moved = wrap.scrollLeft > 0;
+                        wrap.scrollLeft = 0;
+                        return moved;
+                    }""")
                     shot("workload-small")
                     page.set_viewport_size({"width": 1370, "height": 930})
                     page.click("[data-tab=analysis]")
@@ -174,6 +217,10 @@ def run(area, chrome, screenshots, engine="chromium"):
                     page.click("#ixBuilder button")
                     page.locator("#ixReport").get_by_text("Предыдущий период").wait_for()
                     assert page.locator("#ixReport table").count() == 2
+                    page.click("#ixFormula summary")
+                    page.click("#ixFormula [data-example]")
+                    page.click("#ixBuilder button")
+                    page.wait_for_selector("#ixReport table")
                     page.click("#ixSchedule")
                     page.fill("#ixSend [name=name]", "Проверка отчётов")
                     page.fill("#ixSend [name=recipients]", "admin@example.invalid")
@@ -186,11 +233,21 @@ def run(area, chrome, screenshots, engine="chromium"):
                     page.wait_for_url("**/#/semantic")
                     page.select_option("#sem-account", str(aid))
                     page.fill("#sem-query", "тарифы")
+                    assert page.locator("#sem-fast").bounding_box()["width"] < 30
+                    page.check("#sem-fast")
+                    page.check("#sem-answer")
                     page.click("#sem-start")
                     page.wait_for_selector("#sem-list a")
                     assert "Тарифы <тест>" in page.inner_text("#sem-list")
                     assert page.locator("#sem-list a").first.get_attribute("href").startswith(f"#/mail?open={aid}.")
                     shot("semantic")
+                    page.wait_for_selector("#sem-list blockquote")
+                    page.set_viewport_size({"width": 390, "height": 844})
+                    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+                    shot("semantic-mobile")
+                    page.set_viewport_size({"width": 1370, "height": 930})
+                    page.locator("#sem-list [data-vote]").first.click()
+                    page.locator("#sem-list").get_by_text("Оценка сохранена").wait_for()
                     page.locator("#sem-list a").first.click()
                     page.locator(".rsubj").get_by_text("Тарифы <тест>").wait_for()
                     page.click('[data-view="semantic"]')
@@ -237,7 +294,7 @@ def run(area, chrome, screenshots, engine="chromium"):
                     assert not errors, errors
                     print(f"OK {engine}: setup, versions, dates, cancel, restore, compare, mobile, board, "
                           "customer profile, workload, analysis, masking, historical report, PDF, schedules, "
-                          "semantic search, grant and revoke")
+                          "assurance, domains, similar, KPI formula, semantic quotes, vote, grant and revoke")
                 except Exception:
                     shot("failure")
                     print("Browser errors", errors, "Page:", page.locator("body").inner_text()[-650:])

@@ -233,6 +233,10 @@ def test_insights_do_not_expose_other_accounts(client, role):
     for path in ("meta", "board", "cards/1", "report?format=csv"):
         assert client.get("/api/insights/" + path).status_code == 403
     assert client.patch("/api/insights/cards/1", json={"owner": "x", "revision": 1}).status_code == 403
+    assert client.patch("/api/insights/reviews/1", json={
+        "signal": "promise", "status": "kept", "revision": 0}).status_code == 403
+    assert client.post("/api/insights/clients", json={"by_domain": True, "with_text": True}).status_code == 403
+    assert client.post("/api/insights/cards/1/similar", json={"with_text": True}).status_code == 403
     assert client.post("/api/insights/analysis", json={}).status_code == 403
     assert client.post("/api/insights/refresh").status_code == 403
 

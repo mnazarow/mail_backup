@@ -18,10 +18,11 @@ async function viewRecovery(c, tab='health', initialId=0) {
   };};
   const refresh=(mode,aid)=>viewRecovery(c,mode,aid).catch(toastErr);
   c.innerHTML=`<div class="rc-panel">
-    <div class="btn-row">${btn('home','Здоровье архива',tab==='health'?'primary':'')}${btn('versions','Восстановление на дату',tab==='versions'?'primary':'')}${btn('sources','Другие источники',tab==='sources'?'primary':'')}${btn('refresh','Обновить','ghost')}</div>
+    <div class="btn-row">${btn('home','Здоровье архива',tab==='health'?'primary':'')}${btn('assurance','Гарантия восстановления',tab==='assurance'?'primary':'')}${btn('versions','Восстановление на дату',tab==='versions'?'primary':'')}${btn('sources','Другие источники',tab==='sources'?'primary':'')}${btn('refresh','Обновить','ghost')}</div>
     <div id="rc-page" class="rc-panel"></div></div>`;
   const current=()=>Number(box('account')?.value||initialId||0);
   bind('home',()=>refresh('health',current()));
+  bind('assurance',()=>refresh('assurance',current()));
   bind('versions',()=>refresh('versions',current()));
   bind('sources',()=>refresh('sources',current()));
   bind('refresh',()=>refresh(tab,current()));
@@ -44,13 +45,16 @@ async function viewRecovery(c, tab='health', initialId=0) {
     ${accounts.length?table(['Ящик','Писем','Последняя полная копия','Статус',''],accounts.map(a=>`<tr>
       <td>${uesc(a.name)}<div class="small muted">${uesc(a.username)}</div></td><td>${fmtNum(a.messages)}</td><td>${dates(a.complete_at)}</td>
       <td>${!a.enabled?'<span class="badge queued">Выключен</span>':a.in_time?'<span class="badge success">В срок</span>':'<span class="badge partial">Проверить</span>'}</td>
-      <td><button class="btn sm" data-versions="${Number(a.id)}">Версии</button></td></tr>`)):'<a href="#/accounts">Добавить ящик</a>'}</div>
+      <td>${a.cleanup_blocked?`<button class="btn danger sm" data-block="${Number(a.id)}">Очистка заблокирована</button>`:''}
+      <button class="btn sm" data-versions="${Number(a.id)}">Версии</button></td></tr>`)):'<a href="#/accounts">Добавить ящик</a>'}</div>
     <div class="card"><h3>Прогноз места на диске</h3>
       <div class="btn-row">${btn('savings','Оценить объём дублей')}</div>
       <p id="rc-saved" role="status"></p>
-      <p class="muted small">Оценка по объёму поступивших писем за 28 дней без учёта сжатия, удаления и роста базы.</p>
-      ${state.daily_input?table(['Дней','Поступит','Остаток'],state.forecast.map(f=>`<tr><td>${f.days}</td><td>${fmtBytes(f.input_bytes)}</td><td>${f.free_after>=0?fmtBytes(f.free_after):'−'+fmtBytes(-f.free_after)}</td></tr>`)):'<div class="muted">Недостаточно данных для прогноза</div>'}
+      <p class="muted small">${state.daily_disk===null?'Оценка по объёму поступивших писем за 28 дней без учёта сжатия, удаления и роста базы.':
+        t('Остаток по наблюдаемому расходу места на всём томе')+' · '+fmtBytes(state.daily_disk)+' / '+t('день')}</p>
+      ${state.daily_input||state.daily_disk!==null?table(['Дней','Поступит','Остаток'],state.forecast.map(f=>`<tr><td>${f.days}</td><td>${fmtBytes(f.input_bytes)}</td><td>${f.free_after>=0?fmtBytes(f.free_after):'−'+fmtBytes(-f.free_after)}</td></tr>`)):'<div class="muted">Недостаточно данных для прогноза</div>'}
     </div>`;
+    $$('[data-block]',c).forEach(el=>el.onclick=()=>refresh('assurance',Number(el.dataset.block)));
     $$('[data-versions]',c).forEach(el=>el.onclick=()=>refresh('versions',Number(el.dataset.versions)));
     bind('drill',async()=>{await api('/drill/run',{method:'POST'});toast('Задание поставлено в очередь');});
     bind('savings',async()=>{
@@ -76,6 +80,61 @@ async function viewRecovery(c, tab='health', initialId=0) {
     if(result)result.innerHTML=`<a href="#/jobs">Задание №${Number(j.job_id)} · Очередь и задания</a>`;
     toast('Задание поставлено в очередь','#'+j.job_id);
   };
+  if(tab==='assurance'){
+    page.innerHTML=`<div class="card">${accountField}
+      <p>Сверка проверяет UID и все файлы ящика, включая письма, оставшиеся только в архиве. Глубокая сверка повторно скачивает доступные оригиналы для сравнения SHA-256.</p>
+      <div class="btn-row">${btn('check','Сверить с архивом','primary')}${btn('strong','Глубокая сверка')}${btn('trials','Перейти к версиям')}</div>
+      <p id="rc-result" role="status"></p></div><div class="rc-panel" id="rc-log"></div>`;
+    if(initialId)box('account').value=String(initialId);
+    box('account').onchange=()=>refresh('assurance',current());
+    bind('check',()=>job('run',{operation:'assurance'}));
+    bind('strong',async()=>{
+      if(await confirmDlg('Глубокая сверка','Потребуется повторное чтение писем с сервера. Продолжить?'))
+        await job('run',{operation:'assurance',strong:true});
+    });
+    bind('trials',()=>refresh('versions',current()));
+    const aid=current(), log=box('log'), selected=accounts.find(a=>a.id===aid);
+    const rows=Object.values(selected?.versions||{}).filter(v=>v.point);
+    const details=r=>{
+      if(r.kind==='trial')return `<h4>Пробное восстановление · ${dates(r.at)}</h4><p>${uesc(r.point)} · ${fmtNum(r.verified)} · ${fmtBytes(r.bytes)} · ${Number(r.seconds)} с</p>`;
+      if(r.kind==='release')return `<h4>Блокировка снята · ${dates(r.at)}</h4>${uesc(r.actor)} · №${Number(r.check)}`;
+      const f=r.totals, local=r.local_files;
+      const title=`<h4>№${Number(r.id)} · ${dates(r.checked_at)} · ${r.verify_server?'Глубокая сверка':'Сверка'}</h4>`;
+      if(r.error)return title+'<b class="badge failed">Сверка не завершена</b> '+uesc(r.error);
+      return title+`<div class="btn-row">${!r.fresh?'<b class="badge partial">Сверка устарела</b>':''}
+        ${r.complete?'<span class="badge">Сверка завершена</span>':'<b class="badge failed">Есть расхождения</b>'}
+        ${r.blocked?'<b class="badge failed">Блокировка при сверке</b>':''}
+        ${r.can_release?`<button class="btn danger sm" data-release="${Number(r.id)}">Принять опись и снять блокировку</button>`:''}</div>
+        ${r.needs_strong?'<p>Нужна повторная глубокая сверка</p>':''}
+        ${local?`<p>Локальных файлов · ${fmtNum(local.count)} / ${fmtBytes(local.bytes)}　Повреждено · ${fmtNum(local.corrupt)}</p>
+          ${local.samples.map(v=>`<p>${uesc(v.folder)} · UID ${Number(v.uid)} · №${Number(v.id)}</p>`).join('')}`:''}
+        <p>На сервере · ${fmtNum(f.server)}　Совпало по UID · ${fmtNum(f.indexed)} / ${fmtBytes(f.indexed_bytes)}　Снято с хранения · ${fmtNum(f.retired)}</p>
+        <p>Исчезло с сервера · ${fmtNum(f.removed)}　Нет в архиве · ${fmtNum(f.missing)}　Расхождения SHA-256 · ${r.verify_server?fmtNum(f.different):'—'}</p>
+        <details><summary>Папки · ${fmtNum(r.folders.length)}　Недоступно · ${fmtNum(r.unreadable.length)}</summary>
+        ${table(['Папка','На сервере','Совпало по UID','Отсутствует','Отличается','Исчезло','Добавлено'],r.folders.map(v=>`<tr>
+          <td>${uesc(v.folder)} ${v.reset?'UIDVALIDITY ⚠':''}${v.absent?'⚠':''}</td>
+          ${['server','indexed','missing','different','removed','added'].map(k=>`<td>${k==='different'&&!r.verify_server?'—':fmtNum(v[k])}${v[k+'_sample']?`<div class="small muted">UID ${v[k+'_sample'].map(Number).join(', ')}</div>`:''}</td>`).join('')}</tr>`))}
+        ${r.unreadable.map(v=>`<p>${uesc(v.folder)} · ${uesc(v.error)}</p>`).join('')}
+        <p>Исключённые папки · ${r.excluded.map(v=>uesc(v)).join(', ')||'—'}</p></details>`;
+    };
+    const load=async before=>{
+      const data=await api('/recovery/'+aid+'/checks'+(before?'?before='+Number(before):''));
+      if(!log.isConnected)return;
+      log.innerHTML=`<div class="card">${data.blocked?'<b class="badge failed">Очистка заблокирована</b>':''}
+        ${rows.map(v=>`<p>${uesc(v.point)} · ${v.trial?t('Пробное восстановление')+' '+dates(v.trial.at):t('Восстановление не проверялось')}</p>`).join('')||'<p>Нет подтверждённых версий</p>'}
+        ${!before&&!data.items.some(r=>r.kind==='check')?'<p>Нет недавней сверки</p>':''}</div>
+        ${data.items.map(r=>`<div class="card">${details(r)}</div>`).join('')}
+        ${data.next?btn('more','Более ранние проверки'):''}`;
+      bind('more',()=>load(data.next));
+      ctlBind(log,'[data-release]',async el=>{
+        if(!await confirmDlg('Снять блокировку','Новая опись станет исходной. Снова будут разрешены операции очистки.'))return;
+        await api('/recovery/'+aid+'/release',{method:'POST',body:{check:Number(el.dataset.release),confirm:true}});
+        await load(null);
+      });
+    };
+    await load(null);
+    return;
+  }
   if(tab==='sources'){
     page.innerHTML=`<div class="card"><h3>Копирование через API</h3><p>Версии почты, календарей, контактов и правил сохраняются отдельно. Они не разрешают очистку оригиналов.</p>
       <div class="rc-fields">${accountField}${field('Источник','provider',`<select id="rc-provider">${state.providers.map(p=>`<option value="${esc(p)}">${esc(({graph:'Microsoft Graph',gmail:'Gmail',ews:'Exchange EWS',caldav:'CalDAV',carddav:'CardDAV',sieve:'Sieve',acl:'IMAP ACL'})[p])}</option>`).join('')}</select>`)}</div>

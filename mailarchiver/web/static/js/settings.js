@@ -889,6 +889,9 @@ function caseExportDlg(cs, id, reload){
     <div class="form-row"><label>Формат</label>
       <label class="check"><input type="radio" name="cxf" value="eml" checked> EML — письма ровно в том виде, в каком хранятся в архиве (для экспертизы)</label>
       <label class="check"><input type="radio" name="cxf" value="pst"> PST — один файл для Outlook (письма преобразуются; суммы — по исходным письмам)</label></div>
+    <div class="grid cols-2"><label>Цель выгрузки<input id="exportGoal" maxlength="250"></label>
+      <label>Получатель выгрузки<input id="exportRecipient" maxlength="180"></label></div>
+    <div class="hint">Для журнала действий. Автоматической отправки нет.</div>
     <div class="form-row"><label class="check"><input type="checkbox" id="cxPw"> Зашифровать архив паролем (AES-256)</label>
       <div id="cxPwBox" hidden><div class="grid2"><input type="password" id="cxP1" autocomplete="new-password" placeholder="Пароль, не короче 8 знаков"><input type="password" id="cxP2" autocomplete="new-password" placeholder="Ещё раз"></div>
       <div class="small muted" style="margin-top:4px">Пароль нигде не сохраняется — передайте его получателю отдельно. Архив открывают 7-Zip, WinRAR, WinZip, Keka (встроенные средства Windows и macOS — нет).</div></div></div>
@@ -898,6 +901,7 @@ function caseExportDlg(cs, id, reload){
   g('#cxCancel').onclick=()=>m.close();
   g('#cxGo').onclick=async()=>{
     const body={format:(m.body.querySelector('input[name="cxf"]:checked')||{}).value||'eml'};
+    body.purpose=g('#exportGoal').value.trim(); body.recipient=g('#exportRecipient').value.trim();
     if(g('#cxPw').checked){
       const p1=g('#cxP1').value, p2=g('#cxP2').value;
       if(p1.length<8) return toast('Пароль — не короче 8 знаков','','warn');

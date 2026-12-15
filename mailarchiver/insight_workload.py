@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections import Counter, defaultdict
 
-from . import insights, replies
+from . import insight_staff, insights, replies
 from .errors import ValidationError
 
 _BATCH = 1000
@@ -29,7 +29,7 @@ def _traffic(db, start, end):
         cursor = (rows[-1]["ts"], rows[-1]["id"])
 
 
-def _transfers(db, start, end, accounts):
+def _transfers(db, start, end, accepted):
     """История владельцев. Не считать смену имени назначением реальному сотруднику из адресной книги."""
     cursor = (0, 0)
     last_card, old = None, ""
@@ -40,13 +40,11 @@ def _transfers(db, start, end, accounts):
             "WHERE e.action IN ('edited','escalated') AND c.transfers>0 AND e.at_ts<? AND (e.card_id,e.id)>(?,?) "
             "ORDER BY e.card_id,e.id LIMIT ?", (end, *cursor, _BATCH))
         for r in rows:
-            if r["account_id"] not in accounts:
-                continue
             if last_card != r["card_id"]:
                 last_card, old = r["card_id"], ""
             updates = insights._edits(r)
             new = updates.get("owner", old)
-            if "transfers" in updates and r["at_ts"] >= start:
+            if "transfers" in updates and r["at_ts"] >= start and accepted(r["account_id"], r["at_ts"]):
                 yield old or "Без ответственного", new or "Без ответственного"
             old = new
         if len(rows) < _BATCH:
@@ -66,28 +64,29 @@ def workload(svc, *, since, until, now=None, account_id=None, department="", min
     settings = replies.calc_settings(svc)
     excluded = replies.compile_excludes(settings["exclude"])
     schedule = insights._schedule(insights._calendar(svc, settings))
-    staff = {}
+    staff = insight_staff.Directory(svc.db)
     people: defaultdict[tuple, Counter] = defaultdict(Counter)
     teams: defaultdict[str, Counter] = defaultdict(Counter)
-    for r in svc.db.query("SELECT a.id,a.name,e.full_name,e.department,e.id AS eid FROM accounts a "
-                          "LEFT JOIN employees e ON e.id=a.employee_id"):
-        team = (r["department"] or "").strip() or "Без отдела"
-        if (department and team != department) or (account_id is not None and r["id"] != account_id):
-            continue
-        owner = f"{r['full_name']} · #{r['eid']}" if r['eid'] else f"{r['name']} · ящик #{r['id']}"
-        staff[r["id"]] = (team, owner)
+    responses: defaultdict[tuple, Counter] = defaultdict(Counter)
 
-    def groups(aid):
-        if aid in staff:
-            yield people[staff[aid]]
-            yield teams[staff[aid][0]]
+    def accepted(aid, ts):
+        if account_id is not None and aid != account_id:
+            return None
+        entry = staff.at(aid, ts)
+        return entry if entry and (not department or entry[0] == department) else None
+
+    def groups(aid, ts):
+        entry = accepted(aid, ts)
+        if entry:
+            yield people[entry]
+            yield teams[entry[0]]
 
     for r in _traffic(svc.db, since, end):
         peer = r["peer"]
         if "@" not in peer or peer.rsplit("@", 1)[-1] in ctx.org_domains or excluded(peer):
             continue
         ts = r["ts"]
-        for g in groups(r["account_id"]):
+        for g in groups(r["account_id"], ts):
             g["messages"] += 1
             if r["dir"] == replies.IN:
                 g["incoming"] += 1
@@ -102,17 +101,23 @@ def workload(svc, *, since, until, now=None, account_id=None, department="", min
            "AND c.state<>'excluded' AND ((c.state<>'resolved' AND c.waiting_since IS NOT NULL) OR "
            "(c.first_reply>=? AND c.first_reply<?))")
     for row in insights._pages(svc.db, sql, (since, end)):
-        if row["account_id"] not in staff and row["answered_by"] not in staff:
-            continue
         c = insights._measure(row, now, calendars)
         if c["first_reply"] is not None and since <= c["first_reply"] < end:
-            for g in groups(c["answered_by"]):
+            target = accepted(c["answered_by"], c["first_reply"])
+            if target and c["estimated_department"]:
+                staff.estimated = True
+            if target and target[0] != c["department"]:
+                pair = responses[(c["department"], target[0])]
+                pair["count"] += 1
+                pair["on_time"] += c["sla"] == "on_time"
+                pair["elapsed"] += c["first_response_s"]
+            for g in groups(c["answered_by"], c["first_reply"]):
                 g["first_replies"] += 1
                 g["on_time"] += c["sla"] == "on_time"
                 g["elapsed"] += c["first_response_s"]
                 g["max_response_s"] = max(g["max_response_s"], c["first_response_s"])
         if c["waiting_for"] == "team":
-            for g in groups(c["account_id"]):
+            for g in groups(c["account_id"], now):
                 g["waiting"] += 1
                 g["overdue"] += c["overdue"]
                 g["forgotten"] += c["forgotten"]
@@ -127,10 +132,14 @@ def workload(svc, *, since, until, now=None, account_id=None, department="", min
                 "overloaded": (counts["waiting"] >= min_open and counts["overdue"] > 0
                                and counts["overdue"] * 100 >= overdue_pct * counts["waiting"])}
 
-    flows = Counter(_transfers(svc.db, since, end, staff))
+    flows = Counter(_transfers(svc.db, since, end, accepted))
     return {"staff": [dict(department=d, name=n, **results(c)) for (d, n), c in sorted(people.items())],
             "departments": [dict(department=d, **results(c)) for d, c in sorted(teams.items())],
             "transfers": [{"source": a, "target": b, "count": cnt} for (a, b), cnt in flows.most_common(100)],
+            "cross_team": [{"source": a, "target": b, "count": c["count"], "on_time": c["on_time"],
+                            "mean_response_s": round(c["elapsed"]/c["count"], 1)}
+                           for (a, b), c in sorted(responses.items())],
+            "estimated_staff": staff.estimated,
             "transfer_count": sum(flows.values()), "since": since, "until": until, "as_of": now,
             "complete": insights._complete(svc.db, {"pending": 0}, svc.db.scalar(
                 "SELECT 1 FROM insight_pending LIMIT 1"), now)}

@@ -89,12 +89,25 @@ _WEIGHTS = {"subject": "A", "addrs": "B", "attach": "C", "body": "D"}
 _PG_MAX_POS = 16383
 
 
-def ensure_schema(conn) -> bool:
+def ensure_schema(conn, *, partition_terms=False) -> bool:
     """Создать таблицу FTS5 и триггер удаления. False — FTS5 в этой сборке SQLite нет."""
     # Состояние относится к конкретному письму. Порядок фиксации транзакций в
     # PostgreSQL может отличаться от порядка id, а чтение файла может не удаться.
     conn.execute("CREATE TABLE IF NOT EXISTS semantic_vectors (message_id INTEGER PRIMARY KEY "
                  "REFERENCES messages(id) ON DELETE CASCADE, model TEXT NOT NULL, payload TEXT NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS semantic_leases (message_id INTEGER PRIMARY KEY "
+                 "REFERENCES messages(id) ON DELETE CASCADE, owner TEXT NOT NULL, expires INTEGER NOT NULL)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sem_expires ON semantic_leases(expires)")
+    if partition_terms and is_pg(conn):
+        from .index_pool import partitions
+        partitions(conn)
+    else:
+        conn.execute("CREATE TABLE IF NOT EXISTS semantic_terms (term TEXT NOT NULL, message_id INTEGER NOT NULL "
+                     "REFERENCES semantic_vectors(message_id) ON DELETE CASCADE, PRIMARY KEY(term,message_id))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_sem_terms_msg ON semantic_terms(message_id)")
+    conn.execute("CREATE TABLE IF NOT EXISTS semantic_feedback (message_id INTEGER NOT NULL "
+                 "REFERENCES semantic_vectors(message_id) ON DELETE CASCADE, question TEXT NOT NULL, "
+                 "actor TEXT NOT NULL, useful INTEGER NOT NULL, PRIMARY KEY(message_id,question,actor))")
     conn.execute("CREATE TABLE IF NOT EXISTS search_state (message_id INTEGER PRIMARY KEY "
                  "REFERENCES messages(id) ON DELETE CASCADE, stage INTEGER NOT NULL DEFAULT -2, "
                  "sender TEXT NOT NULL DEFAULT '', recipients TEXT NOT NULL DEFAULT '')")
@@ -570,7 +583,8 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
     gen = db.get_meta(_META_GEN) or "0"
     with_body = bodies_enabled(svc)
     body_cap = _body_cap(svc)
-    attach_cap = _attach_cap(svc)
+    deferred = bool(svc.cfg.get("search", "defer_attachments"))
+    attach_cap = 0 if deferred else _attach_cap(svc)
     stage = _stage(svc, with_body, attach_cap)
     total_pending = pending_count(db)
     last = done = errors = 0
@@ -583,7 +597,7 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
         rows = db.query("SELECT id, account_id, stored_path, subject, from_addr, size, has_attach FROM messages "
                         "WHERE id IN (SELECT message_id FROM search_state WHERE stage < 0 AND message_id > ? "
                         "UNION ALL SELECT message_id FROM search_ocr_retry WHERE attempts<? AND message_id>? "
-                        "ORDER BY message_id LIMIT ?) ORDER BY id", (last, _OCR_ATTEMPTS, last, BATCH))
+                        "ORDER BY message_id LIMIT ?) ORDER BY id", (last, 0 if deferred else _OCR_ATTEMPTS, last, BATCH))
         if not rows:
             break
         batch = []
@@ -686,6 +700,18 @@ def _attachment_stage(db) -> int:
     return _OCR if db.get_setting("search.ocr", db.get_meta("search_ocr") == "1") else _ATTACH
 
 
+def deferred_pending(svc):
+    """Не перечитывать обычные вложения по кругу, если запрошенный OCR пока недоступен."""
+    if not svc.cfg.get("search", "defer_attachments") or not attachments_enabled(svc):
+        return False
+    stage = _stage(svc, True, _attach_cap(svc))
+    retry = _OCR_ATTEMPTS if stage == _OCR else 0
+    return bool(svc.db.scalar("SELECT 1 FROM messages m JOIN search_state s ON m.id=s.message_id "
+                              "WHERE m.has_attach=1 AND s.stage>=0 AND (s.stage<? OR s.message_id IN "
+                              "(SELECT message_id FROM search_ocr_retry WHERE attempts<?)) LIMIT 1",
+                              (stage, retry)))
+
+
 def attach_backfill_pending(db) -> int:
     """Ранее проиндексированные письма, которым ещё нужен разбор вложений или OCR."""
     if not fts_available(db):
@@ -717,6 +743,9 @@ def backfill_attachments(svc, *, progress=None, cancelled=None, event=None,
     stage = _stage(svc, with_body, attach_cap)
     last = 0
     total = attach_backfill_pending(db)
+    deferred = bool(svc.cfg.get("search", "defer_attachments"))
+    required = stage if deferred else _attachment_stage(db)
+    retries = 0 if deferred and stage < _OCR else _OCR_ATTEMPTS
     done = errors = 0
     started = time.time()
     while True:
@@ -727,7 +756,7 @@ def backfill_attachments(svc, *, progress=None, cancelled=None, event=None,
         rows = db.query("SELECT id, account_id, stored_path, subject, from_addr, size, has_attach FROM messages "
                         "JOIN search_state s ON s.message_id=id WHERE has_attach=1 AND id>? AND s.stage>=-1 "
                         "AND (s.stage<? OR s.message_id IN (SELECT message_id FROM search_ocr_retry WHERE attempts<?)) "
-                        "ORDER BY id LIMIT ?", (last, _attachment_stage(db), _OCR_ATTEMPTS, BATCH))
+                        "ORDER BY id LIMIT ?", (last, required, retries, BATCH))
         if not rows:
             break
         batch: List[Tuple] = []

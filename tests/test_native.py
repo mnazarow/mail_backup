@@ -88,6 +88,7 @@ def test_graph_shared_mailbox_pages_delta_and_delete(services, monkeypatch, tmp_
     first = backup(svc, account.id, "graph")
     assert first["fetched"] == first["items"] == 2
     assert archive.load()["items"]["one"]["folders"] == ["Входящие", "Дочерняя"]
+    assert archive.load()["layout"] == [["Входящие"], ["Входящие", "Дочерняя"]]
     for mode in ("bad-link", "loop"):
         with pytest.raises(ValidationError):
             backup(svc, account.id, "graph")
@@ -100,6 +101,7 @@ def test_graph_shared_mailbox_pages_delta_and_delete(services, monkeypatch, tmp_
     assert archive.load()["items"].keys() == {"two"}
     archive.verify(first["snapshot"], to=tmp_path / "output")
     assert (tmp_path / "output" / "000000001.eml").read_bytes() == _raw(1)
+    assert json.loads((tmp_path / "output" / "manifest.json").read_bytes())["layout"] == archive.load()["layout"]
     assert all(b"shared@example" not in p.read_bytes() and b"sub-cursor" not in p.read_bytes()
                for p in archive.root.rglob("*") if p.is_file())
     assert not svc.db.get_meta(f"backup_complete_v2_at:{account.id}")
@@ -122,7 +124,8 @@ def test_gmail_changes_expired_history_atomic_publication_and_cli(services, monk
         if path == "/users/me/profile":
             return response({"historyId": "2" if mode == "first" else "12", "messagesTotal": 2})
         if path == "/users/me/labels":
-            return response({"labels": [{"id": "tag", "name": "Проекты"}]})
+            return response({"labels": [{"id": "tag", "name": "Проекты", "type": "user"},
+                                        {"id": "empty", "name": "Проекты/Пусто", "type": "user"}]})
         if path == "/users/me/messages":
             assert params["includeSpamTrash"] == "true"
             if params["pageToken"] is None:
@@ -160,6 +163,7 @@ def test_gmail_changes_expired_history_atomic_publication_and_cli(services, monk
     assert set(doc["items"]) == {"11", "12"}
     assert doc["items"]["11"]["metadata"]["labelIds"] == ["INBOX", "tag"]
     assert doc["items"]["11"]["labels"] == ["INBOX", "Проекты"]
+    assert doc["layout"] == [["Проекты"], ["Проекты", "Пусто"]]
     mode = "expired"
     assert backup(svc, acc.id, "gmail")["fetched"] == 2
     assert set(archive.load()["items"]) == {"10", "11"}
@@ -260,10 +264,12 @@ def test_dav_read_all_and_create_missing_only(services, monkeypatch, provider, s
     monkeypatch.setattr(HttpClient, "request", request)
     assert backup(svc, acc.id, provider)["fetched"] == 1
     assert backup(svc, acc.id, provider)["fetched"] == 0
-    assert calls == ["PROPFIND", "GET", "PROPFIND"]
+    assert calls == ["PROPFIND", "GET", "PROPFIND", "PROPFIND", "PROPFIND"]
     state.clear()
     assert restore(svc, acc.id, provider)["missing"] == 1 and not state
-    assert restore(svc, acc.id, provider, apply=True)["written"] == 1
+    with pytest.raises(ValidationError):
+        restore(svc, acc.id, provider, apply=True, item_id=collection + "missing")
+    assert restore(svc, acc.id, provider, apply=True, item_id=collection + "object")["written"] == 1
     assert state == {collection + "object": raw}
     state[collection + "object"] = b"new"
     assert restore(svc, acc.id, provider, apply=True)["conflicts"] == 1
@@ -346,7 +352,9 @@ def test_sieve_restore_preserves_others_and_requires_explicit_activation(service
     current["new"] = b"keep;"
     active[:] = ["new"]
     assert restore(svc, acc.id, "sieve")["missing"] == 2 and list(current) == ["new"]
-    assert restore(svc, acc.id, "sieve", apply=True)["written"] == 2
+    assert restore(svc, acc.id, "sieve", item_id="empty", apply=True)["written"] == 1
+    assert active == ["new"] and current == {"new": b"keep;", "empty": b""}
+    assert restore(svc, acc.id, "sieve", apply=True)["written"] == 1
     assert active == ["new"] and current == {"new": b"keep;", "rules": script, "empty": b""}
     assert restore(svc, acc.id, "sieve", apply=True, activate=True)["activated"]
     assert active == ["rules"]

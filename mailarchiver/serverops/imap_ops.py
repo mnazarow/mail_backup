@@ -23,6 +23,7 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence, Tuple
 
+from .. import assurance
 from ..bulk import Param
 from ..errors import DiskSpaceError, JobCancelled, MailArchiverError, ValidationError
 from ..imap.client import FolderInfo, ImapConnection, folder_matches
@@ -279,8 +280,6 @@ FTP_REASON = ("ящик копируется через FTP Backup Axigen — п
 
 class _ImapAction(ServerAction):
     needs = "imap"
-    #: действие удаляет письма или папки (нужен полный архив)
-    deletes = False
 
 
 class _DeleteAction(_ImapAction):
@@ -332,6 +331,8 @@ class _DeleteAction(_ImapAction):
             ok, why = fresh_copy(ctx, acc, emit)
             if not ok:
                 return "skip", f"свежая копия не удалась — с сервера ничего не удалено: {why}"
+            if assurance.blocked(ctx.svc, acc.id):
+                return "skip", assurance.HELD
             acc = ctx.db.get_account(acc.id) or acc
             conn = connect(ctx, acc)
             try:
@@ -357,6 +358,9 @@ class _DeleteAction(_ImapAction):
                         if not keeps:
                             skipped.append(f"«{f.name}»: {why}")
                             continue
+                    if assurance.blocked(ctx.svc, acc.id):
+                        skipped.append(assurance.HELD)
+                        break
                     count, problem = remove_messages(conn, uids)
                     total += count
                     if count:
@@ -789,6 +793,8 @@ class DeleteFolderAction(_ImapAction):
                 if not ok:
                     return "skip", f"свежая копия не удалась — ничего не удалено: {why}"
                 acc = ctx.db.get_account(acc.id) or acc
+            if assurance.blocked(ctx.svc, acc.id):
+                return "skip", assurance.HELD
             conn = connect(ctx, acc)
             try:
                 live = conn.list_folders()
@@ -845,6 +851,9 @@ class DeleteFolderAction(_ImapAction):
                                                               "сервер не сообщил, пуста ли папка") +
                                            " — папка не удалена")
                             continue
+                    if assurance.blocked(ctx.svc, acc.id):
+                        skipped.append(assurance.HELD)
+                        break
                     conn.delete_folder(f.name)
                     if conn.folder_exists(f.name):
                         skipped.append(f"«{f.name}»: сервер принял команду, но папка осталась")

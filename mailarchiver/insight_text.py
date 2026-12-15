@@ -76,6 +76,38 @@ def _model_version(folder):
 
 
 @lru_cache(maxsize=1)
+def _reader(folder, version):
+    from tokenizers import Tokenizer
+    tokenizer = Tokenizer.from_file(str(Path(folder) / "tokenizer.json"))
+    tokenizer.no_truncation()
+    tokenizer.no_padding()
+    return tokenizer
+
+
+def segments(text, folder, size=640, overlap=96):
+    """Координаты в исходной строке. Учитывать спецтокены и повторную токенизацию среза."""
+    try:
+        reader = _reader(folder, _model_version(folder)) if folder else None
+        start = 0
+        while start < len(text):
+            part = text[start:start + size]
+            if reader:
+                while len((tokens := reader.encode(part)).ids) > 256:
+                    end = max((b for a, b in tokens.offsets[:240] if b > a), default=0)
+                    if not 0 < end < len(part):
+                        end = len(part) // 2
+                    if not end:
+                        raise ValueError("one character exceeds model window")
+                    part = part[:end]
+            yield start, part
+            if start + len(part) == len(text):
+                break
+            start += len(part) - min(overlap, len(part) // 3)
+    except Exception as exc:
+        raise ValidationError("Локальная модель недоступна. Проверьте каталог, формат ONNX и зависимости.") from exc
+
+
+@lru_cache(maxsize=1)
 def _model(folder, version):
     import onnxruntime as ort
     from tokenizers import Tokenizer
@@ -119,8 +151,14 @@ def _semantic(query, docs):
     folder = os.getenv("MAILARCHIVER_INSIGHTS_MODEL", "")
     if not folder:
         return "tfidf", _tfidf(query, docs)
-    vectors = _vectors(folder, [query, *docs])
-    return "onnx", [float(v @ vectors[0]) for v in vectors[1:]]
+    questions = _vectors(folder, [part for _, part in segments(query, folder)] or [""])
+    spans = [(i, part) for i, doc in enumerate(docs) for _, part in segments(doc, folder)]
+    scores = [-1.0 if doc else 0.0 for doc in docs]
+    for offset in range(0, len(spans), 48):
+        batch = spans[offset:offset + 48]
+        for (i, _), v in zip(batch, _vectors(folder, [part for _, part in batch])):
+            scores[i] = max(scores[i], max(float(v @ q) for q in questions))
+    return "onnx", scores
 
 
 def _deadline(date, sent, tz):
@@ -175,7 +213,7 @@ def analyze(svc, *, query="", card_id=None, account_id=None, department="", sinc
         raise ValidationError("Локальная модель занята. Повторите запрос позже.")
     try:
         now = int(time.time() if now is None else now)
-        with_bodies = search.bodies_enabled(svc) and search.fts_available(svc.db)
+        with_bodies = _can_read(svc)
         fields = "substr(f.body,1,6000)" if with_bodies else "NULL"
         joins = ("LEFT JOIN search_state s ON s.message_id=m.id AND s.stage>=1 "
                  f"LEFT JOIN {search.FTS_TABLE} f ON f.rowid=s.message_id ") if with_bodies else ""
@@ -211,8 +249,126 @@ def analyze(svc, *, query="", card_id=None, account_id=None, department="", sinc
                 item["similarity"] = round(score, 4)
             items = sorted([i for i in items if i["similarity"] > (0.25 if method == "onnx" else 0)],
                            key=lambda i: -i["similarity"])
+        if with_bodies and not _can_read(svc):
+            raise ValidationError("Политика чтения текстов изменилась. Повторите расчёт.")
         return {"items": items[:limit], "method": method, "matched": len(items), "topics": dict(topics),
                 "examined": min(_LIMIT, len(rows)), "truncated": len(rows) > _LIMIT, "limit": _LIMIT,
                 "with_body": sum(bool(r["body"]) for r in rows[:_LIMIT]), "as_of": now}
+    finally:
+        _LOCK.release()
+
+
+def _can_read(svc):
+    return bool(svc.rt("search", "enabled")) and search.bodies_enabled(svc) and search.fts_available(svc.db)
+
+
+def _sources(svc, ids, read):
+    """Только отобранные письма, без вложений и сырого MIME."""
+    ids = sorted(set(ids))
+    if not ids:
+        return {}
+    if read and not _can_read(svc):
+        raise ValidationError("Политика чтения текстов изменилась. Повторите расчёт.")
+    field = "substr(f.body,1,6000)" if read else "NULL"
+    joins = (f"LEFT JOIN search_state s ON s.message_id=m.id AND s.stage>={search._BODY} "
+             f"LEFT JOIN {search.FTS_TABLE} f ON f.rowid=s.message_id ") if read else ""
+    rows = svc.db.query("SELECT m.id AS message_id,m.account_id,m.folder,m.subject,r.ts," + field +
+                        " AS body FROM messages m JOIN reply_msgs r ON r.id=m.id " + joins +
+                        "WHERE m.id IN (" + ",".join("?" * len(ids)) + ") "
+                        "AND NOT EXISTS (SELECT 1 FROM reply_retry x WHERE x.message_id=m.id)", ids)
+    result = {}
+    for row in rows:
+        body = _SIGN.split(search.strip_quotes(row["body"] or ""), 1)[0].strip()
+        info = {k: row[k] for k in ("message_id", "account_id", "folder", "ts")}
+        result[row["message_id"]] = dict(info, subject=(row["subject"] or "")[:512], body=body)
+    return result
+
+
+def _document(source):
+    return (source["subject"] + "\n" + source["body"]).strip()
+
+
+def _link(source):
+    return {**{k: v for k, v in source.items() if k != "body"}, "excerpt": source["body"][:300]}
+
+
+def _explain(query, document):
+    terms, concepts = _terms(document)
+    common = query[0] & terms
+    words: dict[str, str] = {}
+    for word in _WORD.findall(search.normalize(document).casefold()):
+        if word[:6] in common and word.isalpha():
+            words.setdefault(word[:6], word)
+    shared = [words[k] for k, _ in common.most_common() if k in words]
+    return shared[:6], [name for name, _ in (query[1] & concepts).most_common(4)]
+
+
+def similar(svc, *, card_id, account_id=None, department="", since=None, until=None, with_text=False,
+            require_reply=False, limit=5, now=None):
+    """Сравнение первых входящих вопросов. Последний ответ до решения служит отдельным источником."""
+    from .insight_clients import _eligible
+
+    if not 1 <= limit <= 20 or (since is not None and until is not None and since >= until):
+        raise ValidationError("Проверьте период и число похожих обращений.")
+    if not _LOCK.acquire(blocking=False):
+        raise ValidationError("Локальная модель занята. Повторите запрос позже.")
+    try:
+        now = int(time.time() if now is None else now)
+        eligible = _eligible(svc)
+        base = (" FROM insight_cards c JOIN insight_members i ON i.card_id=c.id AND i.message_id=c.id "
+                "JOIN reply_msgs r ON r.id=c.id WHERE c.active=1 AND r.dir=1 AND r.kind=0 "
+                "AND NOT EXISTS (SELECT 1 FROM reply_retry x WHERE x.message_id=r.id) ")
+        source = svc.db.query_one("SELECT c.id,c.revision,r.peer" + base +
+                                  "AND c.id=? AND c.state<>'excluded' AND r.ts<=?", (card_id, now))
+        if not source or not eligible(source["peer"]):
+            raise ValidationError("Обращение недоступно. Проверьте индекс и исключения.")
+        sql = ("SELECT c.id,c.revision,c.department,c.closed_at,r.peer,"
+               "(SELECT y.id FROM insight_members n JOIN reply_msgs y ON y.id=n.message_id "
+               "WHERE n.card_id=c.id AND y.dir=2 AND y.kind=0 AND y.ts<=c.closed_at AND y.peer=r.peer "
+               "AND NOT EXISTS (SELECT 1 FROM reply_retry f WHERE f.message_id=y.id) "
+               "ORDER BY y.ts DESC,y.id DESC LIMIT 1) AS answer_id" + base +
+               "AND c.state='resolved' AND c.id<>? AND c.closed_at<?")
+        args = [card_id, min(now+1, until) if until is not None else now+1]
+        for col, val in (("c.closed_at>=?", since), ("c.account_id=?", account_id), ("c.department=?", department)):
+            if val is not None and val != "":
+                sql += " AND " + col
+                args.append(val)
+        if require_reply:
+            sql = "SELECT * FROM (" + sql + ") c WHERE c.answer_id IS NOT NULL"
+        rows = svc.db.query(sql + " ORDER BY c.closed_at DESC,c.id DESC LIMIT ?", (*args, _LIMIT+1))
+        candidates = [r for r in rows[:_LIMIT] if eligible(r["peer"])]
+        read = bool(with_text and _can_read(svc))
+        questions = _sources(svc, [card_id] + [r["id"] for r in candidates], read)
+        if card_id not in questions:
+            raise ValidationError("Исходное письмо недоступно. Обновите индекс.")
+        query = _document(questions[card_id])
+        candidates = [r for r in candidates if r["id"] in questions and _document(questions[r["id"]])]
+        docs = [_document(questions[r["id"]]) for r in candidates]
+        method, scores = _semantic(query, docs) if docs and query else ("rules", [])
+        hits = [(r, score, doc) for r, score, doc in zip(candidates, scores, docs)
+                if score > (0.25 if method == "onnx" else 0)]
+        top = sorted(hits, key=lambda item: -item[1])[:limit]
+        answers = _sources(svc, [r["answer_id"] for r, _, _ in top if r["answer_id"]], read)
+        items, terms = [], _terms(query)
+        for r, score, doc in top:
+            words, topics = _explain(terms, doc)
+            answer = answers.get(r["answer_id"])
+            if require_reply and not answer:
+                continue
+            items.append({"card_id": r["id"], "department": r["department"], "closed_at": r["closed_at"],
+                          "similarity": round(score, 4), "words": words, "topics": topics,
+                          "question": _link(questions[r["id"]]), "answer": _link(answer) if answer else None})
+        # Пока выполнялась модель, карточку могли открыть заново, исключить или удалить.
+        snapshot = [source] + [r for r, _, _ in top]
+        revisions = {r[0]: r[1] for r in svc.db.query(
+            "SELECT id,revision FROM insight_cards WHERE active=1 AND id IN (" + ",".join("?" * len(snapshot))
+            + ")", [r["id"] for r in snapshot])}
+        allowed = _eligible(svc)
+        if ((read and not _can_read(svc)) or any(revisions.get(r["id"]) != r["revision"]
+                                                or not allowed(r["peer"]) for r in snapshot)):
+            raise ValidationError("Обращения или условия доступа изменились. Повторите поиск.")
+        return {"items": items, "matched": len(hits), "examined": len(docs), "truncated": len(rows) > _LIMIT,
+                "source": _link(questions[card_id]), "method": method, "with_text": read,
+                "with_body": sum(bool(questions[r["id"]]["body"]) for r in candidates)}
     finally:
         _LOCK.release()

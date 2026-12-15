@@ -88,6 +88,8 @@ def update_case(request: Request, case_id: int, body: CaseUpdate, user: dict = D
     svc = _svc(request)
     _get(svc, case_id)
     fields = {k: v for k, v in body.model_dump().items() if v is not None}
+    if cs.get_case(svc, case_id)["hold"] and fields.keys() & {"hold", "hold_scope", "query", "date_from", "date_to"}:
+        control.approval(svc, user, "case_hold_change", case_id=case_id, options=fields)
     cs.update_case(svc, user["username"], case_id, fields)
     return {"ok": True}
 
@@ -96,6 +98,8 @@ def update_case(request: Request, case_id: int, body: CaseUpdate, user: dict = D
 def custodians(request: Request, case_id: int, body: CustodiansBody, user: dict = Depends(auth_mod.require_admin)):
     svc = _svc(request)
     _get(svc, case_id)
+    if body.remove:
+        control.approval(svc, user, "case_remove", case_id=case_id, options=body.model_dump())
     return {"ok": True, **cs.set_custodians(svc, user["username"], case_id, body.add, body.remove)}
 
 
@@ -110,6 +114,8 @@ def messages(request: Request, case_id: int, offset: int = 0, limit: int = cs.PA
 
 
 class ExportBody(BaseModel):
+    purpose: str = Field("", max_length=250)
+    recipient: str = Field("", max_length=180)
     format: str = Field("eml", max_length=8)
     password: str = Field("", max_length=200)
 
@@ -120,8 +126,11 @@ def export(request: Request, case_id: int, body: Optional[ExportBody] = None,
     svc = _svc(request)
     _get(svc, case_id)
     body = body or ExportBody()
+    context = control.export_context(svc, body.model_dump())
     control.approval(svc, user, "case_export", case_id=case_id, options=body.model_dump())
-    return {"ok": True, **cs.start_export(svc, user["username"], case_id, fmt=body.format, password=body.password)}
+    result = cs.start_export(svc, user["username"], case_id, fmt=body.format, password=body.password)
+    control.export_audit(svc, user["username"], result["job_id"], context)
+    return {"ok": True, **result}
 
 
 @router.get("/{case_id}/exports/{export_id}/download")
@@ -141,6 +150,7 @@ def download(request: Request, case_id: int, export_id: int, user: dict = Depend
 def close(request: Request, case_id: int, user: dict = Depends(auth_mod.require_admin)):
     svc = _svc(request)
     _get(svc, case_id)
+    control.approval(svc, user, "case_close", case_id=case_id)
     cs.close_case(svc, user["username"], case_id)
     return {"ok": True}
 
@@ -157,5 +167,6 @@ def reopen(request: Request, case_id: int, user: dict = Depends(auth_mod.require
 def delete(request: Request, case_id: int, user: dict = Depends(auth_mod.require_admin)):
     svc = _svc(request)
     _get(svc, case_id)
+    control.approval(svc, user, "case_delete", case_id=case_id)
     cs.delete_case(svc, user["username"], case_id)
     return {"ok": True}

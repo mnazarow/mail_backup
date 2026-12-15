@@ -16,11 +16,10 @@ from pathlib import Path
 
 import yaml
 
-from . import key_backup
+from . import disaster_native, key_backup
 from .config import Config, load_config
 from .database import Database
 from .errors import MailArchiverError, StorageError, ValidationError
-from .native.archive import Archive
 from .replica import snapshots
 from .security import SecretBox
 from .service import Services
@@ -31,7 +30,8 @@ _MAGIC = b"MA-RECOVERY-1\0"
 _CHUNK = 4 * 1024 * 1024
 _TREES = ("mailboxes", "native", "settings-backups")
 _DRAFT_FILE = re.compile(r"webmail/drafts/[1-9][0-9]*/[1-9][0-9]*\.bin")
-_OFF = ("scheduler", "notifications", "replica", "journal", "webmail", "axigen", "ldap", "oidc", "saml")
+_OFF = ("scheduler", "notifications", "replica", "journal", "webmail", "axigen", "ldap", "oidc", "saml",
+        "mailadmin", "drill", "retention")
 
 
 class _Frames:
@@ -67,14 +67,18 @@ class _Frames:
 
     def file(self, name, fh, size):
         self.write(json.dumps([name, size]).encode())
+        digest = hashlib.sha256() if name.startswith("native/") and name.endswith(".snapshot") else None
         while size:
             raw = fh.read(min(size, _CHUNK))
             if not raw:
                 raise StorageError("Размер файла изменился при копировании.")
             self.write(raw)
+            if digest:
+                digest.update(raw)
             size -= len(raw)
         if fh.read(1):
             raise StorageError("Файл вырос при копировании.")
+        return digest.hexdigest() if digest else None
 
 
 def _walk(path):
@@ -90,11 +94,11 @@ def _walk(path):
                 raise StorageError("В каталоге почты обнаружена ссылка или специальный файл.")
 
 
-def _draft_files(db, base):
+def _draft_files(db, base, *, linked=None):
     """Включаем только загруженные файлы черновиков, без временных файлов клиента."""
     last = 0
     while True:
-        rows = db.query("SELECT id,attachments FROM webmail_drafts WHERE id>? ORDER BY id LIMIT 200", (last,))
+        rows = db.query("SELECT id,account_id,attachments FROM webmail_drafts WHERE id>? ORDER BY id LIMIT 200", (last,))
         if not rows:
             return
         for row in rows:
@@ -107,8 +111,12 @@ def _draft_files(db, base):
                 for item in items:
                     if not isinstance(item, dict):
                         raise ValueError
-                    if "file" not in item and (item.get("eml") or item.get("from")):
-                        continue  # ссылка на письмо из уже проверяемого Maildir
+                    if len({"file", "eml", "from"}.intersection(item)) != 1:
+                        raise ValueError
+                    if "file" not in item:
+                        if linked is not None:
+                            linked(last, row["account_id"], item)
+                        continue
                     name = f"webmail/drafts/{last}/{item['file']}"
                     if (not _DRAFT_FILE.fullmatch(name) or name in seen or type(item["size"]) is not int
                             or item["size"] < 0 or type(item.get("enc", False)) is not bool):
@@ -122,9 +130,34 @@ def _draft_files(db, base):
                 raise StorageError(f"Некорректное описание вложений черновика №{last}.") from exc
 
 
-def _verify(db, store, base):
-    from types import SimpleNamespace
-    count = native = last = 0
+def _reference(db, store, draft, account, item):
+    """Разрешить ссылку тем же способом, что и при отправке, без сборки письма в памяти."""
+    from .mailview import attachment_from_source
+    kind = "eml" if "eml" in item else "from"
+    ref = item[kind]
+    if not isinstance(ref, dict) or type(ref.get("id")) is not int or not 0 < ref["id"] < 2**63:
+        raise ValueError
+    row = db.get_message(ref["id"])
+    if not row or row["account_id"] != account or not row["stored_path"]:
+        raise StorageError(f"Исходное письмо вложения черновика №{draft} отсутствует в этом ящике.")
+    path = row["stored_path"]
+    sha = row["sha256"]
+    if kind == "from":
+        if type(ref.get("index")) is not int or ref["index"] < 0:
+            raise ValueError
+        att = attachment_from_source(lambda: store.open_message(account, path), store.message_size(account, path),
+                                     ref["index"])
+        if att is None:
+            raise StorageError(f"Вложение черновика №{draft} отсутствует в исходном письме.")
+        digest = hashlib.sha256()
+        for chunk in att[2]:
+            digest.update(chunk)
+        sha = digest.hexdigest()
+    return json.dumps([draft, account, kind, ref, sha], sort_keys=True).encode()
+
+
+def _verify(db, store, base, *, remember=False, required=()):
+    count = last = 0
     while True:
         rows = db.query("SELECT id,account_id,sha256,size,stored_path FROM messages "
                         "WHERE id>? ORDER BY id LIMIT 500", (last,))
@@ -136,17 +169,17 @@ def _verify(db, store, base):
             store.verify_message(row["account_id"], row)
             last = row["id"]
             count += 1
-    if (base / "native").exists():
-        svc = SimpleNamespace(cfg=SimpleNamespace(data_dir=str(base)), secret_box=db.secret)
-        for path in _walk(base / "native"):
-            if path.suffix == ".snapshot":
-                aid, provider, name = path.relative_to(base / "native").parts
-                archive = Archive(svc, int(aid), provider)
-                archive.verify(path.stem)
-                native += 1
-    drafts = 0
+    native = disaster_native.verify(db, base, _walk, remember=remember, required=required)
+    drafts = references = 0
+    links = hashlib.sha256()
+
+    def linked(draft, account, item):
+        nonlocal references
+        links.update(_reference(db, store, draft, account, item))
+        references += 1
+
     manifest = hashlib.sha256()
-    for attachment, item in _draft_files(db, base):
+    for attachment, item in _draft_files(db, base, linked=linked):
         digest = hashlib.sha256()
         size = 0
         with attachment.open("rb") as raw:
@@ -158,8 +191,9 @@ def _verify(db, store, base):
             raise StorageError("Размер вложения черновика отличается от указанного в базе.")
         manifest.update(attachment.relative_to(base).as_posix().encode() + b"\0" + digest.digest())
         drafts += 1
-    return {"messages": count, "native_snapshots": native, "draft_attachments": drafts,
-            "draft_sha256": manifest.hexdigest()}
+    return {"messages": count, **native, "draft_attachments": drafts,
+            "draft_sha256": manifest.hexdigest(), "draft_references": references,
+            "draft_reference_sha256": links.hexdigest()}
 
 
 def create(svc, output):
@@ -170,15 +204,16 @@ def create(svc, output):
         raise ValidationError("Нужен новый файл вне каталога рабочих данных и реплик.")
     if svc.db.active_jobs() or svc.db.scalar("SELECT COUNT(*) FROM retention_batches"):
         raise StorageError("Дождитесь окончания заданий и очистки, затем остановите службу.")
+    stats = _verify(svc.db, svc.store, base, remember=True, required=svc.cfg.get("history", "native", []))
     snap = snapshots.make_snapshot(svc, keep=2**31-1)
-    stats = _verify(svc.db, svc.store, base)
     config = yaml.safe_dump(svc.cfg.data, allow_unicode=True).encode()
     with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".recovery-") as tmp:
         pack = _Frames(tmp, svc.db.secret, True)
-        pack.write(json.dumps({"pg": svc.db.is_pg, "snapshot": snap["name"],
+        pack.write(json.dumps({"version": 2, "pg": svc.db.is_pg, "snapshot": snap["name"],
                                "storage_key_id": svc.db.get_meta("storage_key_id"), **stats}).encode())
         pack.file("source.yaml", io.BytesIO(config), len(config))
         files = 0
+        packed_native = {}
         paths: Iterable[Path]
         for section in (*_TREES, "drafts", "snapshots"):
             folder = base / section
@@ -197,10 +232,14 @@ def create(svc, output):
                 with path.open("rb") as fh:
                     if not os.path.samestat(before, os.fstat(fh.fileno())):
                         raise StorageError("Исходный файл изменился.")
-                    pack.file(path.relative_to(base).as_posix(), fh, before.st_size)
+                    digest = pack.file(path.relative_to(base).as_posix(), fh, before.st_size)
+                    if section == "native" and path.suffix == ".snapshot":
+                        packed_native[":".join(path.relative_to(folder).with_suffix("").parts)] = digest
                 if path.lstat().st_mtime_ns != before.st_mtime_ns:
                     raise StorageError("Файл изменился. Повторите копирование при остановленной службе.")
                 files += 1
+        if disaster_native.fingerprint(packed_native) != stats["native_sha256"]:
+            raise StorageError("Состав снимков дополнительных источников изменился при упаковке.")
         pack.write(b"")
         tmp.flush()
         os.fsync(tmp.fileno())
@@ -242,9 +281,20 @@ def _require_generation(recorded, cipher):
         raise StorageError("В комплекте нет нужного поколения ключа шифрования архива.")
 
 
-def _isolate(db, config, destination, cipher):
+def _safe_settings(config, destination):
     settings: dict[str, object] = {f"{key}.enabled": False for key in _OFF if key in config and "enabled" in config[key]}
-    settings.update({"security.auth_enabled": True, "audit.syslog_host": "", "storage.encryption_key_file": ""})
+    settings.update({"security.auth_enabled": True, "security.mailbox_login": False,
+                     "security.allow_password_login": True, "audit.syslog_host": "", "storage.encryption_key_file": "",
+                     "axigen.sync_enabled": False, "axigen.monitor_enabled": False, "employees.sync_enabled": False,
+                     "monitoring.metrics_enabled": False, "server.behind_proxy": False, "server.worker_process": False,
+                     "paths.data_dir": str(destination), "server.host": "127.0.0.1", "server.public_url": "",
+                     "history.roots": [], "history.cron": "", "history.cold_cron": "", "history.native": [],
+                     "export.tmp_dir": "", "database.url": ""})
+    return settings
+
+
+def _isolate(db, config, destination, cipher):
+    settings = _safe_settings(config, destination)
     with db.transaction() as conn:
         conn.execute("DELETE FROM sessions")
         conn.execute("DELETE FROM api_tokens")
@@ -253,21 +303,16 @@ def _isolate(db, config, destination, cipher):
         conn.execute("UPDATE webmail_drafts SET status='draft',send_at=NULL,updated_at=?,error=? "
                      "WHERE status IN ('scheduled','sending')",
                      (utcnow_iso(), "Расписание сброшено при восстановлении. Проверьте отправку вручную."))
-        if db.active_jobs():
+        if db.active_jobs() or db.scalar("SELECT COUNT(*) FROM retention_batches"):
             raise StorageError("Снимок содержит незавершённые задания.")
         for key, value in settings.items():
             section, name = key.split(".")
-            config[section][name] = value
+            config.setdefault(section, {})[name] = value
             conn.execute("DELETE FROM settings WHERE key=?", (key,))
         recorded = db.get_meta("storage_key_id")
         _require_generation(recorded, cipher)
         if recorded:
             conn.execute("UPDATE meta SET value=? WHERE key='storage_key_id'", (cipher.key_id_hex,))
-    config["paths"]["data_dir"] = str(destination)
-    config["server"].update(host="127.0.0.1", public_url="")
-    config["history"].update(roots=[], cron="", cold_cron="", native=[])
-    config["export"]["tmp_dir"] = ""
-    config["database"]["url"] = ""
 
 
 def recover(package, bundle, password, destination, *, apply=False, postgres=""):
@@ -307,7 +352,12 @@ def recover(package, bundle, password, destination, *, apply=False, postgres="")
         db = Database(target, box)
         try:
             store = MaildirStore(str(root / "mailboxes"), cipher=cipher)
-            result = _verify(db, store, root)
+            result = _verify(db, store, root, remember=True, required=cfg["history"].get("native", []))
+            if "version" not in spec:
+                for key in ("native_sha256", "draft_references", "draft_reference_sha256"):
+                    spec.setdefault(key, result[key])
+            elif spec["version"] != 2:
+                raise StorageError("Неизвестная версия аварийной копии.")
             # Совместимость с первыми комплектами без файлов черновиков.
             if "draft_attachments" not in spec and not result["draft_attachments"]:
                 spec.update(draft_attachments=0, draft_sha256=hashlib.sha256().hexdigest())
@@ -337,7 +387,7 @@ def recover(package, bundle, password, destination, *, apply=False, postgres="")
                 dest.rmdir()
                 raise
             key_backup._sync(dest.parent)
-        return dict(result, package=spec["package"], restored=apply, seconds=round(time.monotonic()-start, 3))
+        return dict(result, package=spec["package"], snapshot=spec["snapshot"], restored=apply, seconds=round(time.monotonic()-start, 3))
 
 
 def main(argv=None):
@@ -353,8 +403,19 @@ def main(argv=None):
     load.add_argument("--password-file")
     load.add_argument("--apply", action="store_true")
     load.add_argument("--postgres", action="store_true", help="новая схема из MAILARCHIVER_RECOVERY_URL")
+    drill = sub.add_parser("drill", help="автономное учение SQLite на отдельной установке")
+    drill.add_argument("package")
+    drill.add_argument("--keys", required=True)
+    drill.add_argument("--password-file", required=True)
+    drill.add_argument("--scratch", required=True, help="пустой закрытый каталог для временной копии")
+    drill.add_argument("--max-age-hours", type=int)
+    drill.add_argument("--max-seconds", type=int)
+    drill.add_argument("--expect-package")
     try:
         args = p.parse_args(argv)
+        if args.op == "drill":
+            from .disaster_drill import run
+            return run(args)
         if args.op == "create":
             cfg = load_config(args.config, create_dirs=False)
             key_backup._active(cfg)

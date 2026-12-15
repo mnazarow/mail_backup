@@ -90,6 +90,7 @@ class Ctx:
 
 class ServerAction:
     key = ""
+    deletes = False
     label = ""
     group = "access"
     icon = "•"
@@ -188,6 +189,10 @@ class ServerAction:
 
     def target_check(self, ctx: Ctx, t: tg.Target) -> str:
         """Почему ящик пропускается (пусто — выполняется). Учётные записи подключений — :mod:`.server_accounts`."""
+        if self.deletes and t.mailbox is not None:
+            from .. import assurance
+            if assurance.blocked(ctx.svc, t.mailbox.id):
+                return assurance.HELD
         if self._for_server(t):
             from . import server_accounts
             return server_accounts.check(self, ctx, t)

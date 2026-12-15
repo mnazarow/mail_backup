@@ -82,7 +82,8 @@ def _resources(api, provider):
 def backup(archive, api, previous):
     items = {}
     marker = TYPES[archive.provider][2]
-    for url, etag in _resources(api, archive.provider):
+    resources = dict(_resources(api, archive.provider))
+    for url, etag in resources.items():
         prior = previous["items"].get(url)
         strong = etag.startswith('"') and etag.endswith('"')
         if strong and prior and etag == prior["etag"]:
@@ -94,6 +95,8 @@ def backup(archive, api, previous):
                 "Коллекция DAV вернула неполный объект.")
         require(not strong or response.headers.get("etag", etag) == etag)
         items[url] = archive.put(response.body, etag=etag)
+    require(resources == dict(_resources(api, archive.provider)),
+            "Состав или версии объектов DAV изменились. Повторите снимок.")
     return items, {}
 
 

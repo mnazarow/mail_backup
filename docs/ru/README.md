@@ -37,6 +37,7 @@
 | [22-mailclient.md](22-mailclient.md) | Почтовый клиент |
 | [23-compliance.md](23-compliance.md) | Дела, журналирование и аудит |
 | [25-recovery-center.md](25-recovery-center.md) | Здоровье архива, версии, проверка и восстановление |
+| [audit-worm.md](audit-worm.md) | Независимая проверка аудита в S3 Object Lock и резервные ключи в Vault Transit |
 | [disaster.md](disaster.md) | Восстановление на чистой установке и ротация ключей |
 | [cold-storage.md](cold-storage.md) | Отправка и возврат версий с внешней реплики |
 | [native-backup.md](native-backup.md) | Групповые ящики, API, календари, контакты, Sieve и права папок |

@@ -39,7 +39,8 @@ def parser():
             command.add_argument("--apply", action="store_true", help="Создать недостающие объекты")
             command.add_argument("--activate", action="store_true", help="Активировать сохранённый сценарий Sieve")
             command.add_argument("--confirm", default="", help="Подтверждение возврата почты из расчёта")
-            command.add_argument("--item", default="", help="Ключ одного письма из manifest.json")
+            command.add_argument("--item", default="", help="Ключ одного объекта из manifest.json")
+            command.add_argument("--structure", action="store_true", help="Воссоздать дерево меток Gmail или папок Graph")
             command.add_argument("--retry-uncertain", action="store_true", help="Повторить после ручной проверки")
     return args
 
@@ -59,7 +60,7 @@ def execute(svc, args):
     if args.action == "restore":
         return restore(svc, args.account, args.provider, snapshot=args.snapshot,
                        apply=args.apply, activate=args.activate, confirm=args.confirm, item_id=args.item,
-                       retry_uncertain=args.retry_uncertain)
+                       retry_uncertain=args.retry_uncertain, structure=args.structure)
     return archive.verify(args.snapshot, to=getattr(args, "to", None))
 
 
