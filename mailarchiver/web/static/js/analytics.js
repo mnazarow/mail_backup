@@ -10,7 +10,7 @@ const STATUS_LBL = {queued:'в очереди',running:'выполняется',
 // Задания, которые меняли почтовый сервер: «Повторить» у них нет — повтор вслепую изменил бы ещё раз и
 // уже изменённые ящики. Их запускают заново из раздела, с проверкой.
 const NO_RETRY_JOBS = new Set(['axigen_action','server_action']);
-const JOBLBL = {backup:'Резервное копирование',restore:'Восстановление',export:'Экспорт',import_pst:'Импорт PST',test:'Проверка подключения',retention:'Очистка (ретеншн)',verify:'Проверка целостности',analyze:'Глубокий анализ писем',sync_employees:'Синхронизация сотрудников',storage_convert:'Шифрование копии',check_logins:'Проверка паролей',replicate:'Копия вне сервера',db_snapshot:'Снимок базы',search_index:'Индексация поиска',dedup_report:'Отчёт об одинаковых вложениях',cleanup:'Удаление архивов и прежних копий',backup_all:'Копирование всех ящиков по очереди',quarantine_check:'Сравнение прежней копии с новой',quarantine_rescue:'Возврат писем из прежней копии',folders_check:'Проверка папок на сервере',search_reindex:'Переиндексация поиска',axigen_sync:'Сверка с сервером Axigen',axigen_action:'Действия на сервере Axigen',server_action:'Действия с ящиками на сервере',server_sync:'Сверка с почтовым сервером',reply_index:'Индекс ответов на письма',case_export:'Выгрузка дела',search_attach:'Чтение текста вложений',restore_drill:'Проверка восстановления'};
+const JOBLBL = {history:'Версии архива',native:'Копирование через API',backup:'Резервное копирование',restore:'Восстановление',export:'Экспорт',import_pst:'Импорт PST',test:'Проверка подключения',retention:'Очистка (ретеншн)',verify:'Проверка целостности',analyze:'Глубокий анализ писем',sync_employees:'Синхронизация сотрудников',storage_convert:'Шифрование копии',check_logins:'Проверка паролей',replicate:'Копия вне сервера',db_snapshot:'Снимок базы',search_index:'Индексация поиска',dedup_report:'Отчёт об одинаковых вложениях',cleanup:'Удаление архивов и прежних копий',backup_all:'Копирование всех ящиков по очереди',quarantine_check:'Сравнение прежней копии с новой',quarantine_rescue:'Возврат писем из прежней копии',folders_check:'Проверка папок на сервере',search_reindex:'Переиндексация поиска',axigen_sync:'Сверка с сервером Axigen',axigen_action:'Действия на сервере Axigen',server_action:'Действия с ящиками на сервере',server_sync:'Сверка с почтовым сервером',reply_index:'Индекс ответов на письма',case_export:'Выгрузка дела',search_attach:'Чтение текста вложений',restore_drill:'Проверка восстановления'};
 function cvar(n,f){ const v=getComputedStyle(document.documentElement).getPropertyValue(n).trim(); return v||f; }
 function fmtNum(n){ return Number(n||0).toLocaleString(UI_LOCALE); }
 function trunc(s,n){ s=String(s==null?'':s); return s.length>n? s.slice(0,n-1)+'…':s; }
@@ -349,12 +349,14 @@ const RP_KINDS=[['0','Только личные'],['0,4','Личные и иск
 
 /** Длительность по-человечески: «2 ч 15 мин», «3 д 4 ч». */
 function fmtDur(s){
-  if(s==null || isNaN(s)) return '—';
+  if(s==null || !Number.isFinite(Number(s))) return '—';
   s=Math.max(0,Math.round(s));
   if(s<60) return t('{} с', s);
-  if(s<3600) return t('{} мин', Math.round(s/60));
-  if(s<86400){ const hh=Math.floor(s/3600), mm=Math.round((s%3600)/60); return mm?t('{} ч {} мин', hh, mm):t('{} ч', hh); }
-  const d=Math.floor(s/86400), hh=Math.round((s%86400)/3600); return hh?t('{} д {} ч', d, hh):t('{} д', d);
+  const minutes=Math.round(s/60);
+  if(minutes<60) return t('{} мин', minutes);
+  if(minutes<1440){ const hh=Math.floor(minutes/60), mm=minutes%60; return mm?t('{} ч {} мин', hh, mm):t('{} ч', hh); }
+  const hours=Math.round(s/3600), d=Math.floor(hours/24), hh=hours%24;
+  return hh?t('{} д {} ч', d, hh):t('{} д', d);
 }
 function fmtPct(v){ return v==null?'—':(Number(v).toLocaleString(UI_LOCALE,{maximumFractionDigits:1})+'%'); }
 /** Изменение к прошлому периоду: стрелка и цвет — «хорошо» или «плохо» (better: 'up' | 'down'). */

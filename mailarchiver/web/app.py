@@ -30,7 +30,9 @@ from .bulk_api import router as bulk_router
 from .cases_api import router as cases_router
 from .axigen_api import router as axigen_router
 from .mailservers_api import router as mailservers_router
+from .recovery_api import router as recovery_router
 from .replies_api import router as replies_router
+from .insights_api import router as insights_router
 from .webmail_api import router as webmail_router
 from .push_api import router as push_router
 from .server_api import router as server_router
@@ -194,6 +196,8 @@ def create_app() -> FastAPI:
     app.include_router(server_router)
     app.include_router(mailservers_router)
     app.include_router(replies_router)
+    app.include_router(insights_router)
+    app.include_router(recovery_router)
     app.include_router(cases_router)
     app.include_router(webmail_router)
     app.include_router(push_router)

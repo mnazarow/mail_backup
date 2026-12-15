@@ -39,6 +39,7 @@ import tracemalloc
 import zlib
 from email import policy
 from email.message import EmailMessage
+from pathlib import Path
 
 import pytest
 
@@ -292,7 +293,7 @@ def test_format_is_told_by_pages_not_by_version(box, tmp_path):
     path, original, _expect, tmp = box
     copy = str(tmp / "versions.ost")
     pst_tools.to_4k(path, copy, compress=True, ost=True)
-    data = bytearray(open(copy, "rb").read())
+    data = bytearray(Path(copy).read_bytes())
     for version in (24, 36, 37, 60):
         struct.pack_into("<H", data, 10, version)
         target = tmp_path / f"v{version}.ost"
@@ -304,7 +305,7 @@ def test_format_is_told_by_pages_not_by_version(box, tmp_path):
     with pytest.raises(rd.PstReadError):
         rd.PstReader(str(tmp_path / "v23.ost"))
     # обычный файл с номером версии «как у больших страниц» остаётся обычным
-    plain = bytearray(open(path, "rb").read())
+    plain = bytearray(Path(path).read_bytes())
     struct.pack_into("<H", plain, 10, 36)
     (tmp_path / "plain36.pst").write_bytes(plain)
     with rd.PstReader(str(tmp_path / "plain36.pst")) as pst:
@@ -327,7 +328,7 @@ def test_page_kind_needs_both_type_bytes(box, heavy, tmp_path):
 
     # Обычный файл с версией «как у больших страниц»: сначала пробуется страница в 4 КБ. Корень
     # B-дерева узлов переносится в конец файла — за ним появляется место, где был бы её трейлер.
-    data = bytearray(open(box[0], "rb").read())
+    data = bytearray(Path(box[0]).read_bytes())
     root = struct.unpack_from("<Q", data, 0xB4 + 44)[0]
     page = bytes(data[root:root + 512])
     data += bytes(-len(data) % 512)
@@ -350,7 +351,7 @@ def test_page_kind_needs_both_type_bytes(box, heavy, tmp_path):
 
     # Файл с большими страницами и версией прежнего .ost: сначала пробуется страница в 512 байт.
     # Её трейлер пришёлся бы на свободное место корня B-дерева узлов (записей в корне мало).
-    data = bytearray(open(heavy[1], "rb").read())
+    data = bytearray(Path(heavy[1]).read_bytes())
     root = struct.unpack_from("<Q", data, 0xB4 + 44)[0]
     count, _limit, entry, level = struct.unpack_from("<HHBB", data, root + 4056)
     assert level and count * entry <= 496
@@ -415,7 +416,7 @@ def test_ost_root_is_the_mailbox_subtree(tmp_path, monkeypatch, fixed_nid):
     copy = str(tmp_path / "like.ost")
     pst_tools.to_4k(path, copy, ost=True)
     _strict(copy)
-    old = bytearray(open(path, "rb").read())           # .ost прежних версий Outlook устроен так же
+    old = bytearray(Path(path).read_bytes())           # .ost прежних версий Outlook устроен так же
     old[8:10] = b"SO"
     (tmp_path / "old.ost").write_bytes(old)
     for name in (copy, str(tmp_path / "old.ost")):
@@ -987,7 +988,7 @@ def test_block_named_several_times_is_read_once(victim, tmp_path, monkeypatch):
 
     # сумма блока не сходится: он читается, как и прежде, а повреждение одно, не по числу ссылок
     _set_tree(target, tree, _xblock([leaf] * limit))
-    data = bytearray(open(target, "rb").read())
+    data = bytearray(Path(target).read_bytes())
     struct.pack_into("<I", data, leaf_at + pst_tools._block_span(stored) - 20, 1)
     with open(target, "wb") as fh:
         fh.write(data)
@@ -1087,7 +1088,7 @@ def test_random_damage_never_crashes_or_hangs(tmp_path):
     pst_tools.to_4k(small, copy, compress=True)
     strict = _strict(copy)
     assert sum(1 for _ib, cb, inflated, _cref in strict.bbt.values() if cb != inflated) >= 2
-    original = open(copy, "rb").read()
+    original = Path(copy).read_bytes()
     first = min(ib for ib, _cb, _inflated, _cref in strict.bbt.values())
     rnd = random.Random(8)
     started = time.monotonic()

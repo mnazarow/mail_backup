@@ -190,6 +190,7 @@ def _fetch(svc, url: str) -> bytes:
         with opener.open(req, timeout=TIMEOUT) as resp:
             return resp.read(MAX_RESPONSE)
     except urllib.error.HTTPError as exc:
+        exc.close()
         raise SamlError(f"{urllib.parse.urlsplit(url).netloc}: HTTP {exc.code}") from None
     except (urllib.error.URLError, OSError) as exc:
         raise SamlError(f"нет связи с {urllib.parse.urlsplit(url).netloc}: {getattr(exc, 'reason', exc)}") from None

@@ -168,7 +168,10 @@ class S3Client:
         self.hostname = parts.hostname
         self.port = parts.port
         self.base_path = (parts.path or "").rstrip("/")
-        self._local = threading.local()
+        # Пулы загрузки создаются для каждой группы файлов. В threading.local
+        # соединение терялось при выходе работника до вызова close() в основном потоке.
+        self._connections: Dict[threading.Thread, http.client.HTTPConnection] = {}
+        self._lock = threading.Lock()
 
     # -- адресация ------------------------------------------------------------
     def _connect_host(self) -> str:
@@ -200,32 +203,47 @@ class S3Client:
 
     # -- соединения --------------------------------------------------------------
     def _conn(self) -> http.client.HTTPConnection:
-        conn = getattr(self._local, "conn", None)
-        if conn is None:
-            host = self._connect_host()
-            if self.https:
-                ctx = ssl.create_default_context()
-                if not self.cfg.verify_ssl:
-                    ctx.check_hostname = False
-                    ctx.verify_mode = ssl.CERT_NONE
-                conn = http.client.HTTPSConnection(host, self.port or 443, timeout=self.cfg.timeout,
-                                                   context=ctx)
-            else:
-                conn = http.client.HTTPConnection(host, self.port or 80, timeout=self.cfg.timeout)
-            self._local.conn = conn
+        thread = threading.current_thread()
+        with self._lock:
+            conn = self._connections.get(thread)
+            if conn is not None:
+                return conn
+            # Не накапливать открытые сокеты завершённых пулов до конца всего архива.
+            retired = [self._connections.pop(owner) for owner in tuple(self._connections) if not owner.is_alive()]
+        for previous in retired:
+            self._close_conn(previous)
+        host = self._connect_host()
+        if self.https:
+            ctx = ssl.create_default_context()
+            if not self.cfg.verify_ssl:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            conn = http.client.HTTPSConnection(host, self.port or 443, timeout=self.cfg.timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, self.port or 80, timeout=self.cfg.timeout)
+        with self._lock:
+            self._connections[thread] = conn
         return conn
 
+    @staticmethod
+    def _close_conn(conn: http.client.HTTPConnection) -> None:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
     def _drop_conn(self) -> None:
-        conn = getattr(self._local, "conn", None)
-        self._local.conn = None
+        with self._lock:
+            conn = self._connections.pop(threading.current_thread(), None)
         if conn is not None:
-            try:
-                conn.close()
-            except Exception:  # noqa: BLE001
-                pass
+            self._close_conn(conn)
 
     def close(self) -> None:
-        self._drop_conn()
+        with self._lock:
+            connections = self._connections
+            self._connections = {}
+        for conn in connections.values():
+            self._close_conn(conn)
 
     # -- запрос с подписью и повторами -------------------------------------------
     def _send(self, method: str, path: str, query: Optional[dict], body: bytes,
@@ -258,12 +276,12 @@ class S3Client:
         last_error = ""
         for attempt in range(RETRIES + 1):
             try:
-                resp = self._send(method, path, query, body, extra_signed)
-                data = resp.read()
-                status = resp.status
-                headers = {k.lower(): v for k, v in resp.getheaders()}
-                if resp.will_close:
-                    self._drop_conn()
+                with self._send(method, path, query, body, extra_signed) as resp:
+                    data = resp.read()
+                    status = resp.status
+                    headers = {k.lower(): v for k, v in resp.getheaders()}
+                    if resp.will_close:
+                        self._drop_conn()
             except (OSError, http.client.HTTPException) as exc:
                 self._drop_conn()
                 last_error = f"{type(exc).__name__}: {exc}"
@@ -408,6 +426,7 @@ class S3Client:
         tmp = dest + ".part" if dest else None
         last_exc: Optional[BaseException] = None
         for attempt in range(RETRIES + 1):
+            resp = None
             try:
                 resp = self._send("GET", path, None, b"")
                 if resp.status != 200:
@@ -435,7 +454,7 @@ class S3Client:
                 if expected is not None and int(expected) != got:
                     raise ReplicaError(f"Файл {key} скачан не полностью ({got} из {expected} байт).",
                                        retryable=True)
-                if tmp:
+                if tmp and dest:
                     os.replace(tmp, dest)
                 if resp.will_close:
                     self._drop_conn()
@@ -453,6 +472,8 @@ class S3Client:
                     raise ReplicaError(f"Не удалось скачать {key}: {exc}", retryable=True) from exc
                 time.sleep(2 ** attempt)
             finally:
+                if resp is not None:
+                    resp.close()
                 if tmp and os.path.exists(tmp):
                     try:
                         os.unlink(tmp)

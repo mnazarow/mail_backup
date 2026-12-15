@@ -122,6 +122,8 @@ def setup_logging(log_dir: str, level: str = "INFO", to_stdout: bool = True) -> 
     # Удаляем существующие хендлеры (важно при перезапуске в тестах/reload)
     for h in list(root.handlers):
         root.removeHandler(h)
+        if h.name == "mailarchiver.rotating" and isinstance(h, logging.handlers.RotatingFileHandler):
+            h.close()
 
     fmt = logging.Formatter(
         "%(asctime)s [%(levelname)-7s] %(name)s: %(message)s",
@@ -137,6 +139,7 @@ def setup_logging(log_dir: str, level: str = "INFO", to_stdout: bool = True) -> 
             backupCount=10,
             encoding="utf-8",
         )
+        file_handler.set_name("mailarchiver.rotating")
         file_handler.setLevel(numeric_level)
         file_handler.setFormatter(fmt)
         root.addHandler(file_handler)

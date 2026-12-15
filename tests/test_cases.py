@@ -117,7 +117,8 @@ def test_case_export_zip(world):
     assert res["count"] == 2 and not res["errors"]
     path = res["path"]
     assert os.path.dirname(path) == svc.cfg.exports_dir
-    data = open(path, "rb").read()
+    with open(path, "rb") as fh:
+        data = fh.read()
     assert hashlib.sha256(data).hexdigest() == res["sha256"]
     with zipfile.ZipFile(path) as zf:
         names = zf.namelist()

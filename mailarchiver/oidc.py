@@ -108,7 +108,8 @@ def _http(svc, url: str, data: Optional[Dict[str, str]] = None, auth: Optional[T
         with opener.open(req, timeout=TIMEOUT) as resp:
             raw = resp.read(MAX_RESPONSE)
     except urllib.error.HTTPError as exc:
-        text = exc.read(2000).decode("utf-8", "replace") if exc.fp else ""
+        with exc:
+            text = exc.read(2000).decode("utf-8", "replace") if exc.fp else ""
         raise OidcError(f"{urllib.parse.urlsplit(url).netloc}: HTTP {exc.code} {text[:300]}") from None
     except (urllib.error.URLError, OSError) as exc:
         raise OidcError(f"нет связи с {urllib.parse.urlsplit(url).netloc}: {getattr(exc, 'reason', exc)}") from None

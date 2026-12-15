@@ -49,7 +49,7 @@ def params_md():
             hp = PARAM_HELP.get(full)
             if not hp:
                 continue
-            lines.append(f"### {hp['title']}  \n`{full}`")
+            lines.append(f"### {hp['title']}\n`{full}`")
             lines.append("")
             lines.append(hp.get("help", ""))
             lines.append("")

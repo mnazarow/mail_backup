@@ -76,6 +76,15 @@ def _prelude(*chunks):
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="нет node")
+def test_sla_rounding_carries_minutes_and_hours(tmp_path):
+    prelude = _prelude(_cut(_src("analytics.js"), "function fmtDur("))
+    out = _run_node(tmp_path, prelude, """
+      out.values = [null, Infinity, -1, 59, 61, 3569, 3570, 3599, 7199, 86399, 172799].map(ctx.fmtDur);
+    """)
+    assert out["values"] == ["—", "—", "0 с", "59 с", "1 мин", "59 мин", "1 ч", "1 ч", "2 ч", "1 д", "2 д"]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="нет node")
 def test_mail_wait_is_single_and_paused_in_hidden_tab(tmp_path):
     """Раньше каждая смена ящика и каждый возврат в «Почту» добавляли ожидание новой почты (до 25 с), не прерывая
     прежнее: через десяток переходов их висело полтора десятка, новая почта приходила через минуты, а соединения

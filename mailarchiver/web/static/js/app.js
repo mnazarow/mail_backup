@@ -418,9 +418,11 @@ function showRecoveryCodes(codes, reloadAfter){
 // меняет настроек и ничего не удаляет — это же проверяет и сервер.
 const NAV = [
   {id:'dashboard', icon:'📊', title:'Дашборд', roles:'aom'},
+  {id:'recovery', icon:'🛟', title:'Здоровье архива', roles:'a'},
   {id:'analytics', icon:'📈', title:'Аналитика', roles:'ao'},
   {id:'mailanalytics', icon:'🔎', title:'Аналитика писем', roles:'a'},
   {id:'replies', icon:'↩️', title:'Ответы на письма', roles:'am'},
+  {id:'insights', icon:'🗂️', title:'Обращения', roles:'a'},
   {id:'cases', icon:'⚖️', title:'Дела', roles:'a'},
   {id:'mail', icon:'📧', title:'Почта', roles:'am'},
   {id:'accounts', icon:'📬', title:'Почтовые ящики', roles:'ao'},
@@ -627,7 +629,7 @@ function route(){
   if(view!=='mail'){ mailResetTitle(); mailPushStop(); }
   const content=$('#content');
   // почтовому клиенту нужна вся ширина экрана — три колонки в 1240px тесно
-  content.classList.toggle('wide', view==='mail' || view==='docs');
+  content.classList.toggle('wide', view==='mail' || view==='docs' || view==='insights');
   // Каждый переход рисует в СВОЙ контейнер. Медленный ответ прежнего раздела
   // (аналитика, поиск) раньше дорисовывался поверх нового: заголовок «Логи»,
   // а на экране аналитика. Теперь он пишет в уже отцепленный узел.
@@ -636,7 +638,7 @@ function route(){
   content.appendChild(c);
   State.routeSeq=(State.routeSeq||0)+1;
   const seq=State.routeSeq;
-  const map={dashboard:viewDashboard,analytics:viewAnalytics,mailanalytics:viewMailAnalytics,replies:viewReplies,cases:viewCases,mail:viewMail,accounts:viewAccounts,employees:viewEmployees,jobs:viewJobs,exports:viewExports,schedules:viewSchedules,axigen:viewAxigen,mailservers:viewMailservers,server:viewServer,logs:viewLogs,settings:viewSettings,users:viewUsers,security:viewSecurity,audit:viewAudit,docs:viewDocs};
+  const map={dashboard:viewDashboard,recovery:viewRecovery,analytics:viewAnalytics,mailanalytics:viewMailAnalytics,replies:viewReplies,insights:renderInsights,cases:viewCases,mail:viewMail,accounts:viewAccounts,employees:viewEmployees,jobs:viewJobs,exports:viewExports,schedules:viewSchedules,axigen:viewAxigen,mailservers:viewMailservers,server:viewServer,logs:viewLogs,settings:viewSettings,users:viewUsers,security:viewSecurity,audit:viewAudit,docs:viewDocs};
   const fn=map[view]||viewDashboard;
   Promise.resolve().then(()=>fn(c)).catch(e=>viewFailed(c, seq, e));
 }

@@ -312,6 +312,7 @@ def test_metadata_and_check(client, idp, monkeypatch):
         assert "sso_error" in r.headers["location"]
     finally:
         srv.shutdown()
+        srv.server_close()
     assert re.match(r"^[0-9A-F:]+$", saml.cert_info(idp.pem)["sha256"])
 
 

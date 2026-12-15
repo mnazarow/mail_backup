@@ -582,7 +582,8 @@ def smime_status(svc, account: Account, row) -> Optional[Dict]:
                 out["error"] = (r2.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:][0][:300] \
                     if r2.stderr else ""
         if os.path.exists(cert):
-            pem = open(cert, "rb").read()
+            with open(cert, "rb") as fh:
+                pem = fh.read()
             out["signer"] = _cert_info(pem)
             sender = (row["from_addr"] or "").strip().lower()
             out["matches_sender"] = bool(sender) and sender in [e.lower() for e in out["signer"].get("emails") or []]
@@ -767,6 +768,13 @@ class ManageSieve:
             self.sock = SIEVE_CONNECT(host, int(port), timeout)
         else:
             self.sock = socket.create_connection((host, int(port)), timeout=timeout)
+        try:
+            self._negotiate(host, port, security)
+        except BaseException:
+            self.sock.close()
+            raise
+
+    def _negotiate(self, host: str, port: int, security: str) -> None:
         if security == "ssl":
             self.sock = ssl.create_default_context().wrap_socket(self.sock, server_hostname=host)
         self.buf = b""
@@ -917,7 +925,11 @@ def _sieve_connect(svc, account: Account, st: Dict) -> ManageSieve:
         raise ValidationError(f"Нет связи с сервером Sieve {host}:{st['port']}: {exc}",
                               hint="ManageSieve обычно работает на порту 4190 (Dovecot Pigeonhole, Cyrus, Stalwart). "
                                    "Exchange, Gmail и Яндекс его не поддерживают.") from None
-    ms.login(account.username, account.password)
+    try:
+        ms.login(account.username, account.password)
+    except BaseException:
+        ms.close()
+        raise
     return ms
 
 

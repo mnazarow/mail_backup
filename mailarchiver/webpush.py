@@ -455,7 +455,8 @@ def _post(svc, endpoint: str, body: bytes, *, ttl: int = TTL_S, urgency: str = "
     except urllib.error.HTTPError as exc:
         text = ""
         try:
-            text = exc.read(300).decode("utf-8", "replace") if exc.fp else ""
+            with exc:
+                text = exc.read(300).decode("utf-8", "replace") if exc.fp else ""
         except Exception:  # noqa: BLE001
             pass
         return int(exc.code), f"HTTP {exc.code} {text}".strip()[:300]

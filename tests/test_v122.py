@@ -17,7 +17,8 @@ def test_interface_files_in_order(client):
     srcs = re.findall(r'<script src="/static/js/([\w.-]+)\?v=', html)
     assert srcs == ["theme.js", *JS_FILES]
     for name in JS_FILES:
-        text = open(os.path.join(STATIC_DIR, "js", name), encoding="utf-8").read()
+        with open(os.path.join(STATIC_DIR, "js", name), encoding="utf-8") as fh:
+            text = fh.read()
         assert '"use strict";' in text[:1200], name
         assert client.get(f"/static/js/{name}").status_code == 200
     assert re.findall(r"^boot\(\);", bundle_text(), re.M) == ["boot();"]

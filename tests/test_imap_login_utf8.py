@@ -39,7 +39,10 @@ class _Server:
             threading.Thread(target=self._session, args=(conn,), daemon=True).start()
 
     def _session(self, conn):
-        f = conn.makefile("rb")
+        with conn, conn.makefile("rb") as f:
+            self._dialog(conn, f)
+
+    def _dialog(self, conn, f):
 
         def send(text):
             conn.sendall(text.encode("utf-8") + b"\r\n")
@@ -81,7 +84,6 @@ class _Server:
             elif cmd == b"LOGOUT":
                 send("* BYE bye")
                 send(f"{tag} OK done")
-                conn.close()
                 return
             else:
                 send(f"{tag} OK done")
@@ -177,7 +179,10 @@ class _SmtpServer:
             conn, _ = self.sock.accept()
         except OSError:
             return
-        f = conn.makefile("rb")
+        with conn, conn.makefile("rb") as f:
+            self._dialog(conn, f)
+
+    def _dialog(self, conn, f):
 
         def send(text):
             conn.sendall(text.encode() + b"\r\n")
@@ -202,7 +207,6 @@ class _SmtpServer:
                 send("235 ok" if pw == PASSWORD else "535 bad")
             elif up.startswith(b"QUIT"):
                 send("221 bye")
-                conn.close()
                 return
             else:
                 send("250 ok")

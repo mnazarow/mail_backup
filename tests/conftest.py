@@ -47,7 +47,10 @@ def services(cfg):
     svc = Services(cfg)
     svc.setup()
     # НЕ запускаем очередь/планировщик — тестируем компоненты изолированно
-    return svc
+    try:
+        yield svc
+    finally:
+        svc.stop()
 
 
 #: Заголовок, который интерфейс шлёт на каждый запрос к API (см. web/proxy.py:

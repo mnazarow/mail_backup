@@ -523,7 +523,8 @@ def test_draft_attachments_encrypted_at_rest(box):
     d = _draft(svc, acc)
     wm.add_attachment(svc, d["id"], "admin:adm", "секрет.txt", "text/plain", io.BytesIO("тайна".encode()))
     path = os.path.join(wm._draft_dir(svc, d["id"]), "1.bin")
-    assert "тайна".encode() not in open(path, "rb").read()
+    with open(path, "rb") as fh:
+        assert "тайна".encode() not in fh.read()
     row = wm.get_draft_row(svc, d["id"], "admin:adm")
     msg, _rcpts, _atts = wm.build_message(svc, acc, row, wm.get_identity(svc, acc))
     assert [p.get_payload(decode=True) for p in msg.iter_attachments()] == ["тайна".encode()]

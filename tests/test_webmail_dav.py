@@ -137,10 +137,36 @@ class Dav(BaseHTTPRequestHandler):
 @pytest.fixture()
 def dav():
     Dav.puts = {}
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Dav)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{srv.server_address[1]}"
-    srv.shutdown()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Dav) as srv:
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{srv.server_address[1]}"
+        finally:
+            srv.shutdown()
+            thread.join()
+
+
+def test_redirect_and_truncated_error_release_responses(monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from urllib.error import HTTPError
+    from urllib.request import OpenerDirector
+
+    first = BytesIO(b"redirect")
+    second = BytesIO(b"x" * 70000)
+
+    def respond(self, req, timeout):
+        if req.full_url.endswith("/start"):
+            raise HTTPError(req.full_url, 307, "redirect", {"Location": "/end"}, first)
+        assert first.closed
+        raise HTTPError(req.full_url, 403, "forbidden", {}, second)
+
+    monkeypatch.setattr(OpenerDirector, "open", respond)
+    account = SimpleNamespace(username="user", password="pw")
+    status, _, body, url = wdav._request(account, "PROPFIND", "https://dav.invalid/start")
+    assert status == 403 and url == "https://dav.invalid/end"
+    assert len(body) == 65536 and second.closed
 
 
 def test_discover_contacts_events(box, dav, monkeypatch):

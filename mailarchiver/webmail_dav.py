@@ -88,10 +88,12 @@ def _request(account: Account, method: str, url: str, body: bytes = b"", depth: 
             with opener.open(req, timeout=TIMEOUT) as resp:
                 return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read(MAX_RESPONSE), url
         except urllib.error.HTTPError as exc:
-            if exc.code in (301, 302, 303, 307, 308) and exc.headers.get("Location"):
-                url = urljoin(url, exc.headers["Location"])
-                continue
-            return exc.code, {k.lower(): v for k, v in (exc.headers or {}).items()}, exc.read(65536) if exc.fp else b"", url
+            with exc:
+                if exc.code in (301, 302, 303, 307, 308) and exc.headers.get("Location"):
+                    url = urljoin(url, exc.headers["Location"])
+                    continue
+                headers = {k.lower(): v for k, v in (exc.headers or {}).items()}
+                return exc.code, headers, exc.read(65536) if exc.fp else b"", url
         except (urllib.error.URLError, OSError) as exc:
             raise ValidationError(f"Сервер календаря и контактов не отвечает: {getattr(exc, 'reason', exc)}") from None
     raise ValidationError("Слишком много перенаправлений на сервере календаря и контактов.")

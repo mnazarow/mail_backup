@@ -14,6 +14,7 @@ import struct
 import time
 from email import policy
 from email.message import EmailMessage
+from pathlib import Path
 
 import pytest
 
@@ -331,7 +332,7 @@ def test_encrypted_files_read_the_same(sample, method):
     path, _expect, tmp = sample
     coded = str(tmp / f"crypt{method}.pst")
     pst_tools.encrypt_copy(path, coded, method)
-    assert open(coded, "rb").read() != open(path, "rb").read()
+    assert Path(coded).read_bytes() != Path(path).read_bytes()
     with rd.PstReader(coded) as pst:
         assert pst.crypt == method and "шифрование" in pst.describe()
     plain, coded_mails = _read_all(path), _read_all(coded)
@@ -667,12 +668,12 @@ def test_smime_and_non_mail_items(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 def test_not_a_pst_and_unsupported(tmp_path, sample):
     path, _expect, _tmp = sample
-    head = open(path, "rb").read(0x4600)
+    whole = Path(path).read_bytes()
+    head = whole[:0x4600]
     cases = {"empty.pst": b"", "text.pst": b"just some text" * 100, "short.pst": head[:300]}
     client = bytearray(head)
     client[8:10] = b"AB"                               # не хранилище писем
     cases["oab.pst"] = bytes(client)
-    whole = open(path, "rb").read()
     nbt_root = struct.unpack_from("<Q", whole, 0xB4 + 44)[0]
     four_k = bytearray(whole)
     struct.pack_into("<HH", four_k, 8, 0x4F53, 36)     # .ost Outlook 2013: блоки и страницы по 4 КБ
@@ -693,7 +694,7 @@ def test_not_a_pst_and_unsupported(tmp_path, sample):
     with rd.PstReader(str(tmp_path / "old.ost")) as pst:
         assert ".ost" in pst.describe() and sum(f.count for f in pst.folders()) == 44
     truncated = tmp_path / "truncated.pst"
-    truncated.write_bytes(open(path, "rb").read()[:0x8000])
+    truncated.write_bytes(whole[:0x8000])
     with pytest.raises(rd.PstReadError):
         rd.PstReader(str(truncated))
 
@@ -721,7 +722,7 @@ def test_random_damage_never_crashes_or_hangs(tmp_path, sample):
     path, _expect, _tmp = sample
     small = _export(tmp_path, [_mail("INBOX", b"Subject: a\r\nTo: x@y.z\r\n\r\nbody one"),
                                _mail("INBOX/Sub", b"Subject: b\r\n\r\nbody two" + b"z" * 20000)], "small.pst")
-    original = open(small, "rb").read()
+    original = Path(small).read_bytes()
     rnd = random.Random(8)
     started = time.monotonic()
     opened = 0
@@ -1208,7 +1209,7 @@ def test_import_api_accepts_target_and_validates_options(client, sample):
     aid = client.post("/api/accounts", json={"name": "Иванов", "host": "h", "port": 993,
                                              "username": "ivanov@x.ru", "password": "p"}).json()["id"]
     svc = client.app.state.services
-    data = open(sample[0], "rb").read()
+    data = Path(sample[0]).read_bytes()
 
     def post(**form):
         return client.post(f"/api/accounts/{aid}/import-pst", data=form,

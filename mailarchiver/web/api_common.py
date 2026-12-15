@@ -113,6 +113,8 @@ def _ensure_mailbox_server_action(svc, user: dict, account_id: int) -> None:
 def _foreign_target(user: dict, row) -> bool:
     """Задание возвращает письма в ящик, который этому сотруднику не принадлежит (так администратор
     передаёт переписку уволенного коллеге): сотруднику такое задание не показывается вовсе."""
+    if row is not None and row["type"] in (JobType.HISTORY, JobType.NATIVE, JobType.COLD):
+        return True
     if row is None or row["type"] != JobType.RESTORE:
         return False
     target = int(roles.job_params(row).get("target_account_id") or 0)

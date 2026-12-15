@@ -112,6 +112,8 @@ table.t td{padding:9px 12px;border:1px solid var(--bd);vertical-align:top}
   <a href="#trouble">20. Устранение неполадок</a>
   <a href="#faq">21. Частые вопросы</a>
   <a href="#api">22. API</a>
+  <a href="#recovery">23. Здоровье архива</a>
+  <a href="#insights">24. Обращения</a>
 </nav>
 <main class="content">
 
@@ -1743,6 +1745,69 @@ cron-выражение подставится само. Для особых с�
     <p class="pmeta">Пример: <code>30</code> · По умолчанию: <code>30</code></p>
   </div></div>
 </div>
+<h3 class="pg">🛟 Версии и восстановление</h3>
+<div class="ptable">
+<div class="prow">
+  <div class="pname"><span class="ptitle">Каталоги версий</span><code>history.roots</code></div>
+  <div class="pdesc"><p>Существующие отдельные каталоги вне рабочих данных. Задаются только в config.yaml.</p>
+    <p class="prec">💡 Используйте разные носители с поддержкой жёстких ссылок.</p>
+    <p class="pmeta">Пример: <code>[/mnt/history-a, /mnt/history-b]</code> · По умолчанию: <code>[]</code></p>
+  </div></div>
+<div class="prow">
+  <div class="pname"><span class="ptitle">Расписание версий</span><code>history.cron</code></div>
+  <div class="pdesc"><p>Время создания версий всех включённых ящиков и снимков дополнительных источников.</p>
+    <p class="prec">💡 Оставьте время на завершение копирования по IMAP.</p>
+    <p class="pmeta">Пример: <code>0 3 * * *</code></p>
+  </div></div>
+<div class="prow">
+  <div class="pname"><span class="ptitle">Расписание внешней копии версий</span><code>history.cold_cron</code></div>
+  <div class="pdesc"><p>Отправляет завершённые версии в отдельный каталог подготовленной внешней копии.</p>
+    <p class="prec">💡 Для запуска включите внешнюю копию и проверьте её назначение.</p>
+    <p class="pmeta">Пример: <code>0 6 * * 0</code></p>
+  </div></div>
+<div class="prow">
+  <div class="pname"><span class="ptitle">Дополнительные источники</span><code>history.native</code></div>
+  <div class="pdesc"><p>Номер ящика и источник через двоеточие. Поддерживаются graph, gmail, ews, caldav, carddav, sieve и acl.</p>
+    <p class="prec">💡 Сначала проверьте доступ к источнику вручную.</p>
+    <p class="pmeta">Пример: <code>[1:graph, 2:caldav]</code> · По умолчанию: <code>[]</code></p>
+  </div></div>
+<div class="prow">
+  <div class="pname"><span class="ptitle">Сжатие версий</span><code>history.compression</code></div>
+  <div class="pdesc"><p>Способ сжатия новых блоков перед шифрованием.</p>
+    <p class="prec">💡 Уже записанные блоки сохранят прежний формат.</p>
+    <p class="pmeta">Пример: <code>zstd</code> · По умолчанию: <code>gzip</code></p>
+  </div></div>
+<div class="prow">
+  <div class="pname"><span class="ptitle">Проверка новой версии</span><code>history.verify_after</code></div>
+  <div class="pdesc"><p>Перечитать записанные объекты и сверить размер и SHA-256.</p>
+    <p class="prec">💡 Оставьте проверку включённой.</p>
+    <p class="pmeta">Пример: <code>true</code> · По умолчанию: <code>true</code></p>
+  </div></div>
+<div class="prow">
+  <div class="pname"><span class="ptitle">Автоматическое пробное восстановление</span><code>history.trial_after</code></div>
+  <div class="pdesc"><p>После записи каждой версии восстановить ящик во временную базу и проверить письма.</p>
+    <p class="prec">💡 Оцените запас места во временном каталоге.</p>
+    <p class="pmeta">Пример: <code>true</code> · По умолчанию: <code>false</code></p>
+  </div></div>
+<div class="prow">
+  <div class="pname"><span class="ptitle">Исправление файлов по предыдущей версии</span><code>history.heal_live</code></div>
+  <div class="pdesc"><p>Проверить и восстановить отсутствующие или повреждённые файлы по последней версии до следующего копирования.</p>
+    <p class="prec">💡 Сначала выполните ручную проверку.</p>
+    <p class="pmeta">Пример: <code>false</code> · По умолчанию: <code>false</code></p>
+  </div></div>
+<div class="prow">
+  <div class="pname"><span class="ptitle">Допустимый возраст копии</span><code>history.rpo_hours</code></div>
+  <div class="pdesc"><p>Возраст последней полной копии ящика в часах для отчёта о состоянии архива.</p>
+    <p class="prec">💡 Согласуйте порог с частотой копирования.</p>
+    <p class="pmeta">Пример: <code>24</code> · По умолчанию: <code>24</code></p>
+  </div></div>
+<div class="prow">
+  <div class="pname"><span class="ptitle">Целевое время восстановления</span><code>history.rto_minutes</code></div>
+  <div class="pdesc"><p>Время пробного восстановления одного ящика в минутах.</p>
+    <p class="prec">💡 Проверьте цель на самом большом ящике.</p>
+    <p class="pmeta">Пример: <code>60</code> · По умолчанию: <code>60</code></p>
+  </div></div>
+</div>
 <h3 class="pg">🛰️ Копия вне сервера и снимки базы</h3>
 <div class="ptable">
 <div class="prow">
@@ -1783,7 +1848,7 @@ cron-выражение подставится само. Для особых с�
   </div></div>
 <div class="prow">
   <div class="pname"><span class="ptitle">Защита от массового удаления, %</span><code>replica.max_delete_percent</code></div>
-  <div class="pdesc"><p>Если прогон собирается удалить в копии больше этой доли файлов, удаление не выполняется: так выглядит отключившийся диск с почтой, а не обычная очистка. Администратор видит предупреждение и кнопку «Разрешить удаление». Мелкие чистки (до 100 файлов) не блокируются. 100 — без защиты.</p>
+  <div class="pdesc"><p>Если прогон собирается удалить в копии больше этой доли файлов, удаление не выполняется: так выглядит отключившийся диск с почтой, а не обычная очистка. Администратор видит предупреждение и кнопку «Разрешить удаление». Порог рассчитывается отдельно для каждого ящика, включая маленькие. 100 — без защиты.</p>
     <p class="prec">💡 50. Если почти у всех ящиков срок хранения — несколько дней, поднимите до 70–80.</p>
     <p class="pmeta">Пример: <code>50</code> · По умолчанию: <code>50</code></p>
   </div></div>
@@ -2407,6 +2472,18 @@ cron-выражение подставится само. Для особых с�
   <div class="pdesc"><p>Начало и конец рабочего дня по часовому поясу планировщика («Планировщик → Часовой пояс»).</p>
     <p class="prec">💡 Как в организации, например 09:00-18:00.</p>
     <p class="pmeta">Пример: <code>09:00-18:00</code> · По умолчанию: <code>09:00-18:00</code></p>
+  </div></div>
+<div class="prow">
+  <div class="pname"><span class="ptitle">Праздничные дни</span><code>replies.holidays</code></div>
+  <div class="pdesc"><p>Даты нерабочих дней в календаре SLA. Указываются в config.yaml.</p>
+    <p class="prec">💡 Проверяйте даты на каждый год.</p>
+    <p class="pmeta">Пример: <code>2027-01-01</code> · По умолчанию: <code>[]</code></p>
+  </div></div>
+<div class="prow">
+  <div class="pname"><span class="ptitle">Дополнительные рабочие дни</span><code>replies.extra_workdays</code></div>
+  <div class="pdesc"><p>Даты перенесённых рабочих дней в календаре SLA. Указываются в config.yaml.</p>
+    <p class="prec">💡 Сверяйте с календарём организации.</p>
+    <p class="pmeta">Пример: <code>2027-02-06</code> · По умолчанию: <code>[]</code></p>
   </div></div>
 <div class="prow">
   <div class="pname"><span class="ptitle">Свои домены</span><code>replies.internal_domains</code></div>
@@ -3751,6 +3828,29 @@ MailArchiver делает три вещи:</p>
 <p>Скрипты обращаются к API с <b>API-токеном</b> в заголовке <code>Authorization: Bearer ma_…</code> (раздел
 «Пользователи»): ни cookie, ни заголовок <code>X-Requested-With</code> для них не нужны.</p>
 
+<h2 id="recovery">23. Здоровье архива и версии</h2>
+<p>Администратор видит возраст полных копий, свободное место, прогноз роста и результаты пробного восстановления.
+Кнопка оценки дублей считает письма по размеру и SHA-256. Она не удаляет файлы.</p>
+<p>Подготовьте отдельный диск с поддержкой жёстких ссылок и правами службы на запись. В config.yaml задайте
+<code>history.roots</code> вне рабочего каталога, например <code>["/mnt/archive-a", "/mnt/archive-b"]</code>.
+Для ежедневной записи установите <code>history.cron</code> в <code>"0 3 * * *"</code>, включите планировщик
+и перезапустите службу. Защитите ключи отдельно от копии. Автоматического удаления версий нет.</p>
+<ol><li>Выберите ящик, нажмите «Создать версию», дождитесь успешного завершения в очереди.</li>
+<li>Откройте «Восстановление на дату», выберите хранилище и точку. Дата означает конец дня UTC.</li>
+<li>Проверьте файлы и выполните пробное восстановление. Для записи задайте целевой ящик и отдельную папку,
+проверьте число писем и подтвердите план в течение 30 минут.</li></ol>
+<p>Возврат из версии создаёт письма в локальном архиве. Чтобы передать их на сервер IMAP, используйте
+операцию восстановления из архива. В «Других источниках» отдельно доступны Graph, Gmail, EWS, CalDAV,
+CardDAV, Sieve и права IMAP. Эти снимки не разрешают удаление оригиналов.</p>
+<h2 id="insights">24. Обращения</h2>
+<p>После индексации ответов откройте «Обращения». В карточке измените статус, назначьте ответственного,
+срок и приоритет. Задержки считаются с учётом рабочего времени. Закрывайте решённые вопросы явно.
+Автоматическое связывание опирается на почтовые заголовки и иногда пропускает связи.</p>
+<p>В отчёте выберите разбивку, период и показатели. Можно скачать Excel, PDF или CSV.
+Рассылка действует для завершённых календарных дней. Нужны включённый планировщик, активный администратор
+и SMTP с TLS. Режим за неделю отправляет отчёт в понедельник. Получатели видят адреса друг друга.</p>
+<p>Анализ последних 300 писем происходит локально. Результаты по правилам требуют проверки человеком.
+Дополнительная модель ONNX подключается администратором сервера.</p>
 <hr style="margin:40px 0;border:none;border-top:1px solid var(--bd)">
 <p class="cap">MailArchiver · документация сгенерирована из исходного кода, поэтому справочник параметров
 всегда соответствует установленной версии.</p>

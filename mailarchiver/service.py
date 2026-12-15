@@ -245,12 +245,12 @@ class Services:
         log.info("Сервис остановлен.")
 
     def _close_db(self) -> None:
-        """PostgreSQL (1.24.0): закрыть пул соединений (у SQLite закрывать нечего — файл)."""
-        if getattr(self.db, "is_pg", False):
+        """Закрыть соединение потока службы и, для PostgreSQL, пул соединений."""
+        if self.db is not None:
             try:
                 self.db.close_all()
             except Exception:  # noqa: BLE001
-                log.debug("Пул соединений PostgreSQL не закрыт", exc_info=True)
+                log.debug("Ошибка закрытия базы данных", exc_info=True)
 
     # -- настройки (БД переопределяет конфиг) --------------------------------
     def rt(self, section: str, key: str):

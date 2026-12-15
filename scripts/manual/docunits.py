@@ -10,7 +10,7 @@ def classify(xml, prev_kind=None):
     if xml.startswith("<w:tbl>"):
         if 'w:fill="0D1017"' in xml:
             kind = "CODE"
-        elif 'w:fill="ECF2FE"' in xml:
+        elif 'w:fill="ECF2FE"' in xml or '<w:left w:val="single" w:color="1F9D55" w:sz="24"/>' in xml:
             kind = "CALLOUT"
         elif 'w:fill="2F6FED"' in xml:
             kind = "TABLE"

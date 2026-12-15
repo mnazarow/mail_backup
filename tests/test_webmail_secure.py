@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 from email import policy
+from pathlib import Path
 
 import pytest
 
@@ -59,7 +60,7 @@ def test_sign_encrypt_and_decrypt(box, smtp):
     if shutil.which("openssl"):
         tmp = os.path.join(svc.cfg.tmp_dir, "s.eml")
         os.makedirs(svc.cfg.tmp_dir, exist_ok=True)
-        open(tmp, "wb").write(raw)
+        Path(tmp).write_bytes(raw)
         r = subprocess.run(["openssl", "smime", "-verify", "-noverify", "-in", tmp, "-out", os.devnull],
                            capture_output=True, check=False)
         assert r.returncode == 0, r.stderr
@@ -105,7 +106,7 @@ def _ca_pair(tmp_dir):
             .sign(key, hashes.SHA256()))
     path = os.path.join(tmp_dir, "ca.pem")
     os.makedirs(tmp_dir, exist_ok=True)
-    open(path, "wb").write(cert.public_bytes(serialization.Encoding.PEM))
+    Path(path).write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     return key, cert, path
 
 
@@ -294,6 +295,5 @@ def test_ui_needles():
     for needle in ('data-opt="smime_sign"', 'data-opt="smime_encrypt"', "mailPresendConfirm", "archivePickerDlg",
                    "mailSmimeSection", "mailShowDecrypted", "registerProtocolHandler", "mailComposeFromMailto"):
         assert needle in js, needle
-    html = open(os.path.join(os.path.dirname(__file__), "..", "mailarchiver", "web", "templates", "index.html"),
-                encoding="utf-8").read()
+    html = (Path(__file__).resolve().parents[1] / "mailarchiver/web/templates/index.html").read_text(encoding="utf-8")
     assert 'rel="manifest"' in html

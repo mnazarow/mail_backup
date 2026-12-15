@@ -34,7 +34,8 @@ def test_chapter_numbers_and_section_numbers():
     numbers = sorted(n for n, _t in ch.CHAPTERS.values())
     assert numbers == list(range(1, len(numbers) + 1)), numbers
     for f, n in ch.MD_NUM.items():
-        text = open(os.path.join(DOCS, f), encoding="utf-8").read()
+        with open(os.path.join(DOCS, f), encoding="utf-8") as fh:
+            text = fh.read()
         assert text.startswith(f"# {n}. "), f"{f}: первая строка не «# {n}. …»"
         fence = False
         for line in text.split("\n"):

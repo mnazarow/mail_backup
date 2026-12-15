@@ -18,6 +18,66 @@ from __future__ import annotations
 from typing import Dict, List
 
 PARAM_HELP: Dict[str, dict] = {
+    "history.roots": {
+        "restart": True, "title": "Каталоги версий",
+        "help": "Существующие отдельные каталоги вне рабочих данных. Задаются только в config.yaml.",
+        "recommend": "Используйте разные носители с поддержкой жёстких ссылок.",
+        "example": "[/mnt/history-a, /mnt/history-b]", "default": "[]",
+    },
+    "history.cron": {
+        "restart": True, "title": "Расписание версий",
+        "help": "Время создания версий всех включённых ящиков и снимков дополнительных источников.",
+        "recommend": "Оставьте время на завершение копирования по IMAP.",
+        "example": "0 3 * * *", "default": "",
+    },
+    "history.cold_cron": {
+        "restart": True, "title": "Расписание внешней копии версий",
+        "help": "Отправляет завершённые версии в отдельный каталог подготовленной внешней копии.",
+        "recommend": "Для запуска включите внешнюю копию и проверьте её назначение.",
+        "example": "0 6 * * 0", "default": "",
+    },
+    "history.native": {
+        "restart": True, "title": "Дополнительные источники",
+        "help": "Номер ящика и источник через двоеточие. Поддерживаются graph, gmail, ews, caldav, carddav, sieve и acl.",
+        "recommend": "Сначала проверьте доступ к источнику вручную.",
+        "example": "[1:graph, 2:caldav]", "default": "[]",
+    },
+    "history.compression": {
+        "restart": True, "title": "Сжатие версий",
+        "help": "Способ сжатия новых блоков перед шифрованием.",
+        "recommend": "Уже записанные блоки сохранят прежний формат.",
+        "example": "zstd", "default": "gzip",
+    },
+    "history.verify_after": {
+        "restart": True, "title": "Проверка новой версии",
+        "help": "Перечитать записанные объекты и сверить размер и SHA-256.",
+        "recommend": "Оставьте проверку включённой.",
+        "example": "true", "default": "true",
+    },
+    "history.trial_after": {
+        "restart": True, "title": "Автоматическое пробное восстановление",
+        "help": "После записи каждой версии восстановить ящик во временную базу и проверить письма.",
+        "recommend": "Оцените запас места во временном каталоге.",
+        "example": "true", "default": "false",
+    },
+    "history.heal_live": {
+        "restart": True, "title": "Исправление файлов по предыдущей версии",
+        "help": "Проверить и восстановить отсутствующие или повреждённые файлы по последней версии до следующего копирования.",
+        "recommend": "Сначала выполните ручную проверку.",
+        "example": "false", "default": "false",
+    },
+    "history.rpo_hours": {
+        "restart": True, "title": "Допустимый возраст копии",
+        "help": "Возраст последней полной копии ящика в часах для отчёта о состоянии архива.",
+        "recommend": "Согласуйте порог с частотой копирования.",
+        "example": "24", "default": "24",
+    },
+    "history.rto_minutes": {
+        "restart": True, "title": "Целевое время восстановления",
+        "help": "Время пробного восстановления одного ящика в минутах.",
+        "recommend": "Проверьте цель на самом большом ящике.",
+        "example": "60", "default": "60",
+    },
     # ---- server ----
     "server.host": {
         "restart": True,
@@ -649,6 +709,16 @@ PARAM_HELP: Dict[str, dict] = {
                  "«времени ответа в рабочих часах», сравнения «рабочее / нерабочее время» и срока в рабочих часах."),
         "recommend": "1-5 (понедельник — пятница).",
         "example": "1-5", "default": "1-5",
+    },
+    "replies.holidays": {
+        "title": "Праздничные дни",
+        "help": "Даты нерабочих дней в календаре SLA. Указываются в config.yaml.",
+        "recommend": "Проверяйте даты на каждый год.", "example": "2027-01-01", "default": "[]",
+    },
+    "replies.extra_workdays": {
+        "title": "Дополнительные рабочие дни",
+        "help": "Даты перенесённых рабочих дней в календаре SLA. Указываются в config.yaml.",
+        "recommend": "Сверяйте с календарём организации.", "example": "2027-02-06", "default": "[]",
     },
     "replies.work_hours": {
         "title": "Рабочее время",
@@ -1447,7 +1517,7 @@ PARAM_HELP: Dict[str, dict] = {
         "title": "Защита от массового удаления, %",
         "help": ("Если прогон собирается удалить в копии больше этой доли файлов, удаление не выполняется: "
                  "так выглядит отключившийся диск с почтой, а не обычная очистка. Администратор видит "
-                 "предупреждение и кнопку «Разрешить удаление». Мелкие чистки (до 100 файлов) не блокируются. "
+                 "предупреждение и кнопку «Разрешить удаление». Порог рассчитывается отдельно для каждого ящика, включая маленькие. "
                  "100 — без защиты."),
         "recommend": "50. Если почти у всех ящиков срок хранения — несколько дней, поднимите до 70–80.",
         "example": "50", "default": "50",
@@ -2071,6 +2141,9 @@ SETTINGS_SECTIONS: List[dict] = [
               "folder_include", "folder_exclude"]},
     {"section": "retention", "title": "Хранение и очистка", "icon": "🧹",
      "keys": ["enabled", "keep_days", "cron", "keep_last_runs"]},
+    {"section": "history", "title": "Версии и восстановление", "icon": "🛟",
+     "keys": ["roots", "cron", "cold_cron", "native", "compression", "verify_after", "trial_after",
+              "heal_live", "rpo_hours", "rto_minutes"]},
     {"section": "replica", "title": "Копия вне сервера и снимки базы", "icon": "🛰️",
      "keys": ["enabled", "target", "cron", "include_db", "db_snapshot_keep", "mirror_deletions",
               "max_delete_percent", "parallel", "verify_every_days", "timeout_s",
@@ -2108,7 +2181,7 @@ SETTINGS_SECTIONS: List[dict] = [
               "attachment_max_kb", "attachment_text_kb", "attachment_time_s",
               "ocr", "ocr_lang", "ocr_max_pages", "ocr_time_s"]},
     {"section": "replies", "title": "Ответы на письма", "icon": "↩️",
-     "keys": ["enabled", "sla_hours", "sla_business", "work_days", "work_hours", "internal_domains",
+     "keys": ["enabled", "sla_hours", "sla_business", "work_days", "work_hours", "holidays", "extra_workdays", "internal_domains",
               "exclude_senders", "match_subject"]},
     {"section": "webmail", "title": "Почтовый клиент", "icon": "✉️",
      "keys": ["enabled", "admin_actions", "mark_read", "auto_refresh_s", "max_attachments_mb", "save_sent",

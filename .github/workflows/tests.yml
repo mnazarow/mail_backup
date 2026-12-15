@@ -26,6 +26,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  quality:
+    name: Восстановление, отчёты и устойчивость индекса
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e '.[test,insights]' "playwright>=1.50,<2" "mypy>=1.14,<3" "onnx>=1.16,<2"
+      - name: Проверка локального поиска на тестовой модели
+        run: python scripts/qa/local_model.py
+      - name: Проверка типов новых модулей
+        run: >-
+          python -m mypy --ignore-missing-imports --follow-imports=silent --check-untyped-defs
+          mailarchiver/reports.py mailarchiver/recovery.py mailarchiver/web/recovery_api.py
+          mailarchiver/insights.py mailarchiver/insight_text.py mailarchiver/web/insights_api.py
+          mailarchiver/replica/history.py mailarchiver/key_backup.py mailarchiver/imap/resync.py
+          mailarchiver/native mailarchiver/replica/cold.py
+      - name: Проверка документов и локализации
+        run: |
+          python -m pytest -q tests/test_docs_generated.py tests/test_i18n.py
+          for file in mailarchiver/web/static/js/*.js; do node --check "$file"; done
+      - name: Проверка отката транзакции после аварии
+        run: python scripts/qa/archive_load.py --rows 100000
+      - name: Проверка интерфейса администратора
+        run: |
+          python -m playwright install --with-deps chromium
+          python scripts/qa/browser.py --screenshots "$RUNNER_TEMP/qa"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: qa-screenshots
+          path: ${{ runner.temp }}/qa
+          if-no-files-found: ignore
+          retention-days: 7
+
   unit:
     name: Тесты (Python ${{ matrix.python }})
     runs-on: ubuntu-latest
@@ -48,8 +86,11 @@ jobs:
           pip install "pytest>=8" "httpx>=0.28" "httpx2>=2.16; python_version >= '3.11'"
           pip check
       - name: Тесты
-        if: matrix.python != '3.12'
+        if: matrix.python != '3.12' && matrix.python != '3.14'
         run: python -m pytest -q -rs
+      - name: Тесты с проверкой закрытия файлов и соединений
+        if: matrix.python == '3.14'
+        run: python -m pytest -q -rs -W error::ResourceWarning -W error::pytest.PytestUnraisableExceptionWarning
       - name: Тесты с отчётом о покрытии и проверкой PST
         if: matrix.python == '3.12'
         run: |

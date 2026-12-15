@@ -33,6 +33,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import appendix  # noqa: E402
 import merge3  # noqa: E402
+from chapters import LEGACY_DIAGRAMS  # noqa: E402
 import renumber  # noqa: E402
 from chapters import (APPENDIX_FILE, APPENDIX_TITLE, CHAPTERS, CONTINUE_LISTS, MD_NUM, NOT_IN_MANUAL,  # noqa: E402
                       REFS, SHOT_CX, TABLE_WIDTHS, local_numbers)
@@ -352,6 +353,20 @@ for fname in FILES:
 
     O, _, old_blocks = rendered(old_md, 5000)
     N, rn, new_blocks = rendered(new_md, next_num_id, with_images=True)
+    for caption, prior, current, revised in LEGACY_DIAGRAMS.get(fname, []):
+        matches = [i for i, (k, _, xml) in enumerate(D) if k == "CAP" and text(xml) == caption]
+        if not matches:
+            continue
+        idx, = matches
+        if idx < 2 or D[idx-1][0] != "IMG" or not text(D[idx-2][2]).startswith(prior):
+            fail(f"Не удалось сопоставить схему «{caption}» и абзац перед ней.")
+        for units_list, anchor in ((O, prior), (N, current)):
+            positions = [i+1 for i, (k, _, xml) in enumerate(units_list)
+                         if k == "P" and text(xml).startswith(anchor)]
+            if len(positions) != 1:
+                fail(f"Для схемы «{caption}» нужен ровно один абзац «{anchor}…».")
+            units_list[positions[0]:positions[0]] = D[idx-1:idx+1]
+        replace_text(a + 1 + idx, caption, revised)
     next_num_id = rn.next_num_id
     log(f"\nC. {fname} → глава {num} «{title}»: элементы {a + 1}..{b - 1}; единиц O/D/N: {len(O)}/{len(D)}/{len(N)}")
 

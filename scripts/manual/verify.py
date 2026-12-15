@@ -603,7 +603,10 @@ for path, media in manifest["replaced"]:
         err(f"снимок {path}: в пакете не заменён")
 allowed = {"docProps/core.xml", "word/_rels/document.xml.rels", "word/document.xml", "word/header1.xml",
            "word/numbering.xml"} | {f"word/{m}" for m in replaced}
-if not set(diff_parts) <= allowed or not {"word/document.xml", "docProps/core.xml"} <= set(diff_parts):
+# При контрольной сборке документации внутри одной версии название и дата те же.
+# Значения версии и даты в core.xml дополнительно сверены с CHANGELOG выше.
+required = {"word/document.xml", "docProps/core.xml"} if OLD != NEW else {"word/document.xml"}
+if not set(diff_parts) <= allowed or not required <= set(diff_parts):
     err(f"изменились части пакета: {sorted(diff_parts)}")
 print(f"  частей пакета было {len(parts)}, добавлено {len(added)}; изменены: {', '.join(sorted(diff_parts))}")
 

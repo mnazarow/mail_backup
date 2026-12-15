@@ -6,7 +6,7 @@
 //  Документация — встроенная справка внутри интерфейса
 // ===================================================================
 //: Глава справки для каждого раздела: «📖 Справка» в шапке открывает её.
-const DOC_ANCHORS={dashboard:'dashboard', analytics:'analytics', mailanalytics:'mailanalytics', replies:'replies', cases:'cases', mail:'mailview',
+const DOC_ANCHORS={recovery:'recovery', insights:'insights', dashboard:'dashboard', analytics:'analytics', mailanalytics:'mailanalytics', replies:'replies', cases:'cases', mail:'mailview',
   accounts:'mailboxes', employees:'employees', jobs:'jobs', exports:'export', schedules:'schedules', axigen:'axigen',
   mailservers:'mailservers', server:'serverbulk', logs:'jobs', settings:'settings', users:'roles',
   security:'secjournal', audit:'audit'};

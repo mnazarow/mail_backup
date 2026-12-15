@@ -31,11 +31,12 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Set
 
 from ..errors import (DiskSpaceError, ImapConnectionError, ImapTimeoutError, JobCancelled,
-                      MailArchiverError)
+                      MailArchiverError, ValidationError)
 from ..logging_setup import get_logger
 from ..models import Account
 from ..storage import MaildirStore
 from ..util import sha256_hex
+from . import resync
 from .client import (ConnectOptions, ImapConnection, ReconnectingSession, folder_matches,
                      header_value)
 
@@ -228,7 +229,10 @@ class BackupEngine:
         сравнение прежней копии находит каталог этой папки на диске.
         """
         try:
-            return int(self.db.record_folder_problem(account.id, folder, error, delimiter=delimiter or ""))
+            return int(self.db.record_folder_problem(account.id, folder, error, delimiter=delimiter or "",
+                                                     **self._source_args(account)))
+        except ValidationError:
+            raise
         except Exception as exc:  # noqa: BLE001
             # История неудач — вспомогательная вещь: если БД её не приняла,
             # копирование всё равно должно продолжаться.
@@ -245,9 +249,11 @@ class BackupEngine:
         if self._problem_folders is not None and folder not in self._problem_folders:
             return
         try:
-            self.db.clear_folder_problem(account.id, folder)
+            self.db.clear_folder_problem(account.id, folder, **self._source_args(account))
             if self._problem_folders is not None:
                 self._problem_folders.discard(folder)
+        except ValidationError:
+            raise
         except Exception as exc:  # noqa: BLE001
             log.debug("Не удалось очистить историю папки «%s»: %s", folder, exc)
 
@@ -645,6 +651,10 @@ class BackupEngine:
             result.skipped_folders.append(name)
         emit("ERROR", f"Ошибка в папке «{name}»: {message}")
 
+    def _source_args(self, account):
+        # Минимальные реализации индекса могут не поддерживать идентификацию источника.
+        return {"source_account": account} if hasattr(self.db, "sync_imap_source") else {}
+
     def _plan_folder(self, conn: ImapConnection, account: Account, f, folders: List,
                      result: BackupResult, emit: EventCB) -> Optional[Dict]:
         """Открыть папку и выяснить, какие письма в ней новые.
@@ -654,6 +664,7 @@ class BackupEngine:
         ящика: раньше отказ SEARCH в одной папке ронял копирование всех.
         """
         try:
+            resync.enable(conn)
             info = conn.select(f.name, readonly=True)
         except (ImapConnectionError, ImapTimeoutError):
             raise
@@ -688,8 +699,8 @@ class BackupEngine:
                 emit("WARNING", f"Папка «{f.name}»: сервер впервые сообщил UIDVALIDITY ({uidvalidity}) — "
                                 f"письма будут переписаны под ним; ранее скачанное сохранено.")
         try:
-            all_uids = conn.search_uids(info)
-        except (ImapConnectionError, ImapTimeoutError):
+            all_uids = resync.search(self.db, conn, account, f.name, info, state)
+        except (ImapConnectionError, ImapTimeoutError, ValidationError):
             raise
         except MailArchiverError as exc:
             self._register_loss(account, f.name,
@@ -718,7 +729,10 @@ class BackupEngine:
             # а почтовый клиент раздела «Почта» их не показывает (1.17.0).
             server = set(all_uids)
             try:
-                mark_gone(account.id, f.name, uidvalidity, [u for u in existing if u not in server])
+                mark_gone(account.id, f.name, uidvalidity, [u for u in existing if u not in server],
+                          **self._source_args(account))
+            except ValidationError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 log.debug("Не удалось отметить удалённые на сервере письма «%s»: %s", f.name, exc)
         prune = getattr(self.db, "prune_retired_uids", None)
@@ -726,12 +740,14 @@ class BackupEngine:
             try:
                 # UID, которых на сервере больше нет, помнить незачем: в пределах
                 # одного UIDVALIDITY сервер номера не переиспользует.
-                prune(account.id, f.name, uidvalidity, all_uids)
+                prune(account.id, f.name, uidvalidity, all_uids, **self._source_args(account))
+            except ValidationError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 log.debug("Не удалось почистить список вычищенных UID «%s»: %s", f.name, exc)
         # обновим общее число писем в папке (даже если новых нет)
         self.db.upsert_folder_state(account.id, f.name, uidvalidity,
-                                    max(all_uids) if all_uids else 0, info["exists"])
+                                    max(all_uids) if all_uids else 0, info["exists"], **self._source_args(account))
         if not new_uids:
             return None
         return {"folder": f, "uidvalidity": uidvalidity, "uids": new_uids, "server_count": info["exists"]}
@@ -879,7 +895,7 @@ class BackupEngine:
         result.messages_outside_retention += len(old)
         retire = getattr(self.db, "retire_uids", None)
         if retire is not None:
-            retire(account.id, f.name, uidvalidity, old)
+            retire(account.id, f.name, uidvalidity, old, **self._source_args(account))
         emit("INFO", f"Папка «{f.name}»: писем старше срока хранения ящика ({self.retention_days} дн.): "
                      f"{len(old)} — не скачиваются.")
         return [u for u in new_uids if u not in drop]
@@ -1007,7 +1023,7 @@ class BackupEngine:
             st = self.db.get_folder_state(account.id, f.name)
             cur_max = int(st["last_uid"] or 0) if st else 0
             self.db.upsert_folder_state(account.id, f.name, p["uidvalidity"],
-                                        max(cur_max, max_uid), p["server_count"])
+                                        max(cur_max, max_uid), p["server_count"], **self._source_args(account))
 
     @staticmethod
     def _report_missing(conn: ImapConnection, folder: str, missing: List[int],

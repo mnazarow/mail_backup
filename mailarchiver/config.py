@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import shlex
+from datetime import date
 from typing import Any, Dict, Optional, Tuple
 
 import yaml
@@ -174,6 +175,8 @@ DEFAULTS: Dict[str, Any] = {
         "enabled": True,               # вести индекс ответов (фоновое задание читает заголовки новых писем)
         "sla_hours": 24,               # срок ответа на входящее письмо, часов
         "sla_business": False,         # срок считать в рабочих часах (по work_days / work_hours)
+        "holidays": [],                # даты без смены (ГГГГ-ММ-ДД)
+        "extra_workdays": [],          # перенесённые смены в обычные выходные
         "work_days": "1-5",            # рабочие дни недели: 1 — понедельник … 7 — воскресенье
         "work_hours": "09:00-18:00",   # рабочее время (по часовому поясу планировщика)
         "internal_domains": [],        # свои домены сверх доменов ящиков архива (внутренняя переписка)
@@ -363,6 +366,11 @@ DEFAULTS: Dict[str, Any] = {
         "metrics_allowed_ips": ["127.0.0.1", "::1"],  # с каких адресов пускать без токена
         "per_account_metrics": True,   # метрики по каждому ящику (дата последней копии и т. п.)
     },
+    # Только из файла. Через HTTP нельзя задать произвольный путь к хранилищу.
+    "history": {
+        "roots": [], "cron": "", "compression": "gzip", "heal_live": False, "verify_after": True,
+        "rpo_hours": 24, "rto_minutes": 60, "native": [], "trial_after": False, "cold_cron": "",
+    },
     "replica": {
         # Копия архива ВНЕ сервера: письма и снимки базы уезжают в сетевую папку,
         # на другой сервер по SSH (rsync) или в S3-совместимое хранилище.
@@ -509,6 +517,8 @@ VALUE_RANGES: Dict[str, tuple] = {
     "webmail.rules_interval_min": (0, 1440),
     "replica.db_snapshot_keep": (0, 365),
     "settings_backup.keep": (1, 365),
+    "history.rpo_hours": (1, 8760),
+    "history.rto_minutes": (1, 525600),
     "replica.max_delete_percent": (0, 100),
     "replica.parallel": (1, 32),
     "replica.verify_every_days": (0, 365),
@@ -593,6 +603,7 @@ def check_value_range(full_key: str, value):
 #: scheduler.timezone «Mars/Olympus» молча превращался в UTC, и все расписания
 #: съезжали на 3 часа, а неизвестный движок экспорта ронял каждый экспорт.
 VALUE_CHOICES: Dict[str, tuple] = {
+    "history.compression": ("gzip", "zstd"),
     "logging.level": ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
     "export.default_engine": ("auto", "aspose", "native", "mbox", "eml"),
     "export.pst_format": ("unicode", "ansi"),
@@ -619,6 +630,8 @@ VALUE_CHOICES: Dict[str, tuple] = {
 #: Из интерфейса их не меняем: неверный порт, сохранённый через веб, сделал бы
 #: интерфейс недоступным после перезапуска, а исправить это из него же нельзя.
 FILE_ONLY_SETTINGS = frozenset({
+    *("history." + key for key in DEFAULTS["history"]),
+    "replies.holidays", "replies.extra_workdays",
     "server.host", "server.port", "server.workers", "logging.to_stdout",
     "paths.data_dir", "database.busy_timeout_ms", "database.wal", "database.url", "database.pool_size",
     "export.tmp_dir", "server.worker_process",
@@ -649,6 +662,7 @@ def coerce_setting(full_key: str, value):
     if key not in DEFAULTS.get(section, {}):
         raise ValueError(f"Неизвестный параметр «{full_key}».")
     default = DEFAULTS[section][key]
+    out: Any
     if isinstance(default, bool):
         if isinstance(value, bool):
             out = value
@@ -686,6 +700,8 @@ def coerce_setting(full_key: str, value):
             raise ValueError(f"Параметр «{full_key}» должен быть списком.")
         out = []
         for item in items:
+            if full_key in ("replies.holidays", "replies.extra_workdays") and isinstance(item, date):
+                item = item.isoformat()
             if isinstance(item, bool) or not isinstance(item, (str, int, float)):
                 raise ValueError(f"Параметр «{full_key}»: элементы списка должны быть строками.")
             text = str(item).strip()
@@ -711,6 +727,13 @@ def coerce_setting(full_key: str, value):
             ZoneInfo(out)
         except Exception:  # noqa: BLE001
             raise ValueError(f"Неизвестный часовой пояс «{out}». Пример: Europe/Moscow.") from None
+    if full_key in ("replies.holidays", "replies.extra_workdays"):
+        for stamp in out:
+            try:
+                if date.fromisoformat(stamp).isoformat() != stamp:
+                    raise ValueError
+            except ValueError:
+                raise ValueError(f"Параметр «{full_key}» должен содержать даты ГГГГ-ММ-ДД.") from None
     if full_key == "replies.work_days":
         parse_work_days(out, strict=True)
     if full_key == "replies.work_hours":
@@ -1182,6 +1205,34 @@ class Config:
         # «invalid literal for int()» без имени параметра, а «port: "8493"» или
         # «pst_format: Unicode» отвергались, хотя это допустимые значения.
         self._check_file_values()
+        from .cronutil import crontab_trigger
+        from pathlib import Path
+        history = self.section("history")
+        for key in ("cron", "cold_cron"):
+            if history.get(key):
+                try:
+                    crontab_trigger(history[key])
+                except (ValueError, TypeError, OverflowError) as exc:
+                    raise ConfigError(f"history.{key}: {exc}") from None
+        for rule in history.get("native", []):
+            if not isinstance(rule, str) or not re.fullmatch(r"[1-9][0-9]{0,17}:(gmail|graph|ews|caldav|carddav|sieve|acl)", rule):
+                raise ConfigError(f"Недопустимое значение history.native: {rule}")
+        checked: list[Path] = []
+        # Ошибки рабочего каталога с подробной подсказкой разбирает dir_problem().
+        data = Path(os.path.realpath(self.data_dir))
+        for name in history.get("roots", []):
+            dest = Path(name)
+            if not dest.is_absolute() or dest.is_symlink() or ".." in dest.parts:
+                raise ConfigError("В history.roots нужны абсолютные пути без ссылок и переходов наверх.")
+            problem = self.dir_problem(name, "history.roots")
+            if problem and problem.kind == "loop":
+                raise ConfigError(str(problem))
+            dest = Path(os.path.realpath(dest))
+            if any(dest.is_relative_to(p) or p.is_relative_to(dest) for p in [data, *checked]):
+                raise ConfigError("Пути history.roots не должны пересекаться друг с другом и с данными.")
+            checked.append(dest)
+        if set(self.get("replies", "holidays", [])) & set(self.get("replies", "extra_workdays", [])):
+            raise ConfigError("Одна дата указана и как выходной, и как рабочий день.")
         port = self.server.get("port")
         if not isinstance(port, int) or not (1 <= port <= 65535):
             raise ConfigError(f"Некорректный порт сервера: {port!r}", hint="Укажите число 1–65535 в server.port")
@@ -1246,8 +1297,8 @@ class Config:
                     coerced = coerce_setting(full_key, value)
                 except ValueError as exc:
                     default = DEFAULTS[section][key]
-                    strict = (isinstance(default, (bool, int, float)) or full_key in VALUE_CHOICES
-                              or full_key == "scheduler.timezone")
+                    strict = (section == "history" or isinstance(default, (bool, int, float)) or full_key in VALUE_CHOICES
+                              or full_key in ("scheduler.timezone", "replies.holidays", "replies.extra_workdays"))
                     if strict:
                         raise ConfigError(str(exc), hint=hint) from None
                     self.warnings.append(str(exc))

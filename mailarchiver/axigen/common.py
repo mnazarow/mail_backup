@@ -145,28 +145,25 @@ class TlsPolicy:
 
 def wrap_tls(raw_sock: socket.socket, host: str, policy: TlsPolicy, what: str):
     """Обернуть сокет в TLS по правилам ``policy``. Возвращает (сокет, отпечаток)."""
-    ctx = policy.context()
     try:
-        tls = ctx.wrap_socket(raw_sock, server_hostname=host or None)
+        with raw_sock:
+            tls = policy.context().wrap_socket(raw_sock, server_hostname=host or None)
     except ssl.SSLCertVerificationError as exc:
-        try:
-            raw_sock.close()
-        except OSError:
-            pass
         raise AxigenCertError(
             f"{what}: сертификат сервера не прошёл проверку ({exc.verify_message or exc}).",
             hint="У сервера во внутренней сети сертификат часто самоподписанный. Нажмите «Проверить "
                  "подключение» в «Настройки → Сервер Axigen», сверьте отпечаток с сервером и нажмите "
                  "«Доверять этому сертификату».", cause=exc) from exc
     except (ssl.SSLError, OSError) as exc:
-        try:
-            raw_sock.close()
-        except OSError:
-            pass
         raise AxigenConnectionError(
             f"{what}: не удалось установить шифрованное соединение ({exc}).",
             hint="Проверьте, что на этом порту слушает SSL-слушатель (а не обычный).", cause=exc) from exc
-    return tls, policy.check(tls, what)
+    # При несовпадении отпечатка сокет ещё не успел попасть в AxigenCLI.
+    try:
+        return tls, policy.check(tls, what)
+    except BaseException:
+        tls.close()
+        raise
 
 
 def is_loopback(host: str) -> bool:

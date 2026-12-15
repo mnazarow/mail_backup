@@ -89,11 +89,29 @@ class _Hook(BaseHTTPRequestHandler):
 @pytest.fixture()
 def hook():
     _Hook.got = []
-    srv = HTTPServer(("127.0.0.1", 0), _Hook)
-    th = threading.Thread(target=srv.serve_forever, daemon=True)
-    th.start()
-    yield f"http://127.0.0.1:{srv.server_address[1]}"
-    srv.shutdown()
+    with HTTPServer(("127.0.0.1", 0), _Hook) as srv:
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            yield f"http://127.0.0.1:{srv.server_address[1]}"
+        finally:
+            srv.shutdown()
+            th.join()
+
+
+def test_webhook_closes_long_error_response(monkeypatch):
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    body = BytesIO(b"webhook error" * 100)
+
+    def fail(req, **kwargs):
+        raise HTTPError(req.full_url, 503, "unavailable", {}, body)
+
+    monkeypatch.setattr(notify.urllib.request, "urlopen", fail)
+    with pytest.raises(RuntimeError, match="HTTP 503") as exc:
+        notify._post("https://hook.invalid/", b"{}", {})
+    assert len(str(exc.value)) == len("HTTP 503: ") + 300 and body.closed
 
 
 def test_webhook_json_and_signature(services, hook, monkeypatch):

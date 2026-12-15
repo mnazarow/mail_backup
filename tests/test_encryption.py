@@ -22,7 +22,8 @@ def test_store_roundtrip_encrypted(tmp_path, compress):
     store = MaildirStore(str(tmp_path), compress=compress, cipher=_cipher(), encrypt=True)
     rel, sha, size = store.store_message(1, "INBOX", ".", 7, RAW, flags=["\\Seen"])
     assert rel.endswith(".enc") and (".gz.enc" in rel) == compress
-    on_disk = open(os.path.join(store.account_dir(1), rel), "rb").read()
+    with open(os.path.join(store.account_dir(1), rel), "rb") as fh:
+        on_disk = fh.read()
     assert "секретный".encode() not in on_disk, "текст письма не должен лежать на диске открыто"
     assert store.read_message(1, rel) == RAW
     with store.open_message(1, rel) as fh:

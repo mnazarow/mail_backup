@@ -837,7 +837,10 @@ def status(svc, account_ids: Optional[Sequence[int]] = None) -> Dict:
 class Schedule:
     """Рабочее время и местное время писем (часовой пояс планировщика)."""
 
-    def __init__(self, tz, days: frozenset, start_min: int, end_min: int):
+    def __init__(self, tz, days: frozenset, start_min: int, end_min: int, holidays=(), extra_workdays=()):
+        epoch = date(1970, 1, 1)
+        self.holidays = {(date.fromisoformat(d) - epoch).days for d in holidays}
+        self.extra_workdays = {(date.fromisoformat(d) - epoch).days for d in extra_workdays}
         self.tz = tz
         self.days = days                   # 1 — понедельник … 7 — воскресенье
         self.start = start_min * 60
@@ -865,10 +868,13 @@ class Schedule:
         """0 — понедельник."""
         return (local // 86400 + 3) % 7
 
+    def _working(self, day: int) -> bool:
+        return day in self.extra_workdays or (day not in self.holidays and ((day + 3) % 7 + 1) in self.days)
+
     def in_hours(self, ts: int) -> bool:
         loc = self.local(ts)
         sec = loc % 86400
-        return (self.weekday(loc) + 1) in self.days and self.start <= sec < self.end
+        return self._working(loc // 86400) and self.start <= sec < self.end
 
     def business_seconds(self, t0: int, t1: int) -> int:
         """Сколько рабочих секунд между t0 и t1."""
@@ -877,7 +883,7 @@ class Schedule:
         d0, d1 = self.local(t0) // 86400, self.local(t1) // 86400
         total = 0
         for d in range(d0, d1 + 1):
-            if ((d + 3) % 7 + 1) not in self.days:
+            if not self._working(d):
                 continue
             bounds = self._shifts.get(d)
             if bounds is None:
@@ -901,6 +907,8 @@ def calc_settings(svc) -> Dict:
             "match_subject": bool(svc.rt("replies", "match_subject")),
             "work_days": parse_work_days(svc.rt("replies", "work_days") or ""),
             "work_start": start, "work_end": end,
+            "holidays": tuple(svc.rt("replies", "holidays") or []),
+            "extra_workdays": tuple(svc.rt("replies", "extra_workdays") or []),
             "exclude": [str(p).strip().lower() for p in (svc.rt("replies", "exclude_senders") or []) if str(p).strip()]}
 
 
@@ -1212,7 +1220,7 @@ def analyze(svc, *, account_ids: Optional[Sequence[int]] = None, since: Optional
            scope, addressed, incoming, opts["sla_hours"], opts["sla_business"], now if not use_cache else None,
            db.get_meta(_META_HIGH), db.get_meta(_META_LOW), db.get_meta(_META_REDO), db.get_meta(_META_GEN),
            json.dumps(sorted(opts["exclude"])), opts["match_subject"],
-           opts["work_days"], opts["work_start"], opts["work_end"],
+           opts["work_days"], opts["work_start"], opts["work_end"], opts["holidays"], opts["extra_workdays"],
            str(svc.rt("replies", "internal_domains")), str(svc.rt("scheduler", "timezone")))
     def calculate():
         return _calculate(svc, account_ids, since, until, kinds, scope, addressed, incoming, opts, now)
@@ -1255,7 +1263,8 @@ def _calculate(svc, account_ids, since, until, kinds, scope, addressed, incoming
     db = svc.db
     started = time.time()
     ctx = Context(svc)
-    sched = Schedule(svc.local_tz(), opts["work_days"], opts["work_start"], opts["work_end"])
+    sched = Schedule(svc.local_tz(), opts["work_days"], opts["work_start"], opts["work_end"],
+                     opts["holidays"], opts["extra_workdays"])
     flt = Filters(ctx, opts, kinds, scope, addressed, incoming)
     span_days = max(1.0, (until - since) / 86400)
     bucket = _choose_bucket(span_days)
@@ -1275,7 +1284,8 @@ def _calculate(svc, account_ids, since, until, kinds, scope, addressed, incoming
         result["trend_prev"] = []
     result["period"] = {"since": since, "until": until, "days": round(span_days, 1), "bucket": bucket}
     result["params"] = {"sla_hours": opts["sla_hours"], "sla_business": opts["sla_business"],
-                        "work_days": sorted(opts["work_days"]),
+                        "work_days": sorted(opts["work_days"]), "holidays": opts["holidays"],
+                        "extra_workdays": opts["extra_workdays"],
                         "work_hours": f"{opts['work_start'] // 60:02d}:{opts['work_start'] % 60:02d}-"
                                       f"{opts['work_end'] // 60:02d}:{opts['work_end'] % 60:02d}",
                         "kinds": sorted(kinds), "scope": flt.scope, "addressed": flt.addressed,
@@ -1730,7 +1740,8 @@ def list_messages(svc, *, mode: str, account_ids: Optional[Sequence[int]] = None
         opts["sla_business"] = bool(sla_business)
     sla = int(opts["sla_hours"] * 3600)
     ctx = Context(svc)
-    sched = Schedule(svc.local_tz(), opts["work_days"], opts["work_start"], opts["work_end"])
+    sched = Schedule(svc.local_tz(), opts["work_days"], opts["work_start"], opts["work_end"],
+                     opts["holidays"], opts["extra_workdays"])
     flt = Filters(ctx, opts, set(kinds) if kinds else {PERSONAL}, scope, addressed, incoming)
     direction = OUT if mode.startswith("out_") else IN
     where = ["r.dir = ?"]

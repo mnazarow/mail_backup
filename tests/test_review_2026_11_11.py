@@ -201,6 +201,7 @@ def test_documentation_section_in_menu():
     anchors = dict(re.findall(r"(\w+):'([a-z]+)'", js[js.index("const DOC_ANCHORS="):js.index("function docsHref")]))
     views = set(re.findall(r"\{id:'(\w+)'", js[js.index("const NAV = ["):js.index("const ROLE_LABELS")])) - {"docs"}
     assert views <= set(anchors)
-    html = open(os.path.join(ROOT, "mailarchiver", "web", "static", "docs", "index.html"), encoding="utf-8").read()
+    with open(os.path.join(ROOT, "mailarchiver", "web", "static", "docs", "index.html"), encoding="utf-8") as fh:
+        html = fh.read()
     missing = [a for a in set(anchors.values()) if f'id="{a}"' not in html]
     assert not missing, missing

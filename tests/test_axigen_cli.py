@@ -258,7 +258,17 @@ def test_password_is_not_sent_over_the_network_without_tls(monkeypatch):
     assert called
 
 
-def test_cli_over_tls_with_pinned_self_signed_certificate(tmp_path, world):
+def test_cli_over_tls_with_pinned_self_signed_certificate(tmp_path, world, monkeypatch):
+    from mailarchiver.axigen.common import TlsPolicy
+
+    sockets = []
+    original_check = TlsPolicy.check
+
+    def check(policy, sock, what):
+        sockets.append(sock)
+        return original_check(policy, sock, what)
+
+    monkeypatch.setattr(TlsPolicy, "check", check)
     cert = make_cert(str(tmp_path))
     with FakeAxigenCLI(world, tls=cert) as srv:
         with AxigenCLI.open(settings(srv.port, cli_tls="tls", cli_cert_sha256=pretty_fingerprint(cert[2]))) as cli:
@@ -271,6 +281,8 @@ def test_cli_over_tls_with_pinned_self_signed_certificate(tmp_path, world):
         with pytest.raises(AxigenCertError) as err:
             AxigenCLI.open(settings(srv.port, cli_tls="tls", cli_cert_sha256="ab" * 32))
         assert err.value.fingerprint == cert[2]
+        # Даже пока исключение удерживает ссылку на TLS-сокет, дескриптор должен быть закрыт.
+        assert len(sockets) == 2 and all(sock.fileno() == -1 for sock in sockets)
         assert service.cli_fingerprint(settings(srv.port, cli_tls="tls")) == cert[2]
 
 

@@ -278,6 +278,45 @@ def test_size_limit_and_retention(services, fworld, fsrv):
     assert "/domains/company.ru/ivanov/Inbox/old.eml" not in fworld.retrieved
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_tar_stream_closed_before_reply_or_after_cancel(monkeypatch, cancel):
+    import io
+    from axigen_fake import make_tar
+
+    stream = io.BytesIO(make_tar({"a.eml": message("Первое"), "b.eml": message("Второе")}))
+    actions = []
+
+    class DataSocket:
+        def makefile(self, mode):
+            return stream
+
+        def close(self):
+            assert stream.closed
+            actions.append("close")
+
+    class Session:
+        def transfercmd(self, cmd):
+            return DataSocket()
+
+        def voidresp(self):
+            assert stream.closed
+            actions.append("reply")
+
+    client = AxigenFTP(ftp_settings(21))
+    client.ftp = Session()
+    monkeypatch.setattr(client, "reconnect", lambda: actions.append("reconnect"))
+    items = client.iter_tar("messages.tar")
+    assert next(items)[0] == "a.eml"
+    if cancel:
+        # Генератор завершился уже после закрытия исходного соединения.
+        client.ftp = None
+        items.close()
+        assert actions == ["close"]
+    else:
+        assert [row[0] for row in items] == ["b.eml"]
+        assert actions == ["close", "reply"]
+
+
 def test_messages_tar_is_read_and_skipped_while_unchanged(services):
     world = FtpWorld(tree(), FtpOptions(tar=True))
     with FakeAxigenFTP(world) as srv:

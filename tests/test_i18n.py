@@ -77,7 +77,8 @@ def test_runtime_translation(tmp_path):
     script = tmp_path / "run.js"
     script.write_text(_NODE, encoding="utf-8")
     plural_src = tmp_path / "plural.js"
-    admin = open(os.path.join(js, "admin.js"), encoding="utf-8").read()
+    with open(os.path.join(js, "admin.js"), encoding="utf-8") as fh:
+        admin = fh.read()
     start = admin.index("function plural(")
     plural_src.write_text(admin[start:admin.index("\n}\n", start) + 3], encoding="utf-8")
     res = subprocess.run(["node", str(script), os.path.join(js, "i18n-en.js"), os.path.join(js, "i18n.js"),
@@ -109,7 +110,8 @@ def test_user_content_is_not_translated():
     from mailarchiver.web.assets import bundle_text
     js = bundle_text()
     assert "function uesc(" in js and '<span translate="no">' in js
-    mail = open(os.path.join(ROOT, "mailarchiver", "web", "static", "js", "mail.js"), encoding="utf-8").read()
+    with open(os.path.join(ROOT, "mailarchiver", "web", "static", "js", "mail.js"), encoding="utf-8") as fh:
+        mail = fh.read()
     for bad in ("${esc(r.subject", "${esc(m.subject", "${esc(hd.subject", "${esc(hd.from", "${esc(r.from",
                 "${esc(m.from", "${esc(label)}"):
         assert bad not in mail, bad

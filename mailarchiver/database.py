@@ -19,6 +19,7 @@ import os
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -152,6 +153,13 @@ def _ma_lower(value):
     return value.lower() if isinstance(value, str) else value
 
 
+class _SQLiteOwner:
+    """Живёт в threading.local, поэтому закрывает только соединение своего потока."""
+
+    def __init__(self, conn):
+        self.close = weakref.finalize(self, conn.close)
+
+
 class Database:
     def __init__(self, path: str, secret_box: SecretBox, *, busy_timeout_ms: int = 10000, wal: bool = True,
                  pool_size: int = 20) -> None:
@@ -207,6 +215,9 @@ class Database:
             return conn
         if conn is None:
             conn = sqlite3.connect(self.path, timeout=self.busy_timeout_ms / 1000.0, check_same_thread=False)
+            # В том числе для краткоживущих потоков, созданных планировщиком и веб-сервером.
+            # При ошибке настройки соединение закрывается вместе с локальным owner.
+            owner = _SQLiteOwner(conn)
             conn.row_factory = sqlite3.Row
             conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
             conn.execute("PRAGMA foreign_keys=ON")
@@ -216,13 +227,18 @@ class Database:
             if self.wal:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
+            self._local.owner = owner
             self._local.conn = conn
         return conn
 
     def close(self) -> None:
         conn = getattr(self._local, "conn", None)
         if conn is not None:
-            conn.close()
+            if self._pg is None:
+                self._local.owner.close()
+                del self._local.owner
+            else:
+                conn.close()
             self._local.conn = None
 
     def close_all(self) -> None:
@@ -339,6 +355,9 @@ class Database:
             # индекс ответов на письма — раздел «Ответы на письма» (1.16.0)
             from .replies import ensure_schema as _ensure_replies
             _ensure_replies(conn)
+            from . import insights, reports
+            insights.ensure_schema(conn)
+            reports.ensure_schema(conn)
             # почтовый клиент раздела «Почта»: папки сервера, отправители, черновики (1.17.0)
             from .webmail import ensure_schema as _ensure_webmail
             _ensure_webmail(conn)
@@ -1225,17 +1244,56 @@ class Database:
         self.execute("UPDATE accounts SET login_status=?, login_checked_at=?, login_error=? WHERE id=?",
                      (status, utcnow_iso(), (error or "")[:500], account_id))
 
-    def note_backup_result(self, account_id: int, status: str) -> None:
-        """Итог копирования: дата последней удачной копии и первой копии ящика."""
+    @contextmanager
+    def _backup_write(self, account_id, source_account, *, check_retention=False):
+        """Проверять источник под тем же замком, что и запись по результатам сетевого запроса."""
+        from .errors import ValidationError
+
+        with self.transaction() as conn:
+            if source_account is not None:
+                if account_id != source_account.id:
+                    raise ValidationError("Источник копирования не соответствует ящику.")
+                self._sync_imap_source(conn, account_id, source_account)
+                if check_retention:
+                    row = conn.execute("SELECT retention_days, hold_until FROM accounts WHERE id=?",
+                                       (account_id,)).fetchone()
+                    days = row["retention_days"] if row["retention_days"] is not None else -1
+                    if days != source_account.retention_days or (row["hold_until"] or "") != source_account.hold_until:
+                        raise ValidationError("Срок хранения или удержание изменились. Повторите копирование.")
+            yield conn
+
+    def disable_after_backup(self, account: models.Account, *, dismissed=False) -> bool:
+        """Запоздалое завершение копии не должно выключить другой ящик."""
+        with self._backup_write(account.id, account, check_retention=not dismissed) as conn:
+            if dismissed:
+                cur = conn.execute("UPDATE accounts SET enabled=0, auto_disabled=1, updated_at=? "
+                                   "WHERE id=? AND COALESCE(dismissed_at, '')<>'' AND dismissed_at=?",
+                                   (utcnow_iso(), account.id, account.dismissed_at))
+            else:
+                cur = conn.execute("UPDATE accounts SET enabled=0, updated_at=? WHERE id=? AND enabled=1",
+                                   (utcnow_iso(), account.id))
+            return bool(cur.rowcount)
+
+    def note_backup_result(self, account_id: int, status: str, *, source_account=None, complete=False,
+                           login_status="", login_error="") -> None:
+        """Сохранить итог, результат входа и подтверждение полноты только для исходного ящика."""
         now = utcnow_iso()
-        if status in (models.JobStatus.SUCCESS, models.JobStatus.PARTIAL):
-            self.execute(
-                "UPDATE accounts SET last_backup_at=?, last_backup_status=?, "
-                "first_backup_at=COALESCE(first_backup_at, (SELECT MIN(backed_up_at) FROM messages m "
-                "WHERE m.account_id=accounts.id), ?) WHERE id=?",
-                (now, status, now, account_id))
-        else:
-            self.execute("UPDATE accounts SET last_backup_status=? WHERE id=?", (status, account_id))
+        with self._backup_write(account_id, source_account, check_retention=complete) as conn:
+            if status in (models.JobStatus.SUCCESS, models.JobStatus.PARTIAL):
+                conn.execute(
+                    "UPDATE accounts SET last_backup_at=?, last_backup_status=?, "
+                    "first_backup_at=COALESCE(first_backup_at, (SELECT MIN(backed_up_at) FROM messages m "
+                    "WHERE m.account_id=accounts.id), ?) WHERE id=?",
+                    (now, status, now, account_id))
+                if complete:
+                    conn.execute("INSERT INTO meta(key, value) VALUES(?,?) "
+                                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                 (f"backup_complete_v2_at:{account_id}", now))
+            else:
+                conn.execute("UPDATE accounts SET last_backup_status=? WHERE id=?", (status, account_id))
+            if login_status:
+                conn.execute("UPDATE accounts SET login_status=?, login_checked_at=?, login_error=? WHERE id=?",
+                             (login_status, now, login_error[:500], account_id))
 
     @staticmethod
     def _imap_key(host, port, username, server_id) -> str:
@@ -1271,12 +1329,14 @@ class Database:
             conn.execute("UPDATE messages SET uidvalidity=? - uidvalidity, gone=1 "
                          "WHERE account_id=? AND uidvalidity>=0", (-base, account_id))
             conn.execute("DELETE FROM retired_uids WHERE account_id=? AND uidvalidity>=0", (account_id,))
+            conn.execute("DELETE FROM meta WHERE key LIKE ?", (f"resync1:{account_id}:%",))
             conn.execute("DELETE FROM folders WHERE account_id=?", (account_id,))
             conn.execute("DELETE FROM folder_problems WHERE account_id=?", (account_id,))
             conn.execute("DELETE FROM webmail_folders WHERE account_id=?", (account_id,))
             conn.execute("UPDATE webmail_drafts SET server_copy='' WHERE account_id=?", (account_id,))
             conn.execute("DELETE FROM meta WHERE key=?", (f"backup_complete_v2_at:{account_id}",))
-            conn.execute("UPDATE accounts SET last_backup_at=NULL, last_backup_status='' WHERE id=?", (account_id,))
+            conn.execute("UPDATE accounts SET last_backup_at=NULL, last_backup_status='', login_status='', "
+                         "login_error='', login_checked_at=NULL WHERE id=?", (account_id,))
         conn.execute("INSERT INTO meta(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                      (key, source))
         return old is not None
@@ -1648,17 +1708,27 @@ class Database:
     # ======================================================================
     #  Состояние папок и индекс сообщений
     # ======================================================================
-    def upsert_folder_state(self, account_id: int, folder: str, uidvalidity: int, last_uid: int, msg_count: int) -> None:
-        self.execute(
-            """INSERT INTO folders(account_id, folder, uidvalidity, last_uid, msg_count, updated_at)
-               VALUES(?,?,?,?,?,?)
-               ON CONFLICT(account_id, folder) DO UPDATE SET
-                   uidvalidity=excluded.uidvalidity,
-                   last_uid=excluded.last_uid,
-                   msg_count=excluded.msg_count,
-                   updated_at=excluded.updated_at""",
-            (account_id, folder, uidvalidity, last_uid, msg_count, utcnow_iso()),
-        )
+    def upsert_folder_state(self, account_id: int, folder: str, uidvalidity: int, last_uid: int, msg_count: int,
+                            *, source_account=None) -> None:
+        with self._backup_write(account_id, source_account) as conn:
+            conn.execute(
+                """INSERT INTO folders(account_id, folder, uidvalidity, last_uid, msg_count, updated_at)
+                   VALUES(?,?,?,?,?,?)
+                   ON CONFLICT(account_id, folder) DO UPDATE SET
+                       uidvalidity=excluded.uidvalidity,
+                       last_uid=excluded.last_uid,
+                       msg_count=excluded.msg_count,
+                       updated_at=excluded.updated_at""",
+                (account_id, folder, uidvalidity, last_uid, msg_count, utcnow_iso()),
+            )
+
+    def set_imap_cache(self, account: models.Account, key: str, value: str) -> None:
+        """Не возвращать кэш прежнего источника после смены ящика во время SEARCH."""
+        if not key.startswith(f"resync1:{account.id}:"):
+            raise ValueError("Ключ кэша не соответствует ящику.")
+        with self._backup_write(account.id, account) as conn:
+            conn.execute("INSERT INTO meta(key, value) VALUES(?,?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
     def get_folder_state(self, account_id: int, folder: str) -> Optional[sqlite3.Row]:
         return self.query_one("SELECT * FROM folders WHERE account_id=? AND folder=?", (account_id, folder))
@@ -1672,7 +1742,8 @@ class Database:
     #: — это один и тот же прогон, а не четыре дня подряд.
     FOLDER_PROBLEM_COUNT_HOURS = 20
 
-    def record_folder_problem(self, account_id: int, folder: str, error: str = "", delimiter: str = "") -> int:
+    def record_folder_problem(self, account_id: int, folder: str, error: str = "", delimiter: str = "",
+                              *, source_account=None) -> int:
         """Отметить, что папка снова не открылась, и вернуть число неудач ПОДРЯД.
 
         Счётчик нужен, чтобы отличать свежую поломку (о ней надо кричать) от
@@ -1684,30 +1755,32 @@ class Database:
         now_dt = datetime.now(timezone.utc)
         now = now_dt.isoformat()
         threshold = (now_dt - timedelta(hours=self.FOLDER_PROBLEM_COUNT_HOURS)).isoformat()
-        self.execute(
-            """INSERT INTO folder_problems(account_id, folder, fails, first_failed, last_failed,
-                                           last_error, counted_at, delimiter)
-               VALUES(?,?,1,?,?,?,?,?)
-               ON CONFLICT(account_id, folder) DO UPDATE SET
-                   fails=folder_problems.fails + (CASE WHEN folder_problems.counted_at IS NULL
-                                                        OR folder_problems.counted_at < ? THEN 1 ELSE 0 END),
-                   counted_at=(CASE WHEN folder_problems.counted_at IS NULL
-                                     OR folder_problems.counted_at < ? THEN excluded.counted_at
-                                    ELSE folder_problems.counted_at END),
-                   last_failed=excluded.last_failed,
-                   last_error=excluded.last_error,
-                   delimiter=(CASE WHEN COALESCE(excluded.delimiter, '')<>'' THEN excluded.delimiter
-                                   ELSE folder_problems.delimiter END)""",
-            (account_id, folder, now, now, (error or "")[:1000], now, (delimiter or "")[:4], threshold, threshold),
-        )
+        with self._backup_write(account_id, source_account) as conn:
+            conn.execute(
+                """INSERT INTO folder_problems(account_id, folder, fails, first_failed, last_failed,
+                                               last_error, counted_at, delimiter)
+                   VALUES(?,?,1,?,?,?,?,?)
+                   ON CONFLICT(account_id, folder) DO UPDATE SET
+                       fails=folder_problems.fails + (CASE WHEN folder_problems.counted_at IS NULL
+                                                            OR folder_problems.counted_at < ? THEN 1 ELSE 0 END),
+                       counted_at=(CASE WHEN folder_problems.counted_at IS NULL
+                                         OR folder_problems.counted_at < ? THEN excluded.counted_at
+                                        ELSE folder_problems.counted_at END),
+                       last_failed=excluded.last_failed,
+                       last_error=excluded.last_error,
+                       delimiter=(CASE WHEN COALESCE(excluded.delimiter, '')<>'' THEN excluded.delimiter
+                                       ELSE folder_problems.delimiter END)""",
+                (account_id, folder, now, now, (error or "")[:1000], now, (delimiter or "")[:4], threshold, threshold),
+            )
         row = self.query_one("SELECT fails FROM folder_problems WHERE account_id=? AND folder=?",
                              (account_id, folder))
         return int(row["fails"]) if row else 1
 
-    def clear_folder_problem(self, account_id: int, folder: str) -> None:
+    def clear_folder_problem(self, account_id: int, folder: str, *, source_account=None) -> None:
         """Папка снова открылась (или исчезла) — забыть её историю неудач."""
-        self.execute("DELETE FROM folder_problems WHERE account_id=? AND folder=?",
-                     (account_id, folder))
+        with self._backup_write(account_id, source_account) as conn:
+            conn.execute("DELETE FROM folder_problems WHERE account_id=? AND folder=?",
+                         (account_id, folder))
 
     def get_folder_problem(self, account_id: int, folder: str) -> Optional[sqlite3.Row]:
         return self.query_one("SELECT * FROM folder_problems WHERE account_id=? AND folder=?",
@@ -1912,19 +1985,21 @@ class Database:
             done += int(cur.rowcount or 0)
         return done
 
-    def retire_uids(self, account_id: int, folder: str, uidvalidity: int, uids: Sequence[int]) -> int:
+    def retire_uids(self, account_id: int, folder: str, uidvalidity: int, uids: Sequence[int],
+                    *, source_account=None) -> int:
         """Запомнить UID писем сервера, которые не скачиваются: они старше срока
         хранения ящика. Как и вычищенные очисткой, при следующих прогонах они не
         проверяются заново; если срок хранения увеличат, список забывается
         (:meth:`clear_retired`) и письма скачаются."""
         now = utcnow_iso()
         rows = [(account_id, folder, int(uidvalidity), int(u), now) for u in uids]
-        with self.transaction() as conn:
+        with self._backup_write(account_id, source_account, check_retention=True) as conn:
             conn.executemany("INSERT OR IGNORE INTO retired_uids(account_id, folder, uidvalidity, uid, retired_at) "
                              "VALUES(?,?,?,?,?)", rows)
         return len(rows)
 
-    def prune_retired_uids(self, account_id: int, folder: str, uidvalidity: int, server_uids) -> int:
+    def prune_retired_uids(self, account_id: int, folder: str, uidvalidity: int, server_uids,
+                           *, source_account=None) -> int:
         """Забыть вычищенные UID, которых на сервере больше нет.
 
         В пределах одного UIDVALIDITY сервер номера не переиспользует, поэтому
@@ -1936,15 +2011,16 @@ class Database:
             return 0
         present = set(int(u) for u in server_uids)
         gone = [int(r["uid"]) for r in rows if int(r["uid"]) not in present]
-        for start in range(0, len(gone), 500):
-            chunk = gone[start:start + 500]
-            marks = ",".join("?" * len(chunk))
-            self.execute(f"DELETE FROM retired_uids WHERE account_id=? AND folder=? AND uidvalidity=? "
-                         f"AND uid IN ({marks})", (account_id, folder, uidvalidity, *chunk))
-        # UID прежних UIDVALIDITY этой папки тоже больше не нужны
-        self.execute("DELETE FROM retired_uids WHERE account_id=? AND folder=? AND uidvalidity<>?",
-                     (account_id, folder, uidvalidity))
-        return len(gone)
+        with self._backup_write(account_id, source_account) as conn:
+            for start in range(0, len(gone), 500):
+                chunk = gone[start:start + 500]
+                marks = ",".join("?" * len(chunk))
+                conn.execute(f"DELETE FROM retired_uids WHERE account_id=? AND folder=? AND uidvalidity=? "
+                             f"AND uid IN ({marks})", (account_id, folder, uidvalidity, *chunk))
+            # UID прежних UIDVALIDITY этой папки тоже больше не нужны
+            conn.execute("DELETE FROM retired_uids WHERE account_id=? AND folder=? AND uidvalidity<>?",
+                         (account_id, folder, uidvalidity))
+            return len(gone)
 
     def count_retired(self, account_id: Optional[int] = None) -> int:
         if account_id is None:
@@ -2018,7 +2094,7 @@ class Database:
         return sorted(out)
 
     def mark_messages_gone(self, account_id: int, folder: str, uidvalidity: int, uids: Sequence[int],
-                           *, other_uidvalidity: bool = True) -> int:
+                           *, other_uidvalidity: bool = True, source_account=None) -> int:
         """Отметить письма папки, которых на сервере больше нет (``gone = 1``): удалены или перенесены.
 
         Копия в архиве остаётся — архив хранит историю. Записи папки с другим UIDVALIDITY (пересозданная
@@ -2027,23 +2103,17 @@ class Database:
         """
         changed = 0
         uids = sorted({int(u) for u in uids})
-        conn = self.connect()
-        with self._write_lock:
-            try:
-                for start in range(0, len(uids), 500):
-                    part = uids[start:start + 500]
-                    cur = conn.execute(
-                        f"UPDATE messages SET gone=1 WHERE account_id=? AND folder=? AND uidvalidity=? AND gone=0 "
-                        f"AND uid IN ({','.join('?' * len(part))})", (account_id, folder, uidvalidity, *part))
-                    changed += int(cur.rowcount or 0)
-                if other_uidvalidity and uidvalidity:
-                    cur = conn.execute("UPDATE messages SET gone=1 WHERE account_id=? AND folder=? AND uidvalidity<>? "
-                                       "AND gone=0", (account_id, folder, uidvalidity))
-                    changed += int(cur.rowcount or 0)
-                conn.commit()
-            except BaseException:
-                self._safe_rollback(conn)
-                raise
+        with self._backup_write(account_id, source_account) as conn:
+            for start in range(0, len(uids), 500):
+                part = uids[start:start + 500]
+                cur = conn.execute(
+                    f"UPDATE messages SET gone=1 WHERE account_id=? AND folder=? AND uidvalidity=? AND gone=0 "
+                    f"AND uid IN ({','.join('?' * len(part))})", (account_id, folder, uidvalidity, *part))
+                changed += int(cur.rowcount or 0)
+            if other_uidvalidity and uidvalidity:
+                cur = conn.execute("UPDATE messages SET gone=1 WHERE account_id=? AND folder=? AND uidvalidity<>? "
+                                   "AND gone=0", (account_id, folder, uidvalidity))
+                changed += int(cur.rowcount or 0)
         return changed
 
     def messages_by_ids(self, account_id: int, ids: Sequence[int]):
@@ -3389,6 +3459,9 @@ CREATE TABLE IF NOT EXISTS messages (
     FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_messages_hash ON messages(account_id, sha256);
+-- Страницы по id при создании версий, выгрузке и проверке не должны пересортировывать ящик.
+CREATE INDEX IF NOT EXISTS idx_messages_acc_id ON messages(account_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_folder_id ON messages(account_id, folder, id);
 -- под горячий ORDER BY internaldate DESC в списках писем
 CREATE INDEX IF NOT EXISTS idx_messages_date ON messages(account_id, folder, internaldate);
 -- список «все папки», ретеншн, фильтр дат экспорта — по ящику и дате

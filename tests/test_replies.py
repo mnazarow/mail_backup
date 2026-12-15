@@ -581,9 +581,10 @@ def test_thread_split_in_comparisons(world):
     assert split == {"new": 8, "followup": 1}
 
 
-def test_schema_upgrade_from_first_build(tmp_path):
+def test_schema_upgrade_from_first_build(tmp_path, request):
     import sqlite3
     conn = sqlite3.connect(str(tmp_path / "x.db"))
+    request.addfinalizer(conn.close)
     conn.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY)")
     conn.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
     conn.execute("CREATE TABLE reply_msgs(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, mid INTEGER NOT NULL, "

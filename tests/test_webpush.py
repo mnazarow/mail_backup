@@ -55,7 +55,8 @@ class PushService:
                 pass
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
 
     @property
     def p256dh(self):
@@ -90,6 +91,8 @@ class PushService:
 
     def stop(self):
         self.srv.shutdown()
+        self.thread.join()
+        self.srv.server_close()
 
 
 @pytest.fixture()
@@ -97,8 +100,10 @@ def push(monkeypatch):
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     p = PushService()
-    yield p
-    p.stop()
+    try:
+        yield p
+    finally:
+        p.stop()
 
 
 def _enable(svc):

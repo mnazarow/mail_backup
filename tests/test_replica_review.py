@@ -383,7 +383,9 @@ def test_old_snapshot_holds_mail_until_rotated(archive, kind):
     assert run(svc, force_verify=True) == "success"
     assert remote.exists()
     snapshots.make_snapshot(svc)
-    assert run(svc) == "success"
+    # Из оставшихся поколений ссылка ушла, но удаление последнего письма требует подтверждения.
+    assert run(svc) == "partial" and remote.exists()
+    assert run(svc, allow_mass_delete=True) == "success"
     assert not remote.exists()
 
 

@@ -740,6 +740,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="mailarchiver", description=APP_TITLE)
     parser.add_argument("--config", "-c", help="путь к config.yaml")
     sub = parser.add_subparsers(dest="command")
+    from .replica import history
+    history.add_cli(sub)
 
     p = sub.add_parser("serve", help="запустить веб-сервис")
     p.add_argument("--host"); p.add_argument("--port", type=int)

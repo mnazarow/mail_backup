@@ -147,6 +147,19 @@ employees:
   dismissed_action: "final_backup_disable"   # final_backup_disable | keep
   dismissed_keep_years: 5    # сколько лет удерживать архив уволенного (0 — бессрочно)
 
+# Версии создаются только при явной настройке. См. docs/ru/25-recovery-center.md
+history:
+  roots: []                 # например ["/mnt/history-a", "/mnt/history-b"] вне paths.data_dir
+  cron: ""                  # например "0 3 * * *" для версий и дополнительных источников
+  cold_cron: ""             # отдельная отправка версий в подготовленную replica
+  native: []                # например ["1:graph", "2:caldav", "2:acl"]
+  compression: gzip         # gzip или zstd, только новые объекты
+  verify_after: true
+  trial_after: false        # восстановление каждой версии во временный ящик со сверкой SHA-256
+  heal_live: false          # разрешить исправление файлов рабочего архива перед копированием
+  rpo_hours: 24
+  rto_minutes: 60
+
 replica:                     # копия архива вне сервера (docs/ru/13-replica.md)
   enabled: false
   target: "dir"              # dir (сетевая папка/диск) | rsync (сервер по SSH) | s3

@@ -479,8 +479,8 @@ site = subprocess.run([py, "-c", "import sysconfig; print(sysconfig.get_paths()[
 for name in ("fastapi", "uvicorn", "jinja2", "yaml", "apscheduler", "imapclient", "cryptography"):
     open(os.path.join(site, name + ".py"), "w").close()
 pip = os.path.join(venv, "bin", "pip")
-with open(pip, "w", encoding="utf-8") as fh:
-    fh.write(open("@FAKE_PIP@", encoding="utf-8").read().replace("@SITE@", site))
+with open(pip, "w", encoding="utf-8") as fh, open("@FAKE_PIP@", encoding="utf-8") as template:
+    fh.write(template.read().replace("@SITE@", site))
 os.chmod(pip, 0o755)
 '''
 
@@ -3296,7 +3296,8 @@ def test_install_in_container_without_namespaces(sandbox):
     assert proc.returncode == 0, _report(proc)
     assert "защита службы ослаблена дополнением " + sandbox.dropin in proc.stdout, _report(proc)
     assert stat.S_IMODE(os.stat(sandbox.dropin).st_mode) == 0o644
-    assert _dropin_keys(open(sandbox.dropin, encoding="utf-8").read())["PrivateDevices"] == "no"
+    with open(sandbox.dropin, encoding="utf-8") as dropin:
+        assert _dropin_keys(dropin.read())["PrivateDevices"] == "no"
     assert sandbox.wait_version() == NEW
 
 

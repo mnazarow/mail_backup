@@ -2,6 +2,8 @@
 import os
 import shutil
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 import pytest
 
@@ -279,9 +281,11 @@ def test_recopy_from_scratch_keeps_old_files_in_replica_until_quarantine_is_gone
     assert res["files_deleted"] == 1 and res["deletes_held"] >= 4 and res["deletes_held_accounts"] == 1
     assert len([f for f in after if "account_1" in f]) >= 6, "прежние письма ящика из копии пропасть не должны"
     assert len([f for f in after if "account_2" in f]) == 2
-    # карантин удалён (новая копия проверена) — прежние файлы уходят из копии обычным прогоном
+    # Карантин снят, но удаляется больше половины файлов ящика. Нужен отдельный допуск.
     svc.store.drop_quarantine(quarantine)
     res = ReplicaRunner(svc).run()
+    assert res["status"] == "partial" and res["deletions_blocked"] >= 4 and not res["files_deleted"]
+    res = ReplicaRunner(svc, allow_mass_delete=True).run()
     final = {f for f in _target_files(str(dest)) if f.startswith("mailboxes")}
     assert len([f for f in final if "account_1" in f]) == 2 and res["files_deleted"] >= 4
     assert not res.get("deletes_held")
@@ -352,14 +356,36 @@ def test_s3_wrong_secret_is_explained(services, s3):
 
 
 def test_s3_client_list_prefixes(s3):
-    client = S3Client(S3Config(endpoint=s3.endpoint, bucket=fake_s3.BUCKET, access_key=fake_s3.ACCESS,
-                               secret_key=fake_s3.SECRET, region=fake_s3.REGION))
-    for key in ("p/mailboxes/account_1/a", "p/mailboxes/account_1/b", "p/mailboxes/account_22/c", "p/db/x"):
-        client.put_bytes(key, b"1")
-    assert sorted(client.list_prefixes("p/mailboxes/")) == ["p/mailboxes/account_1/", "p/mailboxes/account_22/"]
-    assert client.head("p/db/x") == 1 and client.head("p/db/none") is None
-    assert client.delete_many(["p/db/x", "p/mailboxes/account_1/a"]) == []
-    assert sorted(k for k, _s in client.list("p/")) == ["p/mailboxes/account_1/b", "p/mailboxes/account_22/c"]
+    cfg = S3Config(endpoint=s3.endpoint, bucket=fake_s3.BUCKET, access_key=fake_s3.ACCESS,
+                   secret_key=fake_s3.SECRET, region=fake_s3.REGION)
+    with closing(S3Client(cfg)) as client:
+        for key in ("p/mailboxes/account_1/a", "p/mailboxes/account_1/b", "p/mailboxes/account_22/c", "p/db/x"):
+            client.put_bytes(key, b"1")
+        assert sorted(client.list_prefixes("p/mailboxes/")) == ["p/mailboxes/account_1/", "p/mailboxes/account_22/"]
+        assert client.head("p/db/x") == 1 and client.head("p/db/none") is None
+        assert client.delete_many(["p/db/x", "p/mailboxes/account_1/a"]) == []
+        assert sorted(k for k, _s in client.list("p/")) == ["p/mailboxes/account_1/b", "p/mailboxes/account_22/c"]
+
+
+def test_s3_keep_alive_connections_close_between_worker_pools(s3):
+    cfg = S3Config(endpoint=s3.endpoint, bucket=fake_s3.BUCKET, access_key=fake_s3.ACCESS,
+                   secret_key=fake_s3.SECRET, region=fake_s3.REGION)
+    with closing(S3Client(cfg)) as client:
+        def upload(key):
+            client.put_bytes(key, b"1")
+            sock = client._conn().sock
+            assert sock is not None and sock.fileno() >= 0
+            assert client.get_bytes(key) == b"1" and client._conn().sock is sock
+            return sock
+
+        main = upload("main")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            first = pool.submit(upload, "first").result()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            second = pool.submit(upload, "second").result()
+            assert first.fileno() == -1
+            assert main.fileno() >= 0 and second.fileno() >= 0
+    assert main.fileno() == second.fileno() == -1
 
 
 # ---------------------------------------------------------------------------
@@ -390,7 +416,8 @@ def test_rsync_replica_to_local_path(services, tmp_path):
     assert res["files_deleted"] == 0 and res["deletes_held_accounts"] == 1
     assert len(_target_files(str(dest / "mailboxes"))) == 3
     svc.store.drop_quarantine(quarantine)
-    assert ReplicaRunner(svc).run()["files_deleted"] == 2
+    assert ReplicaRunner(svc).run()["deletions_blocked"] == 2
+    assert ReplicaRunner(svc, allow_mass_delete=True).run()["files_deleted"] == 2
     assert len(_target_files(str(dest / "mailboxes"))) == 1
 
 
@@ -410,9 +437,8 @@ def test_snapshot_roundtrip(services, tmp_path):
     assert info["name"].endswith(".db.gz") and not info["encrypted"]
     dest = tmp_path / "restored.db"
     snapshots.restore_snapshot(info["path"], str(dest))
-    conn = sqlite3.connect(dest)
-    assert conn.execute("SELECT name FROM accounts").fetchone()[0] == "Снимок"
-    conn.close()
+    with closing(sqlite3.connect(dest)) as conn:
+        assert conn.execute("SELECT name FROM accounts").fetchone()[0] == "Снимок"
     for _ in range(3):
         snapshots.make_snapshot(svc, keep=2)
     assert len(snapshots.list_snapshots(svc.cfg)) == 2
@@ -436,7 +462,8 @@ def test_encrypted_snapshot_needs_the_key(services, tmp_path):
         snapshots.restore_snapshot(info["path"], str(tmp_path / "x.db"))
     cipher = crypto.StorageCipher(crypto.load_key_file(str(key_path)))
     snapshots.restore_snapshot(info["path"], str(tmp_path / "x.db"), cipher)
-    assert sqlite3.connect(tmp_path / "x.db").execute("SELECT COUNT(*) FROM meta").fetchone()[0] >= 1
+    with closing(sqlite3.connect(tmp_path / "x.db")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM meta").fetchone()[0] >= 1
 
 
 def test_cli_restore_snapshot(services, tmp_path, capsys):

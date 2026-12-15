@@ -86,16 +86,18 @@ def refresh_access_token(token_url: str, client_id: str, client_secret: str, ref
         # В теле ответа могут быть id_token/новый refresh_token, а текст ошибки
         # уходит и в API, и в лог, и в события задания. Наружу отдаём только
         # машиночитаемый код ошибки OAuth2 (error/error_description).
+        with exc:
+            detail = _safe_oauth_error(exc)
         if exc.code >= 500 or exc.code == 429:
             raise ImapConnectionError(
                 f"OAuth2: сервер токенов временно недоступен (HTTP {exc.code}).",
                 hint="Это сбой на стороне почтового провайдера; задание повторится. "
-                     + _safe_oauth_error(exc),
+                     + detail,
                 cause=exc,
             ) from exc
         raise ImapAuthError(
             f"OAuth2: сервер токенов вернул ошибку {exc.code}.",
-            hint="Проверьте client_id/secret и refresh_token. " + _safe_oauth_error(exc),
+            hint="Проверьте client_id/secret и refresh_token. " + detail,
             cause=exc,
         ) from exc
     except urllib.error.URLError as exc:

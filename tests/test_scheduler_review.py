@@ -308,3 +308,40 @@ def test_external_integrations_only_registered_when_enabled(svc, monkeypatch):
         "mailserver_sync_12", "employees_sync", "axigen_sync", "weekly_summary"))
     assert not svc.scheduler.next_run_of("mailserver_sync_23")
     assert not queued(svc)
+
+
+@pytest.mark.parametrize("kind", ["versions", "native", "cold"])
+def test_history_catches_up_once_after_downtime(svc, tmp_path, kind):
+    aid = svc.db.create_account(models.Account(name="History", username="h@example.test", host="example.test"))
+    settings = svc.cfg.data["history"]
+    if kind != "native":
+        settings["roots"] = [str(tmp_path / "archive")]
+    if kind == "cold":
+        svc.set_rt("replica", "enabled", True)
+        svc.set_rt("replica", "dir_path", str(tmp_path / "external"))
+        settings["cold_cron"] = "4 5 * * *"
+    else:
+        settings["cron"] = "4 5 * * *"
+        if kind == "native":
+            settings["native"] = [f"{aid}:acl"]
+    svc.scheduler.start()
+    svc.scheduler.stop()
+    Clock.instant += timedelta(minutes=6)
+    svc.scheduler.start()
+    assert queued(svc) == [dict(versions=JobType.HISTORY, native=JobType.NATIVE, cold=JobType.COLD)[kind]]
+    for entry in svc.db.active_jobs():
+        svc.db.finish_job(entry["id"], JobStatus.SUCCESS)
+    svc.scheduler.reload(catch_up=True)
+    assert not queued(svc)
+
+
+def test_history_change_cancels_catch_up(svc, tmp_path):
+    svc.db.create_account(models.Account(name="History", username="h@example.test", host="example.test"))
+    settings = svc.cfg.data["history"]
+    settings.update(roots=[str(tmp_path / "archive")], cron="4 5 * * *")
+    svc.scheduler.start()
+    svc.scheduler.stop()
+    Clock.instant += timedelta(minutes=6)
+    settings["roots"] = [str(tmp_path / "other")]
+    svc.scheduler.start()
+    assert not queued(svc)

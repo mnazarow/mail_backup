@@ -205,8 +205,7 @@ def test_long_line_with_dot_is_not_unstuffed(accs):
            + body.encode() + b"\r\n")
     try:
         journal.ensure(svc)
-        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
-            f = sock.makefile("rwb")
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock, sock.makefile("rwb") as f:
             f.readline()
             for cmd in (b"EHLO t\r\n", b"MAIL FROM:<client@ext.ru>\r\n", b"RCPT TO:<journal@x.ru>\r\n", b"DATA\r\n"):
                 f.write(cmd)

@@ -312,7 +312,8 @@ def test_snapshot_signature(services, tmp_path, capsys):
         data = bytearray(fh.read())
     data[-20] ^= 1
     evil.write_bytes(bytes(data))
-    (tmp_path / (info["name"] + ".sig")).write_bytes(open(info["path"] + ".sig", "rb").read())
+    with open(info["path"] + ".sig", "rb") as fh:
+        (tmp_path / (info["name"] + ".sig")).write_bytes(fh.read())
     assert snapshots.verify_signature(svc.db.secret, str(evil))["status"] == "bad"
     assert main(["restore-snapshot", str(evil), "--force"]) == 1
     err = capsys.readouterr().err

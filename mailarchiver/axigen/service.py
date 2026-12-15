@@ -75,11 +75,11 @@ def _grab_cert(sock: socket.socket, host: str) -> str:
 
 def cli_fingerprint(st: AxigenSettings) -> str:
     """Отпечаток сертификата SSL-слушателя CLI (только рукопожатие, без входа)."""
-    sock = open_socket(st.host, st.cli_port, min(15, st.timeout_s), "CLI Axigen")
-    try:
-        return _grab_cert(sock, st.host)
-    except (ssl.SSLError, OSError):
-        return ""
+    with open_socket(st.host, st.cli_port, min(15, st.timeout_s), "CLI Axigen") as sock:
+        try:
+            return _grab_cert(sock, st.host)
+        except (ssl.SSLError, OSError):
+            return ""
 
 
 def ftp_fingerprint(st: AxigenSettings) -> str:
@@ -87,16 +87,16 @@ def ftp_fingerprint(st: AxigenSettings) -> str:
     sock = open_socket(st.host, st.ftp_port, min(15, st.timeout_s), "FTP Backup Axigen")
     try:
         if st.ftp_tls == "explicit":
-            fh = sock.makefile("rb")
-            line = fh.readline()
-            while line[3:4] == b"-":
+            with sock.makefile("rb") as fh:
                 line = fh.readline()
-            sock.sendall(b"AUTH TLS\r\n")
-            line = fh.readline()
-            while line[3:4] == b"-":
+                while line[3:4] == b"-":
+                    line = fh.readline()
+                sock.sendall(b"AUTH TLS\r\n")
                 line = fh.readline()
-            if not line.startswith(b"234"):
-                return ""
+                while line[3:4] == b"-":
+                    line = fh.readline()
+                if not line.startswith(b"234"):
+                    return ""
         return _grab_cert(sock, st.host)
     except (ssl.SSLError, OSError):
         return ""

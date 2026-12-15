@@ -128,6 +128,8 @@ def test_dav_redirect_to_other_server_refused(box, monkeypatch):
     finally:
         other.shutdown()
         first.shutdown()
+        other.server_close()
+        first.server_close()
 
 
 def test_staff_message_view_audited(api):
@@ -221,6 +223,8 @@ def test_audit_forwarded_to_syslog(services):
                         break
             except OSError:
                 pass
+            finally:
+                conn.close()
         got.append(buf)
     threading.Thread(target=accept, daemon=True).start()
     svc = services

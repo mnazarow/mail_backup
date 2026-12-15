@@ -184,6 +184,12 @@ class _CliHandler(socketserver.BaseRequestHandler):
         with self.world.lock:
             self.world.sessions += 1
 
+    def finish(self) -> None:
+        # После wrap_socket у socketserver остаётся только исходный сокет
+        # без дескриптора. Обёртку TLS закрывает сам обработчик.
+        if self.tls is not None:
+            self.request.close()
+
     # -- ввод/вывод ---------------------------------------------------------
     def send(self, text: str) -> None:
         data = text.replace("\n", self.world.style.newline).encode("utf-8")
@@ -559,7 +565,7 @@ class FakeAxigenCLI:
                                                    "tls": server_context(tls) if tls else None})
         self.server = _Server(("127.0.0.1", 0), handler)
         self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
 
     def __enter__(self) -> "FakeAxigenCLI":
         self.thread.start()
@@ -685,6 +691,18 @@ class _FtpHandler(socketserver.BaseRequestHandler):
         self.prot_p = False
         self.buf = b""
 
+    def close_pasv(self) -> None:
+        if self.pasv is not None:
+            self.pasv.close()
+            self.pasv = None
+
+    def finish(self) -> None:
+        try:
+            self.close_pasv()
+        finally:
+            if self.sock is not self.request:
+                self.sock.close()
+
     def send(self, line: str) -> None:
         self.sock.sendall(line.encode("utf-8") + b"\r\n")
 
@@ -767,8 +785,7 @@ class _FtpHandler(socketserver.BaseRequestHandler):
         try:
             conn, _ = self.pasv.accept()
         finally:
-            self.pasv.close()
-            self.pasv = None
+            self.close_pasv()
         if self.prot_p:
             conn = self.tls.wrap_socket(conn, server_side=True)
         return conn
@@ -850,6 +867,8 @@ class _FtpHandler(socketserver.BaseRequestHandler):
             else:
                 self.send("550 No such directory")
         elif verb == "PASV":
+            # Отказ MLSD или RETR оставляет порт открытым до повторного PASV.
+            self.close_pasv()
             self.pasv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.pasv.bind(("127.0.0.1", 0))
             self.pasv.listen(1)
@@ -949,15 +968,15 @@ class _FtpHandler(socketserver.BaseRequestHandler):
         if conn is None:
             return
         chunks = []
-        while True:
-            chunk = conn.recv(65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        with contextlib.suppress(OSError, ssl.SSLError, ValueError):
-            if isinstance(conn, ssl.SSLSocket):
-                conn.unwrap()
-        conn.close()
+        with conn:
+            while True:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            with contextlib.suppress(OSError, ssl.SSLError, ValueError):
+                if isinstance(conn, ssl.SSLSocket):
+                    conn.unwrap()
         data = b"".join(chunks)
         with w.lock:
             w.stored[self.human(parts)] = data
@@ -976,7 +995,7 @@ class FakeAxigenFTP:
                                                       "tls": server_context(cert) if cert else None})
         self.server = _Server(("127.0.0.1", 0), handler)
         self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
 
     def __enter__(self) -> "FakeAxigenFTP":
         self.thread.start()

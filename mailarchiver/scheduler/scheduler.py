@@ -122,7 +122,7 @@ class SchedulerService:
                 self._sched.remove_job(job.id)
         was_enabled, self._enabled = self._enabled, enabled
         if not enabled:
-            for job_id in (self.DRILL_JOB_ID, self.REPLICA_JOB_ID):
+            for job_id in (self.DRILL_JOB_ID, self.REPLICA_JOB_ID, "archive_history", "archive_cold"):
                 self.services.db.delete_meta("scheduler_window_" + job_id)
             if was_enabled or catch_up:
                 log.info("Планировщик отключён в настройках: расписания не выполняются.")
@@ -137,6 +137,9 @@ class SchedulerService:
         self._reload_restore_drill(catch_up=catch_up)
         self._reload_replica(catch_up=catch_up)
         self._reload_summary()
+        self._sched.add_job(self._report_tick, IntervalTrigger(minutes=1), id="report_dispatch",
+                            max_instances=1, **self._job_kwargs())
+        self._reload_history(catch_up)
         self._reload_axigen_sync()
         self._reload_mailserver_syncs()
         if not was_enabled:
@@ -214,6 +217,21 @@ class SchedulerService:
 
     # -- проверка восстановления (1.21.0) ------------------------------------
     DRILL_JOB_ID = "restore_drill"
+
+    def _reload_history(self, catch_up):
+        from ..replica.runner import fingerprint, settings
+        cfg = self.services.cfg.section("history")
+        spec = cfg.get("cron")
+        roots, native = cfg.get("roots"), cfg.get("native")
+        trigger = self._cron_trigger(spec, "версий архива") if spec and (roots or native) else None
+        self._register_recoverable("archive_history", JobType.HISTORY if roots else JobType.NATIVE,
+                                   trigger, self._history_tick, catch_up, (roots, native, cfg.get("heal_live")))
+        spec = cfg.get("cold_cron")
+        trigger = None
+        if spec and roots and self.services.rt("replica", "enabled"):
+            trigger = self._cron_trigger(spec, "внешней копии версий")
+        destination = (roots, fingerprint(settings(self.services))) if trigger else None
+        self._register_recoverable("archive_cold", JobType.COLD, trigger, self._cold_tick, catch_up, destination)
 
     def _reload_restore_drill(self, catch_up: bool = False) -> None:
         trigger = None
@@ -613,6 +631,8 @@ class SchedulerService:
                 return None
             from ..replies import needs_pass
             if not needs_pass(svc):
+                from .. import insights
+                insights.refresh(svc)
                 return None
             if any(job["type"] == JobType.REPLY_INDEX for job in svc.db.active_jobs()):
                 return None
@@ -620,6 +640,21 @@ class SchedulerService:
         except Exception:  # noqa: BLE001
             log.exception("Ошибка при постановке индекса ответов")
             return None
+
+    def _report_tick(self) -> None:
+        if self.services.rt("scheduler", "enabled"):
+            from ..reports import dispatch
+            dispatch(self.services)
+
+    def _history_tick(self) -> None:
+        if self.services.rt("scheduler", "enabled"):
+            from ..recovery import schedule
+            schedule(self.services)
+
+    def _cold_tick(self) -> None:
+        if self.services.rt("scheduler", "enabled"):
+            from ..recovery import schedule_cold
+            schedule_cold(self.services)
 
     def _webmail_tick(self) -> None:
         """Почтовый клиент: письма, запланированные к отправке, отложенные письма, правила сортировки."""

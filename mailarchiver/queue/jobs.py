@@ -438,14 +438,15 @@ def handle_backup(ctx: JobContext) -> Dict:
         return _backup_then_disable(ctx)
     if not ctx.params.get("final"):
         return _handle_backup(ctx)
+    source = ctx.db.get_account(ctx.account_id)
     try:
         result = _handle_backup(ctx)
     except JobCancelled:
         raise                    # отмена или остановка службы — решение ещё не принято
     except BaseException:
-        _finish_dismissed(ctx, failed=True)
+        _finish_dismissed(ctx, source, failed=True)
         raise
-    _finish_dismissed(ctx, failed=False)
+    _finish_dismissed(ctx, source, failed=False)
     result["summary"] = result.get("summary", "") + " Это последняя копия уволенного сотрудника — " \
                                                     "копирование ящика выключено."
     return result
@@ -453,6 +454,7 @@ def handle_backup(ctx: JobContext) -> Dict:
 
 def _backup_then_disable(ctx: JobContext) -> Dict:
     """Последняя копия по команде администратора: удалась — копирование выключается."""
+    acc = ctx.db.get_account(ctx.account_id)
     try:
         result = _handle_backup(ctx)
     except JobCancelled:
@@ -462,9 +464,7 @@ def _backup_then_disable(ctx: JobContext) -> Dict:
                              "Исправьте ошибку и повторите задание.")
         raise
     if result.get("final_status") == JobStatus.SUCCESS and result.get("complete"):
-        acc = ctx.db.get_account(ctx.account_id)
-        if acc is not None and acc.enabled:
-            ctx.db.set_account_enabled(acc.id, False)
+        if acc is not None and ctx.db.disable_after_backup(acc):
             ctx.db.add_audit("system", "account_disabled_after_final", acc.name)
         ctx.event("INFO", "Последняя копия сделана — копирование ящика выключено.")
         result["summary"] = result.get("summary", "") + " Это была последняя копия — копирование ящика выключено."
@@ -473,11 +473,9 @@ def _backup_then_disable(ctx: JobContext) -> Dict:
     return result
 
 
-def _finish_dismissed(ctx: JobContext, failed: bool) -> None:
-    acc = ctx.db.get_account(ctx.account_id)
-    if acc is None or not acc.dismissed_at:
+def _finish_dismissed(ctx: JobContext, acc, failed: bool) -> None:
+    if acc is None or not acc.dismissed_at or not ctx.db.disable_after_backup(acc, dismissed=True):
         return                   # сотрудника успели вернуть на работу
-    ctx.db.set_account_auto_disabled(acc.id, True)
     ctx.event("WARNING" if failed else "INFO",
               "Сотрудник уволен: копирование ящика выключено" + (" (последняя копия не удалась — ящик мог быть "
                                                                   "уже удалён на сервере)." if failed else "."))
@@ -566,30 +564,25 @@ def _backup_account(ctx: JobContext, acc, *, rebuild: str = "",
                 retention_days=effective_retention_days(svc, acc),
             )
         res = engine.run(acc, progress_cb=progress, cancel_cb=ctx.is_cancelled, event_cb=emit)
+        # Пока шёл последний FETCH, администратор мог назначить этой карточке другой ящик.
+        # Подтверждение полноты и итог должны записаться одной транзакцией после проверки.
+        ctx.db.note_backup_result(acc.id, res.status_label, source_account=acc, complete=res.complete,
+                                  login_status="ok")
     except JobCancelled:
         ctx.db.finish_run(run_id, JobStatus.CANCELLED, detail=ctx.stop_reason())
         raise
-    except MailArchiverError as exc:
-        # Любая другая ошибка (обрыв связи, отказ авторизации) тоже должна
-        # закрыть запись прогона: иначе карточка ящика вечно показывает
-        # «выполняется», а дневная статистика теряет этот день.
-        ctx.db.finish_run(run_id, JobStatus.FAILED, detail=exc.message[:500])
+    except Exception as exc:
         from ..errors import ImapAuthError
-        if isinstance(exc, ImapAuthError):
-            _note_login(ctx.db, acc, "auth_error", exc.message)
-        ctx.db.note_backup_result(acc.id, JobStatus.FAILED)
+        detail = exc.message if isinstance(exc, MailArchiverError) else str(exc)
+        ctx.db.finish_run(run_id, JobStatus.FAILED, detail=detail[:500])
+        try:
+            ctx.db.note_backup_result(acc.id, JobStatus.FAILED, source_account=acc,
+                                      login_status="auth_error" if isinstance(exc, ImapAuthError) else "",
+                                      login_error=detail)
+        except ValidationError:
+            # Источник уже сменился. Ошибка относится к старому запуску, а не новому ящику.
+            pass
         raise
-    except Exception as exc:  # noqa: BLE001
-        ctx.db.finish_run(run_id, JobStatus.FAILED, detail=str(exc)[:500])
-        ctx.db.note_backup_result(acc.id, JobStatus.FAILED)
-        raise
-    _note_login(ctx.db, acc, "ok")
-    ctx.db.note_backup_result(acc.id, res.status_label)
-    if res.complete:
-        # Отметка нужна для возврата писем из прежних копий. Одного статуса
-        # success недостаточно: ограничения размера и пустой план тоже существенны.
-        ctx.db.note_complete_backup(acc.id)
-
     ctx.db.finish_run(run_id, res.status_label, messages_new=res.messages_new, bytes_new=res.bytes_new,
                       messages_total=res.messages_total, errors=res.errors,
                       detail="; ".join(res.error_details[:5]))
@@ -1756,6 +1749,16 @@ def handle_restore_drill(ctx: JobContext) -> Dict:
 REPLY_INDEX_SLICE_S = 600
 
 
+def handle_history(ctx: JobContext) -> Dict:
+    from ..recovery import run_job
+    return run_job(ctx)
+
+
+def handle_cold(ctx: JobContext) -> Dict:
+    from ..recovery import run_cold
+    return run_cold(ctx)
+
+
 def handle_reply_index(ctx: JobContext) -> Dict:
     """Индекс ответов на письма: разобрать заголовки новых писем и связать ответы с письмами."""
     from ..replies import index_pending
@@ -1769,6 +1772,8 @@ def handle_reply_index(ctx: JobContext) -> Dict:
         summary += " Индекс пересобрали во время работы — разбор начнётся заново."
     if ctx.is_cancelled():
         raise JobCancelled(ctx.stop_reason() + ". " + summary)
+    from .. import insights
+    res["insights"] = insights.refresh(ctx.services)
     return {"final_status": JobStatus.PARTIAL if res["errors"] else JobStatus.SUCCESS, "summary": summary, **res}
 
 
@@ -2718,6 +2723,9 @@ HANDLERS: Dict[str, Callable[[JobContext], Dict]] = {
     JobType.SEARCH_REINDEX: handle_search_reindex,
     JobType.SEARCH_ATTACH: handle_search_attach,
     JobType.RESTORE_DRILL: handle_restore_drill,
+    JobType.HISTORY: handle_history,
+    JobType.COLD: handle_cold,
+    JobType.NATIVE: handle_history,
     JobType.AXIGEN_SYNC: lambda ctx: _axigen_jobs().handle_sync(ctx),
     JobType.AXIGEN_ACTION: lambda ctx: _axigen_jobs().handle_action(ctx),
     JobType.SERVER_ACTION: lambda ctx: _server_jobs().handle_job(ctx),

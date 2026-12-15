@@ -24,6 +24,7 @@ def test_generated_docs_are_up_to_date():
 
 def test_mailserver_matrix_matches_drivers():
     gen = _gen_docs()
-    text = open(os.path.join(ROOT, "docs", "ru", "21-mailservers.md"), encoding="utf-8").read()
+    with open(os.path.join(ROOT, "docs", "ru", "21-mailservers.md"), encoding="utf-8") as fh:
+        text = fh.read()
     for cls in gen.ms_drivers():
         assert f"| **{cls.label}** |" in text and f"### {cls.label}" in text, cls.label

@@ -702,6 +702,7 @@ def fetch_employee_source(
         raise ValidationError(f"Сервер {safe_url} ответил не по протоколу HTTP: {type(exc).__name__}.",
                               hint="Проверьте адрес и порт источника.") from exc
     except urllib.error.HTTPError as exc:
+        exc.close()
         reason = (getattr(exc, "reason", "") or "").strip()
         hint = "Проверьте адрес в настройках раздела «Сотрудники»."
         if exc.code in (401, 403):

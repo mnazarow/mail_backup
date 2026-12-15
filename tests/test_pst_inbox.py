@@ -14,6 +14,7 @@ import os
 import shutil
 import time
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -622,7 +623,7 @@ def test_job_is_bound_to_the_chosen_file(services, small_pst, tmp_path):
     # 1. другой архив под тем же именем (скопирован поверх): другой размер и время
     other = str(tmp_path / "other.pst")
     with open(other, "wb") as fh:
-        fh.write(open(small_pst, "rb").read() + b"\0" * 512)
+        fh.write(Path(small_pst).read_bytes() + b"\0" * 512)
     shutil.copy(other, path)
     refused("размер")
     assert os.path.getsize(path) == os.path.getsize(other)        # и сам файл не тронут
@@ -779,7 +780,7 @@ def test_server_file_is_checked_again_when_the_job_runs(services, small_pst, tmp
 def test_half_copied_server_file_is_explained(services, small_pst, tmp_path):
     """Недокопированный файл с сервера: не «повреждён, загрузите заново», а «дождитесь конца копирования»."""
     acc_id = _account(services)
-    data = open(small_pst, "rb").read()
+    data = Path(small_pst).read_bytes()
     part = _aged(_put(services.cfg.import_dir, "Outlook.pst", data[:16384]), hours=1000)
     exc, line = _failure(services, acc_id, _chosen(part))
     assert "повреждён и не читается" in exc.message
@@ -1093,7 +1094,7 @@ def test_api_needs_exactly_one_source(web, small_pst):
     client, aid, svc = web
     svc.queue.stop()
     shutil.copy(small_pst, os.path.join(svc.cfg.import_dir, "server.pst"))
-    data = open(small_pst, "rb").read()
+    data = Path(small_pst).read_bytes()
     url = f"/api/accounts/{aid}/import-pst"
     real_file = ('name="file"; filename="Outlook.pst"', data, "application/octet-stream")
     # ничего не выбрано — понятный отказ, а не «422, поле file не указано»
@@ -1132,7 +1133,7 @@ def test_api_needs_exactly_one_source(web, small_pst):
 def test_api_upload_still_works_and_accepts_ost(web, small_pst):
     client, aid, svc = web
     svc.queue.stop()
-    data = open(small_pst, "rb").read()
+    data = Path(small_pst).read_bytes()
     url = f"/api/accounts/{aid}/import-pst"
 
     def upload(filename, **form):

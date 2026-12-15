@@ -113,6 +113,7 @@ class IdP:
 
     def stop(self):
         self.srv.shutdown()
+        self.srv.server_close()
 
 
 @pytest.fixture()

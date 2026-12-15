@@ -1,0 +1,72 @@
+"""python -m mailarchiver.native --help"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from ..config import load_config
+from ..errors import MailArchiverError, ValidationError
+from ..mailservers.base import ServerError
+from ..service import Services
+from . import backup, restore
+from .archive import EXTENSIONS, Archive
+
+
+def parser():
+    args = argparse.ArgumentParser(description="Нативные снимки ящика. Результат в JSON.")
+    args.add_argument("--config", help="Путь к конфигурации существующего архива")
+    args.add_argument("--account", required=True, type=int, help="Номер ящика в архиве")
+    commands = args.add_subparsers(dest="action", required=True)
+    for name in ("backup", "list", "verify", "export", "restore"):
+        command = commands.add_parser(name)
+        command.add_argument("provider", choices=("caldav", "carddav", "sieve") if name == "restore" else EXTENSIONS)
+        if name == "backup":
+            command.add_argument("--full", action="store_true", help="Повторно прочитать весь источник")
+        if name in ("verify", "restore", "export"):
+            command.add_argument("--snapshot", help="Идентификатор снимка, по умолчанию последний")
+        if name == "export":
+            command.add_argument("--to", required=True, help="Новый каталог для незашифрованных объектов")
+        if name == "restore":
+            command.add_argument("--apply", action="store_true", help="Создать недостающие объекты")
+            command.add_argument("--activate", action="store_true", help="Активировать сохранённый сценарий Sieve")
+    return args
+
+
+def execute(svc, args):
+    archive = Archive(svc, args.account, args.provider)
+    if args.action == "backup":
+        return backup(svc, args.account, args.provider, full=args.full)
+    if args.action == "list":
+        return {"snapshots": archive.snapshots()}
+    if args.action == "restore":
+        return restore(svc, args.account, args.provider, snapshot=args.snapshot,
+                       apply=args.apply, activate=args.activate)
+    return archive.verify(args.snapshot, to=getattr(args, "to", None))
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        cfg = load_config(args.config, create_dirs=False)
+        if not Path(cfg.secret_key_path).is_file():
+            raise ValidationError("Не найден secret.key существующего архива.")
+        # Не запускаем планировщик и миграции. Выгрузка доступна без рабочей БД.
+        svc = Services(cfg)
+        try:
+            result = execute(svc, args)
+        finally:
+            svc.db.close_all()
+        print(json.dumps(result, ensure_ascii=False))
+        return 2 if result.get("conflicts") else 0
+    except Exception as exc:  # noqa: BLE001 — не выводить секреты из исключения провайдера
+        # Ответы провайдеров могут содержать секретные ссылки и содержимое писем.
+        message = (exc.message if isinstance(exc, MailArchiverError) and not isinstance(exc, ServerError)
+                   else type(exc).__name__)
+        print(json.dumps({"error": message}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -289,6 +289,14 @@ class _Handler(socketserver.StreamRequestHandler):
         self.auth_user = ""
         self.client_cert = ""
 
+    def finish(self) -> None:
+        # После STARTTLS socketserver знает только исходное соединение.
+        try:
+            super().finish()
+        finally:
+            if self.tls:
+                self.request.close()
+
     def _auth_required(self) -> bool:
         return bool(str(self.svc.rt("journal", "auth_user") or "").strip())
 
@@ -387,14 +395,16 @@ class _Handler(socketserver.StreamRequestHandler):
                     self._send("502 5.5.1 STARTTLS not available")
                     continue
                 self._send("220 2.0.0 Ready to start TLS")
+                self.rfile.close()
+                self.wfile.close()
                 try:
                     self.request = ctx.wrap_socket(self.request, server_side=True)
                 except (ssl.SSLError, OSError) as exc:
                     log.warning("Журналирование: TLS с %s не установлен: %s", ip, exc)
                     return
+                self.tls = True
                 self.rfile = self.request.makefile("rb")
                 self.wfile = self.request.makefile("wb")
-                self.tls = True
                 try:
                     peer = self.request.getpeercert() or {}
                     self.client_cert = ", ".join("=".join(x) for rdn in peer.get("subject", ()) for x in rdn)[:500]

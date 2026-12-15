@@ -74,6 +74,7 @@ def http_source():
         yield lambda path: f"http://{host}:{port}{path}"
     finally:
         server.shutdown()
+        thread.join()
         server.server_close()
 
 
@@ -311,6 +312,7 @@ def test_truncated_download_is_refused():
         assert "не целиком" in str(err.value)
     finally:
         server.shutdown()
+        server.server_close()
 
 
 def test_redirect_to_other_scheme_is_refused():
@@ -320,6 +322,7 @@ def test_redirect_to_other_scheme_is_refused():
             fetch_employee_source(f"http://127.0.0.1:{server.server_port}/e.csv", timeout_s=5)
     finally:
         server.shutdown()
+        server.server_close()
 
 
 def test_redact_url_hides_more_secrets():

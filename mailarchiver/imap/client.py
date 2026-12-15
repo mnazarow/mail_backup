@@ -874,11 +874,16 @@ class ImapConnection:
                             folder, _server_reply(exc) or exc, attempt + 1, attempts, SELECT_RETRY_DELAY_S)
                 time.sleep(max(0.0, float(SELECT_RETRY_DELAY_S)))
                 continue
-            return {
+            selected = {
                 "uidvalidity": int(info.get(b"UIDVALIDITY", 0) or 0),
                 "uidnext": int(info.get(b"UIDNEXT", 0) or 0),
                 "exists": int(info.get(b"EXISTS", 0) or 0),
             }
+            mod = info.get(b"HIGHESTMODSEQ")
+            if (getattr(self, "_resync_mode", "") and b"NOMODSEQ" not in info
+                    and isinstance(mod, int) and 0 < mod < 2**64):
+                selected["highestmodseq"] = mod
+            return selected
 
     def _select_readwrite_fallback(self, folder: str):
         """Последняя попытка открыть папку обычным SELECT вместо EXAMINE.

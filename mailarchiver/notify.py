@@ -184,7 +184,7 @@ class Notifier:
         log.info("Уведомление отправлено на вебхук: %s", subject)
 
     # --- e-mail ---
-    def send_email(self, subject: str, body: str) -> None:
+    def send_email(self, subject: str, body: str, *, recipients=None, attachments=()) -> None:
         cfg = self._cfg()
         host = self.services.db.get_setting("notifications.smtp_host", cfg.get("smtp_host", ""))
         if not host:
@@ -195,6 +195,8 @@ class Notifier:
         password = self.services.db.get_setting("notifications.smtp_password", cfg.get("smtp_password", ""))
         mail_from = self.services.db.get_setting("notifications.mail_from", cfg.get("mail_from", "")) or user
         mail_to: List[str] = self.services.db.get_setting("notifications.mail_to", cfg.get("mail_to", []))
+        if recipients is not None:
+            mail_to = list(recipients)
         if isinstance(mail_to, str):
             mail_to = [x.strip() for x in mail_to.split(",") if x.strip()]
         if not mail_to:
@@ -205,8 +207,13 @@ class Notifier:
         msg["To"] = ", ".join(mail_to)
         msg["Subject"] = subject
         msg.set_content(body)
+        for filename, content_type, payload in attachments:
+            kind, subtype = content_type.split("/", 1)
+            msg.add_attachment(payload, maintype=kind, subtype=subtype, filename=filename)
 
         security = str(security or "").strip().lower()
+        if attachments and security not in ("ssl", "starttls"):
+            raise RuntimeError("Для отправки отчёта требуется SMTP с TLS.")
         if user and security not in ("ssl", "starttls"):
             # Иначе пароль ушёл бы на сервер открытым текстом (например при
             # опечатке в настройке: «tls», «none» и т.п.).
@@ -225,14 +232,16 @@ class Notifier:
             with smtplib.SMTP_SSL(host, port, context=ctx, timeout=30) as s:
                 if user:
                     smtp_login(s, user, password)
-                s.send_message(msg)
+                rejected = s.send_message(msg)
         else:
             with smtplib.SMTP(host, port, timeout=30) as s:
                 if security == "starttls":
                     s.starttls(context=ctx)
                 if user:
                     smtp_login(s, user, password)
-                s.send_message(msg)
+                rejected = s.send_message(msg)
+        if rejected:
+            raise RuntimeError("Сервер отклонил часть получателей.")
         log.info("Уведомление отправлено: %s", subject)
 
 
@@ -248,7 +257,8 @@ def _post(url: str, payload: bytes, headers: Dict[str, str], secret_in_url: str 
         with urllib.request.urlopen(req, timeout=20, context=ssl.create_default_context()) as resp:
             return resp.read(65536)
     except urllib.error.HTTPError as exc:
-        text = exc.read(300).decode("utf-8", "replace") if hasattr(exc, "read") else ""
+        with exc:
+            text = exc.read(300).decode("utf-8", "replace") if hasattr(exc, "read") else ""
         raise RuntimeError(f"HTTP {exc.code}: {text}".replace(secret_in_url, "***") if secret_in_url
                            else f"HTTP {exc.code}: {text}") from None
     except (urllib.error.URLError, OSError) as exc:

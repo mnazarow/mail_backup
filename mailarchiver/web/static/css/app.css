@@ -799,3 +799,40 @@ table.tbl select[data-role]:focus { outline: none; border-color: var(--primary);
 .update-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 16px;
   background:var(--warn-soft);color:var(--warn-text);border-bottom:1px solid var(--warn);font-size:14px}
 .update-bar span{flex:1;min-width:200px}
+
+/* Здоровье архива и независимые версии */
+.rc-panel { display:grid; gap:16px; min-width:0; grid-template-columns:minmax(0,1fr); }
+.rc-panel .card { min-width:0; }
+.rc-panel .card p, .rc-panel hr { margin:12px 0; }
+.rc-panel hr { border:0; border-top:1px solid var(--border); }
+.rc-panel .rc-status { margin:10px 0 18px; line-height:1.6; }
+.rc-panel .rc-fields, .rc-panel .rc-figures, .rc-panel .rc-status {
+  display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));
+}
+.rc-panel select, .rc-panel input, .rc-panel .form-row { min-width:0; max-width:100%; }
+.rc-panel .form-row select, .rc-panel .form-row input { width:100%; }
+.rc-panel pre { white-space:pre-wrap; margin:14px 0; padding:14px; background:var(--bg-soft); border-radius:8px; }
+.rc-panel .kpi .k-value { overflow-wrap:anywhere; }
+.rc-panel .table-wrap { max-height:55vh; }
+.rc-panel td { overflow-wrap:anywhere; }
+.rc-panel .btn-row { margin-top:6px; }
+.rc-panel .tbl th, .rc-panel .tbl td { min-width:6.5rem; }
+.rc-panel .tbl th:last-child, .rc-panel .tbl td:last-child { min-width:5rem; }
+.rc-panel .tbl th:nth-child(2) { min-width:8rem; }
+.rc-panel .tbl th { position:sticky; top:0; background:var(--bg-elev); }
+.ix-board { display:flex; gap:10px; overflow:auto; padding:0 0 18px; scroll-snap-type:x proximity; }
+.ix-lane { min-width:164px; flex:1; background:var(--bg-soft); border-radius:12px; padding:9px; scroll-snap-align:start; }
+.ix-lane h3 { min-height:2.4em; line-height:1.2; overflow-wrap:anywhere; font-size:.92rem; }
+.ix-lane button { font:inherit; font-size:.9rem; }
+.ix-lane button:hover { box-shadow:0 0 0 2px var(--primary); }
+#ixScope label[hidden] { display:none; }
+#ixScope label { min-width:0; flex-wrap:wrap; }
+#ixScope input, #ixScope select, #ixMetric, #ixBody input[type=date], #ixSend input, #ixOwner {
+  border:1px solid var(--border); border-radius:var(--radius-sm); padding:7px 9px;
+  background:var(--bg-elev); color:var(--text); font:inherit; min-width:0; max-width:100%;
+}
+#ixScope input, #ixScope select { max-width:min(14rem,100%); }
+#ixSchedules, #ixResults { overflow-wrap:anywhere; }
+@media(max-width:1100px) {
+  .ix-lane { min-width:min(255px,85%); }
+}

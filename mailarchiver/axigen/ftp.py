@@ -546,21 +546,21 @@ class AxigenFTP:
 
     def iter_tar(self, path: str, limit: int = 0) -> Iterator[Tuple[str, Optional[bytes], int, Optional[float]]]:
         """Письма пакета ``messages.tar`` потоком: (имя, байты или None — больше limit, размер, время)."""
-        if self.ftp is None:
+        ftp = self.ftp
+        if ftp is None:
             raise AxigenConnectionError(f"{self.where}: соединение закрыто.")
         self.commands += 1
         try:
-            conn = self.ftp.transfercmd(f"RETR {path}")
+            conn = ftp.transfercmd(f"RETR {path}")
         except ftplib.error_perm as exc:
             raise FtpPathError(f"RETR {self.shown(path)}: {exc}", reply=str(exc)) from exc
         except (OSError, EOFError, ftplib.Error, ssl.SSLError) as exc:
             raise AxigenConnectionError(f"{self.where}: RETR {self.shown(path)}: {exc}", cause=exc) from exc
         finished = False
         try:
-            stream = conn.makefile("rb")
             try:
                 cap = min(limit, MAX_FILE_BYTES) if limit else MAX_FILE_BYTES
-                with tarfile.open(fileobj=stream, mode="r|") as tar:
+                with conn.makefile("rb") as stream, tarfile.open(fileobj=stream, mode="r|") as tar:
                     for member in tar:
                         if not member.isfile():
                             continue
@@ -569,7 +569,10 @@ class AxigenFTP:
                             yield name, None, int(member.size), float(member.mtime or 0) or None
                             continue
                         fh = tar.extractfile(member)
-                        data = fh.read() if fh is not None else b""
+                        data = b""
+                        if fh is not None:
+                            with fh:
+                                data = fh.read()
                         yield name, data, int(member.size), float(member.mtime or 0) or None
             except tarfile.TarError as exc:
                 raise AxigenError(f"Пакет писем {self.shown(path)} не читается как tar ({exc}).") from exc
@@ -582,13 +585,14 @@ class AxigenFTP:
                 conn.close()
             except OSError:
                 pass
-            if finished and self.ftp is not None:
+            if finished and self.ftp is ftp:
                 try:
-                    self.ftp.voidresp()
+                    ftp.voidresp()
                 except (ftplib.Error, OSError, EOFError):
                     finished = False
-            if not finished:
-                # чтение прервано (ошибка, отмена) — сессию открываем заново
+            # Генератор может пережить сессию. При его закрытии нельзя
+            # повторно открывать уже закрытый клиент или сбрасывать новое соединение.
+            if not finished and self.ftp is ftp:
                 try:
                     self.reconnect()
                 except AxigenError:
