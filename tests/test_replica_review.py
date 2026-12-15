@@ -14,7 +14,7 @@ import pytest
 from review_fixtures import cfg, services  # noqa: F401
 
 from mailarchiver import drill, models, settings_backup
-from mailarchiver.errors import MailArchiverError, StorageError
+from mailarchiver.errors import MailArchiverError, ReplicaError, StorageError
 from mailarchiver.replica import generation, runner, snapshots
 from mailarchiver.replica.targets import DirTarget, RsyncTarget, parse_rsync_stats
 from mailarchiver.web.api_state import _replica_alert
@@ -390,8 +390,8 @@ def test_old_snapshot_holds_mail_until_rotated(archive, kind):
 
 
 def test_rsync_failure_does_not_start_cleanup(archive, monkeypatch):
-    svc, _, _ = archive
-    target = RsyncTarget("/synthetic", local_ok=True)
+    svc, dest, _ = archive
+    target = RsyncTarget(str(dest), local_ok=True)
     ops = []
 
     def sync(src, group, **kwargs):
@@ -399,9 +399,11 @@ def test_rsync_failure_does_not_start_cleanup(archive, monkeypatch):
         return (24, "vanished") if group == "db" else (0, "")
 
     monkeypatch.setattr(target, "sync_dir", sync)
+    monkeypatch.setattr(target, "run", lambda *a, **kw: pytest.fail("неожиданный вызов внешнего rsync"))
     monkeypatch.setattr(runner, "build_target", lambda *args: target)
     monkeypatch.setattr(runner.ReplicaRunner, "_ensure_marker", lambda *_: True)
-    assert run(svc) == "failed"
+    with pytest.raises(ReplicaError, match="снимки базы"):
+        runner.ReplicaRunner(svc).run()
     assert any(group == "db" for group, _, _ in ops)
     assert not any(delete and not preview for _, delete, preview in ops)
     stats = parse_rsync_stats("Number of files transferred: 2\n*deleting a/letter\n*deleting a/\n")

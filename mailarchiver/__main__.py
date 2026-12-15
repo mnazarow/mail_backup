@@ -851,6 +851,10 @@ def main(argv=None) -> int:
         args.host = None
         args.port = None
     try:
+        # Эти команды обращаются к БД или меняют файлы в обход веб-службы.
+        if args.func not in (cmd_serve, cmd_version, cmd_check_config):
+            from .coordination import require_update_complete
+            require_update_complete(load_config(args.config, create_dirs=False).data_dir)
         return args.func(args)
     except MailArchiverError as exc:
         # понятное сообщение вместо трассировки (неверный путь, конфиг и т. п.)

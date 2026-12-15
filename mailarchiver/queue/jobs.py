@@ -1704,8 +1704,13 @@ def handle_check_logins(ctx: JobContext) -> Dict:
 #  Копия вне сервера и снимок базы
 # ---------------------------------------------------------------------------
 def handle_replicate(ctx: JobContext) -> Dict:
-    from ..replica.runner import ReplicaRunner
-    res = ReplicaRunner(ctx.services, ctx, allow_mass_delete=bool(ctx.params.get("allow_mass_delete")),
+    from ..replica.runner import ReplicaRunner, take_deletion_grant
+    token = ""
+    if ctx.params.get("allow_mass_delete"):
+        token = take_deletion_grant(ctx.db, ctx.db.get_job(ctx.job_id))
+        if not token or token != ctx.params.get("deletion_token"):
+            raise ValidationError("Разрешение на удаление устарело. Запустите копирование без разрешения.")
+    res = ReplicaRunner(ctx.services, ctx, allow_mass_delete=bool(token), deletion_token=token,
                         force_verify=bool(ctx.params.get("verify"))).run()
     ctx.db.add_audit(ctx.params.get("by") or "system", "replica_run", res["message"][:900])
     return {"final_status": res["status"], "summary": res["message"],

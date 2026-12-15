@@ -1206,7 +1206,7 @@ remove_created_relax_sandbox(){
   local file dir removed=1
   file="$(relax_dropin)"; dir="${file%/*}"
   if [ "$RELAX_CREATED" = "1" ]; then
-    rm -f "$file" 2>/dev/null || true
+    rm -f "$file" || { err "Не удалось убрать дополнение $file."; return 2; }
     RELAX_CREATED=0
     removed=0
     warn "Дополнение с ослабленной защитой, созданное этим запуском, убрано: $file"
@@ -1315,7 +1315,8 @@ svc_prop(){ { systemctl show "$APP_NAME" -p "$1" 2>/dev/null || true; } | sed -n
 # Тогда файла mailarchiver.db в каталоге данных нет, и копировать перед обновлением нечего.
 db_is_postgres(){
   [ "$(cfg_value db_url)" = "1" ] && return 0
-  systemctl show -p Environment "${APP_NAME:-mailarchiver}" 2>/dev/null | grep -q 'MAILARCHIVER_DATABASE_URL=' && return 0
+  systemctl show -p Environment "${APP_NAME:-mailarchiver}" 2>/dev/null |
+    grep -Eq '(^|[="[:space:]])MAILARCHIVER_DATABASE_URL=[^"[:space:]]' && return 0
   return 1
 }
 
@@ -1353,12 +1354,24 @@ PY
 # http_proxy, запрос к 127.0.0.1 уходил на прокси, и рабочая служба считалась
 # неотвечающей.
 http_probe(){
-  venv_py - "$1" <<'PY' 2>/dev/null
-import sys, urllib.request
+  venv_py - "$1" "$UPDATE_PENDING" "$UPDATE_RELEASED" <<'PY' 2>/dev/null
+import json, sys, urllib.request
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 try:
-    with opener.open(sys.argv[1], timeout=5) as resp:
+    request = urllib.request.Request(sys.argv[1])
+    prepare = bool(sys.argv[2])
+    if prepare:
+        request.add_header("X-MailArchiver-Update", "prepare")
+    with opener.open(request, timeout=5) as resp:
         if resp.status == 200:
+            if prepare or sys.argv[3] == "1":
+                try:
+                    status = json.loads(resp.read(4096)).get("status")
+                except (AttributeError, ValueError):
+                    status = None
+                if status != ("prepared" if prepare else "ok"):
+                    print("неожиданный ответ службы")
+                    sys.exit(3 if prepare else 1)
             sys.exit(0)
         print("ответ HTTP %s" % resp.status)
 except Exception as exc:  # noqa: BLE001
@@ -1432,89 +1445,390 @@ os._exit(1 if reason else 0)
 PY
 }
 
-# Дождаться, пока служба поднимется и ответит на /health.
-#   0 — работает;
-#   1 — упала (systemd её перезапускает или сдался);
-#   2 — процесс жив, но веб-интерфейс за отведённое время не ответил.
-# Не «sleep 3»: первый запуск новой версии обновляет базу и на большом архиве
-# длится дольше; а упавшая служба при Restart=on-failure между попытками
-# числится «activating», и проверка is-active ничего не говорила о причине.
-# Срок ожидания — MA_START_TIMEOUT секунд (по умолчанию 180); адрес проверки
-# берётся из конфигурации, свой можно задать в MA_HEALTH_URL.
-#
-# Срок вышел, а служба занята — её процесс тратит процессорное время, читает
-# или пишет (по /proc), — ждём дальше, пока она работает, но не дольше
-# MA_START_TIMEOUT_MAX секунд (3600) всего. Так первый запуск, который строит
-# индексы большой базы (обновление через несколько версий), не принимается за
-# зависший: откат выбросил бы сделанное, и следующая попытка начала бы заново.
-# Процесс, который за SVC_IDLE_WINDOW секунд (10) ничего не сделал, — завис.
-# Пока ждём, раз в MA_PROGRESS_EVERY секунд (30) пишем, сколько прошло.
+# Отдельно резервируем место под копию, миграцию (оценка — половина базы)
+# и возврат базы с журналами под временными именами на томе данных.
+database_space(){
+  local db="$1" backups="$2" code_kb="${3:-0}" dir backup_free data_free device backup_device
+  local bytes=0 file size copy migration restore
+  dir="$(dirname "$db")"
+  for file in "$db" "$db-wal" "$db-shm" "$db-journal"; do
+    if [ -L "$file" ]; then err "Файл базы или её журнала является ссылкой: $file"; return 1; fi
+    [ -f "$file" ] || continue
+    size="$(stat -c %s -- "$file")" || return 1
+    bytes=$((bytes + size))
+  done
+  copy=$(((bytes + 1023) / 1024))
+  restore="$copy"
+  migration=$((copy / 2 + 10240))
+  if [ "${MA_SKIP_DB_BACKUP:-0}" = 1 ]; then copy=0; restore=0; fi
+  while [ ! -d "$backups" ] && [ "$backups" != / ]; do backups="$(dirname "$backups")"; done
+  backup_free="$(free_kb "$backups")"; data_free="$(free_kb "$dir")"
+  device="$(stat -L -c %d -- "$dir")" || return 1
+  backup_device="$(stat -L -c %d -- "$backups")" || return 1
+  if ! [[ "$backup_free" =~ ^[0-9]+$ && "$data_free" =~ ^[0-9]+$ ]]; then
+    err "Не удалось проверить место для копии и возврата базы. Проверьте df -Pk."
+    return 1
+  fi
+  if [ "$backup_free" -lt $((code_kb + copy + 10240)) ]; then
+    err "Для копии базы ($((copy / 1024)) МБ) места не хватит в $backups. Обновление остановлено."
+    return 1
+  fi
+  if [ "$device" = "$backup_device" ]; then data_free=$((data_free - code_kb - copy)); fi
+  if [ "$data_free" -lt $((migration + restore)) ]; then
+    err "Недостаточно места в $dir. После копирования нужно ещё $((migration / 1024)) МБ для миграции и $((restore / 1024)) МБ для восстановления."
+    return 1
+  fi
+  DB_SIZE_MB=$((copy / 1024))
+}
+
+# Копия до первого запуска. Возврат допустим лишь после остановки писателя
+# и пока внешние операции ещё не разрешены.
+DB_BACKUP_CREATED=0
+DB_SNAPSHOT=""
+database_files(){
+  local file
+  for file in "$1" "$1-wal" "$1-shm" "$1-journal"; do
+    [ -e "$file" ] || continue
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    stat -c '%n:%s' -- "$file" || return 1
+  done
+}
+
+backup_database(){
+  local suffix
+  if db_is_postgres; then
+    warn "База — в PostgreSQL. Снимок должен быть сделан средствами PostgreSQL."
+    DB_PATH=""
+    return 0
+  fi
+  DB_PATH="$(cfg_value db_path)"
+  if [ -z "$DB_PATH" ]; then err "Не удалось определить файл базы. Обновление остановлено."; return 1; fi
+  if [ ! -f "$DB_PATH" ]; then
+    if [ "${FORCE:-0}" = 1 ] && [ -z "${PF_DB_PRESENT:-}" ]; then
+      warn "Файл базы не найден ($DB_PATH) — обновляю без её копии."
+      DB_PATH=""
+      return 0
+    fi
+    err "Нет базы $DB_PATH. Обновление остановлено до запуска новой версии."
+    return 1
+  fi
+  if [ -n "${PF_DB_PRESENT:-}" ] && [ ! "$DB_PATH" -ef "$PF_DB_PRESENT" ]; then
+    err "Путь к базе изменился во время обновления. Проверьте настройку каталога данных."
+    return 1
+  fi
+  database_space "$DB_PATH" "$(dirname "$DB_BACKUP_PATH")" || return 1
+  if [ "${MA_SKIP_DB_BACKUP:-0}" = 1 ]; then
+    warn "Копия базы пропущена (MA_SKIP_DB_BACKUP=1): после запуска новой версии автоматический откат невозможен."
+    DB_PATH=""
+    return 0
+  fi
+  info "Копия базы данных ($DB_SIZE_MB МБ) → $DB_BACKUP_PATH"
+  mkdir -m 700 -- "$DB_BACKUP_PATH" || return 1
+  DB_BACKUP_CREATED=1
+  database_files "$DB_PATH" >/dev/null || { err "Вместо базы или журнала найдена ссылка либо особый файл."; return 1; }
+  for suffix in "" -wal -shm -journal; do
+    if [ -f "$DB_PATH$suffix" ]; then cp -a -- "$DB_PATH$suffix" "$DB_BACKUP_PATH/" || return 1; fi
+  done
+  DB_SNAPSHOT="$(database_files "$DB_BACKUP_PATH/${DB_PATH##*/}")" || return 1
+  [ -n "$DB_SNAPSHOT" ] && touch "$DB_BACKUP_PATH/.complete"
+}
+
+restore_database(){
+  local dir name suffix stage
+  dir="$(dirname "$DB_PATH")"; name="$(basename "$DB_PATH")"
+  stage="$(mktemp -d "$dir/.ma-restore.XXXXXXXX")" || return 1
+  for suffix in "" -wal -shm -journal; do
+    [ -f "$DB_BACKUP_PATH/$name$suffix" ] || continue
+    if ! cp -a -- "$DB_BACKUP_PATH/$name$suffix" "$stage/"; then
+      rm -rf -- "$stage"
+      return 1
+    fi
+  done
+  [ -f "$stage/$name" ] || return 1
+  rm -f -- "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal" || return 1
+  for suffix in "" -wal -shm -journal; do
+    [ -f "$stage/$name$suffix" ] || continue
+    mv -f -- "$stage/$name$suffix" "$DB_PATH$suffix" || return 1
+  done
+  rmdir -- "$stage"
+}
+
+# Для старых установок с данными внутри app не копируем и не удаляем
+# хранилище вместе с кодом. Во время отката там остаётся и отметка подготовки.
+EMBEDDED_DATA=0
+backup_code(){
+  if [ "$APP_DIR/data" -ef "$DATA_DIR" ]; then
+    EMBEDDED_DATA=1
+    mkdir -m 755 -- "$1" || return 1
+    find "$APP_DIR" -mindepth 1 -maxdepth 1 ! -name data -exec cp -a -t "$1" -- {} +
+  else
+    cp -a -- "$APP_DIR" "$1"
+  fi
+}
+
+restore_code(){
+  if [ "$EMBEDDED_DATA" = 1 ]; then
+    [ "$APP_DIR/data" -ef "$DATA_DIR" ] || return 1
+    find "$APP_DIR" -mindepth 1 -maxdepth 1 ! -name data -exec rm -rf -- {} + || return 1
+    cp -a -- "$1/." "$APP_DIR/"
+  else
+    rm -rf -- "$APP_DIR" && cp -a -- "$1" "$APP_DIR"
+  fi
+}
+
+# Эта функция вызывается из EXIT при выключенном errexit. Ни один отказ
+# восстановления не должен приводить к запуску частично возвращённой версии.
+restore_installation(){
+  local code="$1" venv="$2" unit="$3" target="$4" snapshot=""
+  if [ "$NEW_STARTED" = 1 ]; then
+    if [ "$DB_BACKUP_CREATED" != 1 ] || [ ! -f "$DB_BACKUP_PATH/.complete" ] ||
+       [ -z "$DB_PATH" ] || [ -z "$DB_SNAPSHOT" ] ||
+       ! snapshot="$(database_files "$DB_BACKUP_PATH/${DB_PATH##*/}")" || [ "$snapshot" != "$DB_SNAPSHOT" ]; then
+      err "Нет подтверждённой копии базы до обновления. Восстановите согласованный снимок базы и программы вручную."
+      return 1
+    fi
+  fi
+  if [ ! -d "$code" ] || [ ! -x "$venv/bin/python" ] || [ ! -f "$unit" ]; then
+    err "Копия кода, окружения или unit-файла неполна."
+    return 1
+  fi
+  cp -a -- "$unit" "$target" || { err "Не удалось вернуть unit-файл $target."; return 1; }
+  if ! remove_created_relax_sandbox && [ "$RELAX_CREATED" = 1 ]; then return 1; fi
+  systemctl daemon-reload || { err "systemctl daemon-reload завершился с ошибкой."; return 1; }
+  restore_code "$code" && rm -f -- "$APP_DIR/.complete" || { err "Не удалось вернуть код."; return 1; }
+  rm -rf -- "$VENV_DIR" && cp -a -- "$venv" "$VENV_DIR" || { err "Не удалось вернуть окружение."; return 1; }
+  warn "Виртуальное окружение восстановлено из резервной копии."
+  if [ "$NEW_STARTED" = 1 ]; then
+    restore_database || { err "Не удалось вернуть базу из $DB_BACKUP_PATH. Проверьте место и состояние журналов."; return 1; }
+    warn "База данных возвращена к состоянию до обновления."
+  fi
+  clear_update_marker
+}
+
+rollback_start(){
+  local rc=0
+  SVC_STARTED_AT="$(date '+%Y-%m-%d %H:%M:%S')"
+  systemctl reset-failed "$APP_NAME" 2>/dev/null || true
+  systemctl start "$APP_NAME" || return 1
+  wait_service_up "${MA_ROLLBACK_TIMEOUT:-180}" || rc=$?
+  if [ "$rc" = 0 ] && [ "$DB_BACKUP_CREATED" = 1 ] && [ "${MA_KEEP_DB_BACKUP:-0}" != 1 ]; then
+    rm -rf -- "$DB_BACKUP_PATH"
+  fi
+  return "$rc"
+}
+
+# Остановку подтверждаем по состоянию и PID. Код 0 от stop сам по себе не доказывает
+# отсутствие писателя. Ошибка или недоступный systemd не разрешают заменять файлы.
+stop_service_checked(){
+  local active pid
+  if ! systemctl stop "$APP_NAME"; then
+    err "systemctl stop $APP_NAME завершился с ошибкой. Замена файлов запрещена."
+    return 1
+  fi
+  active="$(svc_prop ActiveState)"; pid="$(svc_prop MainPID)"
+  case "$active/$pid" in
+    inactive/0|failed/0) return 0 ;;
+    *) err "Остановка $APP_NAME не подтверждена (ActiveState=$active, MainPID=$pid). Файлы не заменяю."
+       return 1 ;;
+  esac
+}
+
+# Обновление не должно заменять файлы хранилища при синхронизации кода, очистке
+# venv или ротации резервных копий. Проверяем и путь, и цель ссылки.
+check_update_paths(){
+  local path="$1" data tree dir marker
+  [ -n "$path" ] || return 1
+  marker="$path/.mailarchiver-update-pending"
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    err "Не завершено прежнее обновление ($marker). Сначала проверьте службу и резервные копии."
+    return 1
+  fi
+  data="$(readlink -m -- "$path")" || { err "Не удалось проверить путь данных $path."; return 1; }
+  for dir in "$APP_DIR" "$VENV_DIR" "$INSTALL_DIR/backups"; do
+    tree="$(readlink -m -- "$dir")" || { err "Не удалось проверить путь установки $dir."; return 1; }
+    # Историческое расположение: paths.data_dir = data относительно каталога приложения.
+    # Это имя исключено из обеих веток копирования, включая вариант без rsync.
+    if [ "$dir" = "$APP_DIR" ] && [ -d "$APP_DIR" ] && [ "$data" = "$tree/data" ] && [ ! -L "$dir/data" ]; then continue; fi
+    if [[ "$data/" == "$tree/"* || "$tree/" == "$data/"* || "$path/" == "$dir/"* || "$data" == / ]]; then
+      err "Каталог данных $path пересекается с каталогом установки $dir. Перенесите данные до обновления."
+      return 1
+    fi
+  done
+}
+
+# Без rsync исключаем те же каталоги верхнего уровня, что и при rsync --delete.
+copy_source_without_rsync(){
+  local entry
+  rm -rf "$APP_DIR/mailarchiver" || return 1
+  for entry in "$SRC_DIR"/* "$SRC_DIR"/.[!.]* "$SRC_DIR"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    case "${entry##*/}" in data|venv|.git|wheels|__pycache__) continue ;; esac
+    cp -a "$entry" "$APP_DIR/" || return 1
+  done
+}
+
+# Только этот запуск вправе снять собственную отметку. После снятия задания
+# могут уже иметь внешние последствия, даже если скрипт прерван сигналом.
+UPDATE_PENDING=""
+UPDATE_MARK_ID=""
+UPDATE_RELEASED=0
+PREPARED_PID=""
+check_existing_paths(){
+  local configured
+  check_update_paths "$DATA_DIR" || return 1
+  configured="$(cfg_value data_dir)"
+  if [ -n "$configured" ]; then
+    check_update_paths "$configured" || return 1
+    if [ -d "$DATA_DIR" ] && [ ! "$configured" -ef "$DATA_DIR" ]; then
+      err "Каталог службы $configured не совпадает с $DATA_DIR. Проверьте paths.data_dir и MA_DATA_DIR."
+      return 1
+    fi
+  fi
+}
+
+verify_service_data(){
+  local configured
+  configured="$(cfg_value data_dir)"
+  if [ -z "$configured" ] || [ ! "$configured" -ef "$DATA_DIR" ]; then
+    err "Каталог службы (${configured:-не определён}) не совпадает с $DATA_DIR. Проверьте paths.data_dir."
+    return 1
+  fi
+  check_update_paths "$configured"
+}
+
+begin_update(){
+  verify_service_data || return 1
+  if ! as_app_user env -u MAILARCHIVER_DATA MAILARCHIVER_CONFIG="$CONFIG_FILE" "$VENV_DIR/bin/python" -I -B -c '
+import os, sys
+os.chdir(sys.argv[1])
+from mailarchiver.config import load_config
+from mailarchiver.web.app import UPDATE_PREPARE_PROTOCOL
+cfg = load_config(os.environ["MAILARCHIVER_CONFIG"], create_dirs=False)
+raise SystemExit(UPDATE_PREPARE_PROTOCOL != 1 or not os.path.samefile(cfg.data_dir, sys.argv[2]))
+' "$APP_DIR" "$DATA_DIR"; then
+    err "Пакет не подтвердил подготовку без запуска заданий в $DATA_DIR. Проверьте конфигурацию и wheel."
+    return 1
+  fi
+  local marker="$DATA_DIR/.mailarchiver-update-pending"
+  mkdir -m 755 -- "$marker" || { err "Не удалось установить отметку обновления $marker."; return 1; }
+  UPDATE_PENDING="$marker"
+  UPDATE_MARK_ID="$(stat -c '%d:%i' -- "$marker")" || return 1
+}
+
+update_marker_ours(){
+  [ -d "$UPDATE_PENDING" ] && [ ! -L "$UPDATE_PENDING" ] && [ -n "$UPDATE_MARK_ID" ] &&
+    [ "$(stat -c '%d:%i' -- "$UPDATE_PENDING" 2>/dev/null)" = "$UPDATE_MARK_ID" ]
+}
+
+# Проверка и при входе в EXIT: сигнал может прийти в момент завершения rmdir.
+update_released(){
+  [ "$UPDATE_RELEASED" = 1 ] || { [ -n "$UPDATE_PENDING" ] && ! update_marker_ours; }
+}
+
+clear_update_marker(){
+  [ -n "$UPDATE_PENDING" ] || return 0
+  if ! update_marker_ours || ! rmdir -- "$UPDATE_PENDING"; then
+    err "Не удалось безопасно снять отметку обновления $UPDATE_PENDING."
+    return 1
+  fi
+  UPDATE_PENDING=""
+}
+
+release_update(){
+  if [ -z "$PREPARED_PID" ] || [ "$(svc_prop MainPID)" != "$PREPARED_PID" ]; then
+    err "Процесс службы сменился во время проверки готовности."
+    return 1
+  fi
+  if ! update_marker_ours || ! rmdir -- "$UPDATE_PENDING"; then
+    err "Не удалось подтвердить снятие отметки обновления $UPDATE_PENDING."
+    return 1
+  fi
+  # Если сигнал пришёл между rmdir и присвоением, update_released заметит отсутствие отметки.
+  UPDATE_RELEASED=1
+  UPDATE_PENDING=""
+  info "Подготовка завершена. Разрешаю запуск очереди и проверяю готовность службы…"
+  if ! wait_service_up "${MA_START_TIMEOUT:-180}" "${MA_START_TIMEOUT:-180}" "$PREPARED_PID"; then
+    err "Служба не подтвердила запуск после разрешения заданий. Автоматический откат базы запрещён."
+    show_service_failure
+    return 1
+  fi
+}
+
+# 0 — HTTP подтвердил готовность того же процесса, 1 — отказ или смена процесса,
+# 2 — процесс жив, ответа нет. Короткая пауза ввода-вывода не означает зависание.
 HEALTH_URL=""
 SVC_IDLE_WINDOW=10
-WAIT_BUSY_CAP=""      # не пусто — сдались по MA_START_TIMEOUT_MAX, хотя служба была занята
-WAIT_IDLE=""          # 1 — сдались, потому что служба ничего не делала (по /proc)
-WAIT_EXTENDED=""      # 1 — срок продлевался: служба была занята
-wait_service_up(){   # wait_service_up [СРОК [ПРЕДЕЛ]] — ПРЕДЕЛ = СРОК: не продлевать (откат)
+WAIT_BUSY_CAP=""
+WAIT_IDLE=""
+WAIT_EXTENDED=""
+WAIT_REASON=""
+wait_service_up(){
   local timeout="${1:-${MA_START_TIMEOUT:-180}}" cap="${2:-${MA_START_TIMEOUT_MAX:-3600}}" every="${MA_PROGRESS_EVERY:-30}"
-  local began=$SECONDS active sub restarts base stable=0 told=0 elapsed
-  local window="$SVC_IDLE_WINDOW" check_at baseline="" act extended=0 report_at
-  WAIT_BUSY_CAP=""; WAIT_IDLE=""; WAIT_EXTENDED=""
+  local began=$SECONDS active sub restarts base told=0 elapsed pid expected="${3:-}"
+  local window="$SVC_IDLE_WINDOW" idle="${MA_START_IDLE_TIMEOUT:-120}" last_busy=0 check_at=0 baseline="" act report_at
+  WAIT_BUSY_CAP=""; WAIT_IDLE=""; WAIT_EXTENDED=""; WAIT_REASON=""
   case "$timeout" in ''|*[!0-9]*) timeout=180 ;; esac
   case "$cap" in ''|*[!0-9]*) cap=3600 ;; esac
   case "$every" in ''|*[!0-9]*|0) every=30 ;; esac
-  if [ "$cap" -lt "$timeout" ]; then cap="$timeout"; fi
-  # первый замер — за окно до срока: к сроку будет с чем сравнить
-  check_at=$((timeout > window ? timeout - window : 0))
+  case "$idle" in ''|*[!0-9]*) idle=120 ;; esac
+  timeout=$((10#$timeout)); cap=$((10#$cap)); every=$((10#$every)); idle=$((10#$idle))
+  if [ "$cap" -lt "$timeout" ]; then timeout="$cap"; fi
+  if [ "$idle" -lt $((window * 2)) ]; then idle=$((window * 2)); fi
   report_at="$every"
   HEALTH_URL="${MA_HEALTH_URL:-}"
   [ -n "$HEALTH_URL" ] || HEALTH_URL="$(cfg_value health_url)"
+  if [ -z "$HEALTH_URL" ]; then
+    WAIT_REASON="не удалось определить адрес, задайте MA_HEALTH_URL"
+    return 2
+  fi
   base="$(svc_prop NRestarts)"
   while :; do
     active="$(svc_prop ActiveState)"; sub="$(svc_prop SubState)"; restarts="$(svc_prop NRestarts)"
     case "$active/$sub" in
       failed/*|inactive/*|*/auto-restart*) return 1 ;;
     esac
-    if [ -n "$base" ] && [ -n "$restarts" ] && [ "$restarts" -gt "$base" ] 2>/dev/null; then
-      return 1
-    fi
-    if [ "$active" = "active" ]; then
-      if [ -z "$HEALTH_URL" ]; then
-        # адрес узнать не удалось — считаем запущенной, если прожила заметно дольше RestartSec
-        stable=$((stable + 1))
-        if [ "$stable" -ge 10 ]; then return 0; fi
-      elif http_ok "$HEALTH_URL"; then
+    if [ -n "$base" ] && [ -n "$restarts" ] && [ "$restarts" -gt "$base" ] 2>/dev/null; then return 1; fi
+    pid="$(svc_prop MainPID)"
+    if [ -n "$expected" ] && [ "$pid" != "$expected" ]; then return 1; fi
+    case "$pid" in ''|0|*[!0-9]*) ;; *) expected="$pid" ;; esac
+    if [ "$active" = active ] && [ -n "$expected" ]; then
+      if http_ok "$HEALTH_URL"; then
+        [ "$(svc_prop MainPID)" = "$expected" ] || return 1
+        PREPARED_PID="$expected"
         return 0
-      fi
+      elif [ "$?" = 3 ]; then UPDATE_RELEASED=1; return 1; fi
     fi
     elapsed=$((SECONDS - began))
-    if [ "$elapsed" -ge "$check_at" ]; then
-      act="$(_svc_activity "$(svc_prop MainPID)")"
-      if [ "$elapsed" -ge "$timeout" ]; then
-        # срок вышел: ждём дальше, только если служба с прошлого замера что-то делала
-        if [ -z "$act" ]; then
-          # процесса нет: служба могла упасть между проверкой состояния и замером
-          case "$(svc_prop ActiveState)/$(svc_prop SubState)" in
-            failed/*|inactive/*|*/auto-restart*) return 1 ;;
-          esac
-          return 2
-        fi
-        if [ "$act" = "$baseline" ]; then WAIT_IDLE=1; return 2; fi
-        if [ "$elapsed" -ge "$cap" ]; then WAIT_BUSY_CAP="$elapsed"; return 2; fi
-        if [ "$extended" = "0" ]; then
-          extended=1; WAIT_EXTENDED=1
-          info "Срок ожидания ($timeout с) вышел, но служба занята — первый запуск новой версии, видимо, ещё"
-          info "    обновляет базу. Жду, пока она работает (всего не дольше $cap с; Ctrl-C — откат)."
-          report_at="$elapsed"
-        fi
-      fi
+    if [ "$elapsed" -ge "$check_at" ] || [ $((elapsed - last_busy)) -ge "$idle" ]; then
+      act="$(_svc_activity "$pid")"
+      if [ -z "$act" ] || [ "$act" != "$baseline" ]; then last_busy="$elapsed"; fi
       baseline="$act"
       check_at=$((elapsed + window))
     fi
-    if [ "$told" = "0" ] && [ "$elapsed" -ge 8 ]; then
+    if [ "$elapsed" -ge "$timeout" ]; then
+      # Предел проверяем на каждом шаге, независимо от интервала замеров.
+      if [ "$elapsed" -ge "$cap" ] || { [ -n "$baseline" ] && [ $((elapsed - last_busy)) -ge "$idle" ]; }; then
+        # Служба могла успеть подняться между неудачным запросом и последней пробой.
+        if [ "$active" = active ] && [ -n "$expected" ] && WAIT_REASON="$(http_probe "$HEALTH_URL")"; then
+          [ "$(svc_prop MainPID)" = "$expected" ] || return 1
+          PREPARED_PID="$expected"
+          return 0
+        elif [ "$?" = 3 ]; then UPDATE_RELEASED=1; return 1; fi
+        if [ "$elapsed" -ge "$cap" ]; then WAIT_BUSY_CAP="$elapsed"; else WAIT_IDLE=1; fi
+        return 2
+      fi
+      if [ -z "$WAIT_EXTENDED" ]; then
+        WAIT_EXTENDED=1
+        info "Срок ожидания ($timeout с) вышел, но служба занята или ждёт завершения операции."
+        info "    Жду до $cap с от запуска, допустимая пауза — $idle с (Ctrl-C — прервать)."
+        report_at="$elapsed"
+      fi
+    fi
+    if [ "$told" = 0 ] && [ "$elapsed" -ge 8 ]; then
       info "Служба запущена, жду ответа веб-интерфейса (до $timeout с; первый запуск новой версии обновляет базу)…"
       told=1
-    elif [ "$told" = "1" ] && [ "$elapsed" -ge "$report_at" ]; then
-      info "  …жду ответа веб-интерфейса: прошло $(_elapsed "$elapsed")$(_svc_activity_note "$(svc_prop MainPID)")"
+    elif [ "$told" = 1 ] && [ "$elapsed" -ge "$report_at" ]; then
+      info "  …жду ответа веб-интерфейса: прошло $(_elapsed "$elapsed")$(_svc_activity_note "$pid")"
     fi
     if [ "$elapsed" -ge "$report_at" ]; then report_at=$((elapsed + every)); fi
     sleep 1
@@ -1529,10 +1843,13 @@ _svc_activity(){   # _svc_activity PID
   case "$pid" in ''|0|*[!0-9]*) return 0 ;; esac
   stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 0
   stat="${stat##*) }"                        # имя процесса в скобках может содержать пробелы
-  io="$(cat "/proc/$pid/io" 2>/dev/null || true)"
+  # В контейнерах root без CAP_SYS_PTRACE не читает io другого UID,
+  # однако процессу с тем же владельцем эти счётчики обычно доступны.
+  io="$(cat "/proc/$pid/io" 2>/dev/null || as_app_user cat "/proc/$pid/io" 2>/dev/null)" || return 0
   awk -v st="$stat" 'BEGIN { split(st, f, " "); cpu = f[12] + f[13] }
        /^rchar:/ { r = $2 } /^wchar:/ { w = $2 }
-       END { printf "%d %d %d\n", cpu, r, w }' <<< "$io"
+       /^read_bytes:/ { rb = $2 } /^write_bytes:/ { wb = $2 }
+       END { printf "%.0f %.0f %.0f %.0f %.0f\n", cpu, r, w, rb, wb }' <<< "$io"
 }
 
 # «; служба прочитала 2,1 ГБ, записала 310,4 МБ» — для строки о ходе ожидания.
@@ -1540,7 +1857,7 @@ _svc_activity_note(){   # _svc_activity_note PID
   local act r w
   act="$(_svc_activity "$1")"
   [ -n "$act" ] || return 0
-  read -r _ r w <<< "$act"
+  read -r _ r w _ <<< "$act"
   printf '; служба прочитала %s, записала %s' "$(_human_bytes "$r")" "$(_human_bytes "$w")"
 }
 
@@ -1596,19 +1913,20 @@ show_service_failure(){
 # Возвращает код wait_service_up; при отказе сам показывает причину.
 start_service_checked(){
   local rc=0 url reason
-  systemctl stop "$APP_NAME" 2>/dev/null || true
+  stop_service_checked || return 1
   systemctl reset-failed "$APP_NAME" 2>/dev/null || true
   # Служба остановлена, а адрес отвечает — на порту кто-то ещё (например
   # mailarchiver, запущенный вручную). Иначе его ответ приняли бы за ответ
   # службы, которая на самом деле не может занять порт.
   url="${MA_HEALTH_URL:-}"
   [ -n "$url" ] || url="$(cfg_value health_url)"
-  if [ -n "$url" ] && http_ok "$url"; then
+  if [ -n "$url" ] && UPDATE_PENDING="" http_ok "$url"; then
     err "Служба остановлена, но $url отвечает: порт занят другим процессом"
     err "(например mailarchiver запущен вручную). Найдите его: ss -ltnp — и остановите."
     return 1
   fi
   SVC_STARTED_AT="$(date '+%Y-%m-%d %H:%M:%S')"
+  NEW_STARTED=1
   if ! systemctl start "$APP_NAME"; then
     err "systemd не принял команду запуска службы."
     show_service_failure
@@ -1619,7 +1937,7 @@ start_service_checked(){
     err "Служба не запустилась."
     show_service_failure
   elif [ "$rc" = "2" ]; then
-    reason="$(http_probe "$HEALTH_URL" || true)"
+    reason="$WAIT_REASON"
     if [ -n "$WAIT_BUSY_CAP" ]; then
       err "Служба занята уже $(_elapsed "$WAIT_BUSY_CAP") — дольше предела MA_START_TIMEOUT_MAX, — а веб-интерфейс так"
       err "и не ответил: $HEALTH_URL${reason:+ ($reason)}."
@@ -1628,7 +1946,7 @@ start_service_checked(){
     else
       err "Служба запущена, но веб-интерфейс так и не ответил: $HEALTH_URL${reason:+ ($reason)}."
       if [ "$WAIT_IDLE" = "1" ]; then
-        err "Служба при этом уже ничего не делала (не тратила процессорное время, не читала и не писала) — похоже, зависла."
+        err "Счётчики главного процесса не менялись несколько замеров. Возможны задержка диска или ожидание блокировки. Проверьте журнал и MA_START_IDLE_TIMEOUT."
       fi
       if [ "$WAIT_EXTENDED" != "1" ]; then
         err "Если база большая и первый запуск новой версии длится дольше — повторите с MA_START_TIMEOUT=900;"

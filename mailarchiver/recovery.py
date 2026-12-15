@@ -415,6 +415,37 @@ def _coverage(svc, keys):
     return verified
 
 
+def _latest_trials(svc, mapping, sources):
+    """Квитанции именно последних версий. Более старую могли проверить позднее."""
+    captures = {r[0]: r[1] for r in svc.db.query("SELECT key,value FROM meta WHERE key LIKE 'history_capture_%'")}
+    latest = {}
+    requests = {}
+    for aid, source in sources.items():
+        if not source:
+            continue
+        for store in mapping:
+            value = captures.get(f"history_capture_{store}_{aid}")
+            if not value:
+                continue
+            try:
+                item = json.loads(value)
+            except (TypeError, ValueError):
+                continue
+            if (isinstance(item, dict) and item.get("source") == source
+                    and item.get("index_sha256") and item.get("point")):
+                latest[store, aid] = item
+                requests[f"history_proof:{store}:{aid}:{item['point']}"] = (store, aid)
+    keys = list(requests)
+    trials = {}
+    for start in range(0, len(keys), 500):
+        batch = keys[start:start+500]
+        sql = f"SELECT key,value FROM meta WHERE key IN ({','.join('?' * len(batch))})"
+        for name, stamp in svc.db.query(sql, tuple(batch)):
+            store, aid = requests[name]
+            trials[store, aid] = _proof(svc, store, aid, stamp, sources[aid], latest[store, aid])
+    return latest, trials
+
+
 def health(svc):
     state = monitoring.collect(svc)
     now = datetime.now(timezone.utc)
@@ -426,8 +457,7 @@ def health(svc):
     available = {key: _available(svc, root) for key, root in mapping.items()}
     sources = {r["id"]: svc.db._imap_key(r["host"], r["port"], r["username"], r["server_id"])
                for r in svc.db.query("SELECT id,host,port,username,server_id FROM accounts")}
-    evidence = {r['key']: r['value'] for r in svc.db.query(
-        "SELECT key,value FROM meta WHERE key LIKE 'history_capture_%' OR key LIKE 'history_trial_%'")}
+    captures, trials = _latest_trials(svc, mapping, sources)
     protected = checked = restored = 0
     held = {r[0] for r in svc.db.query("SELECT account_id FROM assurance_gate")}
     checks = {r[0]: r[1] for r in svc.db.query(
@@ -448,14 +478,8 @@ def health(svc):
                     item["integrity_ok"] = False
         item["versions"] = {}
         for key in mapping:
-            try:
-                latest = json.loads(evidence.get(f"history_capture_{key}_{aid}") or "null")
-            except ValueError:
-                latest = None
-            if (not isinstance(latest, dict) or not latest.get("source") or latest["source"] != sources.get(aid)
-                    or not latest.get("index_sha256") or not latest.get("point")):
-                latest = {}
-            test = _proof(svc, key, aid, evidence.get(f"history_trial_{key}_{aid}"), sources.get(aid), latest) if latest else None
+            latest = captures.get((key, aid), {})
+            test = trials.get((key, aid))
             if test and test.get("at") and available[key]:
                 item["trial_at"] = max(item["trial_at"] or "", test["at"])
             item["versions"][key] = {"last_capture": latest.get("created_at"), "point": latest.get("point"),

@@ -2,10 +2,11 @@
 # ============================================================================
 #  MailArchiver — скрипт обновления
 #  Делает резервную копию текущей установки, заменяет код, обновляет
-#  зависимости и перезапускает службу. При ошибке — автоматический откат к
-#  предыдущей версии, с показом причины. Письма и конфигурация НЕ трогаются;
-#  с базы данных перед первым запуском новой версии снимается копия, и при
-#  откате база возвращается к ней.
+#  зависимости и перезапускает службу. До разрешения фоновых заданий
+#  возможен автоматический откат. После первого запуска новой версии для
+#  него нужна полная копия SQLite, созданная этим скриптом. Для PostgreSQL
+#  восстановление выполняется вручную. После разрешения заданий автоматический
+#  откат запрещён из-за риска повторной отправки писем.
 #
 #  Запуск (из каталога с НОВЫМИ исходниками):
 #    sudo bash scripts/update.sh            обновить
@@ -29,7 +30,8 @@
 #    MA_START_TIMEOUT_MAX  если срок вышел, а служба занята (обновляет базу), —
 #                       сколько секунд ждать её всего (3600)
 #    MA_HEALTH_URL      свой адрес проверки вместо взятого из конфигурации
-#    MA_SKIP_DB_BACKUP  1 — не копировать базу перед обновлением
+#    MA_SKIP_DB_BACKUP  1 — пропустить копирование SQLite. После запуска новой
+#                       версии восстановление придётся выполнить вручную.
 #    MA_KEEP_DB_BACKUP  1 — не удалять копию базы после успешного обновления
 #    MA_SKIP_OWNER_SCAN 1 — не обходить весь каталог данных в поисках файлов с
 #                       чужим владельцем (проверяется только верхний уровень)
@@ -73,8 +75,12 @@ usage(){
   MA_START_TIMEOUT=N    сколько секунд ждать ответа веб-интерфейса (180)
   MA_START_TIMEOUT_MAX=N  если срок вышел, а служба ещё занята (первый запуск
                         обновляет большую базу), — сколько секунд ждать всего (3600)
+  MA_START_IDLE_TIMEOUT=N  допустимое время без прогресса (120 с, не меньше 20)
+  MA_ROLLBACK_TIMEOUT=N    срок ожидания прежней версии до продления (180 с)
   MA_HEALTH_URL=URL     свой адрес проверки вместо взятого из конфигурации
-  MA_SKIP_DB_BACKUP=1   не копировать базу перед обновлением
+  MA_SKIP_DB_BACKUP=1   пропустить копирование SQLite. После запуска новой версии
+                        автоматический откат невозможен. При сбое подготовки
+                        служба останется остановленной до ручного восстановления.
   MA_KEEP_DB_BACKUP=1   не удалять копию базы после успешного обновления
   MA_SKIP_OWNER_SCAN=1  не обходить весь каталог данных в поисках файлов с чужим
                         владельцем (обход идёт до остановки службы; на большом
@@ -166,35 +172,12 @@ VENV_BACKUP_PATH="$BACKUP_DIR/venv_$STAMP"
 DB_BACKUP_PATH="$BACKUP_DIR/db_$STAMP"
 DB_PATH=""            # файл базы (узнаём у новой версии перед её первым запуском)
 FINISHED=0            # обновление доведено до конца — откат не нужен
+CODE_REPLACED=0
 TOUCHED=0             # служба уже остановлена: дальше отказ означает откат
 ROLLED_BACK=0
 WAS_ACTIVE=0          # работала ли служба до обновления (при сбое — вернуть её в строй)
 SVC_FAILING_BEFORE=0  # проверка перед обновлением видела, что служба уже падает
 NEW_STARTED=0         # запускалась ли новая версия (значит, могла изменить базу)
-
-# Вернуть базу из копии. Сначала копия кладётся рядом под временными именами и
-# только потом встаёт на место: оборванное копирование не должно оставить
-# вместо базы обрезанный файл (пустой файл SQLite — это «чистая» база, и
-# прежняя версия поднялась бы на ней как только что установленная).
-restore_database(){
-  local dir name suffix failed=0
-  dir="$(dirname "$DB_PATH")"; name="$(basename "$DB_PATH")"
-  rm -f "$dir"/.ma-restore.* 2>/dev/null
-  for suffix in "" -wal -shm -journal; do
-    [ -f "$DB_BACKUP_PATH/$name$suffix" ] || continue
-    cp -a "$DB_BACKUP_PATH/$name$suffix" "$dir/.ma-restore.$name$suffix" || failed=1
-  done
-  if [ "$failed" = "1" ] || [ ! -f "$dir/.ma-restore.$name" ]; then
-    rm -f "$dir"/.ma-restore.* 2>/dev/null
-    return 1
-  fi
-  # журналы новой версии к прежней базе не относятся
-  rm -f "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal"
-  for suffix in "" -wal -shm -journal; do
-    [ -f "$dir/.ma-restore.$name$suffix" ] || continue
-    mv -f "$dir/.ma-restore.$name$suffix" "$DB_PATH$suffix" || return 1
-  done
-}
 
 # Откат возвращает и исходники, и venv. Пакет ставится НЕ в editable-режиме,
 # то есть рабочий код лежит в $VENV_DIR/lib/*/site-packages/mailarchiver, а не
@@ -202,67 +185,24 @@ restore_database(){
 # продолжала работать на новом коде и новых библиотеках, хотя скрипт
 # рапортовал «Откат выполнен».
 rollback(){
-  local ec="${1:-1}" db_failed=0 back_rc=0 reload=0
+  local ec="${1:-1}" back_rc=0
   err "Обновление прервано (код $ec)."
   if [ "$ROLLED_BACK" = "0" ] && [ -f "$BACKUP_PATH/.complete" ]; then
     warn "Откат к предыдущей версии…"
     ROLLED_BACK=1
     # Сначала остановить: новая версия могла остаться в цикле перезапусков, а
     # базу под работающей службой подменять нельзя.
-    systemctl stop "$APP_NAME" 2>/dev/null || true
-    rm -rf "$APP_DIR"
-    mv "$BACKUP_PATH" "$APP_DIR"
-    rm -f "$APP_DIR/.complete"
-    if [ -d "$VENV_BACKUP_PATH" ]; then
-      rm -rf "$VENV_DIR"
-      mv "$VENV_BACKUP_PATH" "$VENV_DIR"
-      warn "Виртуальное окружение восстановлено из резервной копии."
-    else
-      # venv не забэкапился — переустанавливаем прежний код поверх
-      warn "Резервной копии venv нет: переустанавливаю прежнюю версию пакета."
-      "$VENV_DIR/bin/pip" install -q --no-deps --force-reinstall "$APP_DIR" 2>/dev/null || \
-        err "Не удалось переустановить прежнюю версию — проверьте службу вручную."
+    if ! stop_service_checked || update_released; then
+      err "Откат остановлен. Резервные копии оставлены в $BACKUP_DIR. Проверьте состояние службы."
+      return 1
     fi
-    if [ -f "$BACKUP_DIR/unit_$STAMP.service" ]; then
-      cp -a "$BACKUP_DIR/unit_$STAMP.service" "$UNIT_FILE" 2>/dev/null || true
-      reload=1
-    fi
-    # дополнение с ослабленной защитой — только если его создал этот запуск
-    if remove_created_relax_sandbox; then reload=1; fi
-    if [ "$reload" = "1" ]; then systemctl daemon-reload 2>/dev/null || true; fi
-    # База: новая версия при запуске обновляет её схему. Если она успела
-    # запуститься, прежнему коду возвращаем базу, с которой он работал.
-    if [ -f "$DB_BACKUP_PATH/.complete" ] && [ -n "$DB_PATH" ]; then
-      if [ "$NEW_STARTED" != "1" ]; then
-        rm -rf "$DB_BACKUP_PATH"      # новая версия не запускалась — база не менялась
-      elif restore_database; then
-        warn "База данных возвращена к состоянию до обновления."
-        rm -rf "$DB_BACKUP_PATH"
-      else
-        db_failed=1
-      fi
-    else
-      if [ -d "$DB_BACKUP_PATH" ]; then
-        rm -rf "$DB_BACKUP_PATH"      # копия не доснята — она ничему не соответствует
-      fi
-      if [ "$NEW_STARTED" = "1" ] && [ -n "$DB_PATH$(cfg_value db_path 2>/dev/null || true)" ]; then
-        # раньше об этом молчали: откат выглядел полным, а база была уже от новой версии
-        warn "Копии базы до обновления нет — база осталась такой, какой её оставила новая версия."
-        warn_more "Прежняя версия с ней работает (изменения схемы только добавляют), но записанное новой версией остаётся."
-      fi
-    fi
-    if [ "$db_failed" = "1" ]; then
-      err "Код и окружение возвращены, но вернуть базу из копии НЕ удалось."
-      err "Служба оставлена остановленной: прежней версии нельзя работать на базе, изменённой новой."
-      err "Освободите место и выполните:"
-      err "  cp -a \"$DB_BACKUP_PATH\"/$(basename "$DB_PATH")* \"$(dirname "$DB_PATH")\"/ && systemctl start $APP_NAME"
-      return 0
+    if ! restore_installation "$BACKUP_PATH" "$VENV_BACKUP_PATH" "$BACKUP_DIR/unit_$STAMP.service" "$UNIT_FILE"; then
+      err "Откат остановлен. Служба оставлена остановленной. Копии в $BACKUP_DIR сохранены для ручного восстановления."
+      return 1
     fi
     # Не «служба перезапущена» вслепую: проверяем, что прежняя версия поднялась.
-    SVC_STARTED_AT="$(date '+%Y-%m-%d %H:%M:%S')"
-    systemctl reset-failed "$APP_NAME" 2>/dev/null || true
-    systemctl restart "$APP_NAME" 2>/dev/null || true
-    wait_service_up 60 60 || back_rc=$?      # откат: ждём минуту, без продления
+    rollback_start || back_rc=$?
+    if [ -d "$DB_BACKUP_PATH" ]; then warn "Сохранена копия базы: $DB_BACKUP_PATH"; fi
     if [ "$back_rc" = "0" ]; then
       warn "Откат выполнен. Служба работает, версия: $(installed_version)"
     else
@@ -275,6 +215,11 @@ rollback(){
       show_service_failure
     fi
   elif [ "$ROLLED_BACK" = "0" ]; then
+    if [ "$CODE_REPLACED" = 1 ]; then
+      stop_service_checked || return 1
+      err "Нет подтверждённой копии прежней установки. Служба остановлена. Проверьте $BACKUP_DIR вручную."
+      return 1
+    fi
     warn "Резервная копия не создана (или создана не полностью) — откатывать нечего."
     warn "Прежняя установка осталась на месте: $APP_DIR"
     # неполную копию убираем, чтобы её не приняли за годную
@@ -307,7 +252,9 @@ on_exit(){
   stop_owner_scan       # фоновый обход каталога данных Ctrl-C не получает
   if [ "$FINISHED" != "1" ]; then
     [ "$ec" -ne 0 ] || ec=1
-    if [ "$TOUCHED" = "1" ]; then rollback "$ec"; fi
+    if update_released; then
+      err "Фоновая работа могла начаться. Откат не выполняется. Проверьте службу и копии в $BACKUP_DIR."
+    elif [ "$TOUCHED" = "1" ]; then rollback "$ec"; fi
   fi
   exit "$ec"
 }
@@ -499,6 +446,7 @@ pf_service_access(){
 # подключён, и обновление завело бы новую, пустую базу рядом с настоящей.
 # Путь к базе — у установленной сейчас версии; не ответила — не отказ.
 PF_DB=""              # файл базы (пусто — узнать не удалось)
+PF_DB_PRESENT=""
 PF_DB_PG=0            # база в PostgreSQL: файла нет
 pf_database(){
   if db_is_postgres; then
@@ -508,7 +456,8 @@ pf_database(){
   fi
   PF_DB="$(cfg_value db_path)"
   if [ "$DATA_DIR_BAD" = "1" ]; then return 0; fi      # о каталоге данных уже сказано
-  if [ -z "$PF_DB" ] || [ -f "$PF_DB" ]; then return 0; fi
+  if [ -f "$PF_DB" ]; then PF_DB_PRESENT="$PF_DB"; return 0; fi
+  if [ -z "$PF_DB" ]; then return 0; fi
   pf_soft_fail "В каталоге данных нет базы ($PF_DB): служба ещё ни разу не запускалась или это не тот каталог (диск не подключён?)."
   pf_soft_more "Проверьте, что данные на месте: ls \"$DATA_DIR/\"; findmnt   — если каталог не тот, подключите диск или задайте MA_DATA_DIR."
   if [ "$FORCE" != "1" ]; then
@@ -575,15 +524,16 @@ pf_index(){
 
 # Места должно хватить на копии кода и окружения. Проверяем до остановки
 # службы: раньше нехватка обнаруживалась посреди копирования, когда служба уже
-# стояла. Копия базы — отдельно и только предупреждением: без неё обновление
-# идёт дальше (см. backup_database).
+# стояла. Оценку места повторяем перед самой копией.
 pf_free_space(){
-  local need free db="" need_db=0 left
-  need="$({ du -sk "$APP_DIR" "$VENV_DIR" 2>/dev/null || true; } | awk '{s+=$1} END{print s+0}')"
+  local need free db=""
+  local du_args=(-sk)
+  if [ "$DATA_DIR" -ef "$APP_DIR/data" ]; then du_args+=(--exclude="$APP_DIR/data"); fi
+  need="$({ du "${du_args[@]}" "$APP_DIR" "$VENV_DIR" 2>/dev/null || true; } | awk '{s+=$1} END{printf "%.0f\n", s+0}')"
   free="$(free_kb "$BACKUP_DIR")"
   case "$free" in
     ''|*[!0-9]*)
-      pf_warn "Не удалось узнать, сколько свободно в $INSTALL_DIR: для копии текущей установки нужно $((need / 1024 + 50)) МБ — проверьте сами (df -h)."
+      pf_fail "Не удалось узнать, сколько свободно в $INSTALL_DIR: для копии текущей установки нужно $((need / 1024 + 50)) МБ — проверьте сами (df -h)."
       return 0 ;;
   esac
   if [ "$free" -lt $((need + 51200)) ]; then
@@ -594,8 +544,7 @@ pf_free_space(){
   ok "Места для копии текущей установки хватает: нужно $((need / 1024 + 50)) МБ, свободно $((free / 1024)) МБ."
 
   if [ "${MA_SKIP_DB_BACKUP:-0}" = "1" ]; then
-    info "Копия базы сниматься не будет (MA_SKIP_DB_BACKUP=1): при откате база останется как есть."
-    return 0
+    info "Копия базы сниматься не будет (MA_SKIP_DB_BACKUP=1): после запуска новой версии автоматический откат невозможен."
   fi
   if [ "$DATA_DIR_BAD" = "1" ]; then return 0; fi      # о каталоге данных уже сказано
   if [ "$PF_DB_PG" = "1" ]; then
@@ -604,18 +553,15 @@ pf_free_space(){
   fi
   db="$PF_DB"
   if [ -z "$db" ]; then
-    pf_warn "Файл базы не найден (путь узнать не удалось: установленная версия не ответила) — обновление пройдёт без её копии."
+    pf_warn "Файл базы не найден (путь узнать не удалось: установленная версия не ответила) — после установки пакета проверка повторится до запуска службы."
     warn_more "Сделайте копию сами, если она нужна: файл mailarchiver.db в каталоге данных $DATA_DIR."
     return 0
   fi
   if [ ! -f "$db" ]; then return 0; fi                 # об отсутствии базы сказано в pf_database
-  need_db="$({ du -sk "$db" "$db-wal" 2>/dev/null || true; } | awk '{s+=$1} END{print s+0}')"
-  left=$((free - need))
-  if [ "$left" -lt $((need_db + need_db / 10 + 10240)) ]; then
-    pf_warn "Для копии базы ($((need_db / 1024)) МБ) места не хватит: после копии установки останется около $((left / 1024)) МБ."
-    warn_more "Обновление пройдёт без копии базы — при откате она останется в том виде, в каком её оставит новая версия."
-  else
-    ok "Места для копии базы хватает ($((need_db / 1024)) МБ)."
+  if ! database_space "$db" "$BACKUP_DIR" "$need"; then
+    PF_FAILED=$((PF_FAILED + 1))
+  elif [ "${MA_SKIP_DB_BACKUP:-0}" != 1 ]; then
+    ok "Места для копии базы хватает ($DB_SIZE_MB МБ). Проверены резервы для миграции и возврата базы."
   fi
 }
 
@@ -915,6 +861,7 @@ preflight(){
   pf_versions
   pf_same_dir
   pf_service_access
+  if [ "$DATA_DIR_BAD" = 0 ] && ! check_existing_paths; then PF_FAILED=$((PF_FAILED + 1)); fi
   pf_database
   pf_service_state
   pf_wheels
@@ -924,43 +871,6 @@ preflight(){
   pf_new_config
   pf_health
   pf_environment
-}
-
-# Копия базы перед первым запуском новой версии. Копируется только файл базы
-# (с журналами WAL и отката), письма на диске не копируются и не трогаются.
-backup_database(){
-  if [ "${MA_SKIP_DB_BACKUP:-0}" = "1" ]; then
-    warn "Копия базы пропущена (MA_SKIP_DB_BACKUP=1): при откате база останется как есть."
-    return 0
-  fi
-  if db_is_postgres; then
-    warn "База — в PostgreSQL: перед обновлением скрипт её не копирует (при откате схема останется от новой версии)."
-    DB_PATH=""
-    return 0
-  fi
-  DB_PATH="$(cfg_value db_path)"
-  if [ -z "$DB_PATH" ] || [ ! -f "$DB_PATH" ]; then
-    warn "Файл базы не найден (${DB_PATH:-путь узнать не удалось}) — обновляю без её копии."
-    DB_PATH=""
-    return 0
-  fi
-  local need free suffix
-  # du завершается с ошибкой, если файла -wal нет, — это не отказ
-  need="$({ du -sk "$DB_PATH" "$DB_PATH-wal" 2>/dev/null || true; } | awk '{s+=$1} END{print s+0}')"
-  free="$({ df -Pk "$BACKUP_DIR" 2>/dev/null || true; } | awk 'NR==2{print $4}')"
-  if [ -n "$free" ] && [ "$free" -lt $((need + need / 10 + 10240)) ]; then
-    warn "Для копии базы ($((need / 1024)) МБ) не хватает места в $BACKUP_DIR — обновляю без неё."
-    warn "При откате база останется в том виде, в каком её оставит новая версия."
-    DB_PATH=""
-    return 0
-  fi
-  info "Копия базы данных ($((need / 1024)) МБ) → $DB_BACKUP_PATH"
-  mkdir -p "$DB_BACKUP_PATH"
-  chmod 700 "$DB_BACKUP_PATH"
-  for suffix in "" -wal -shm -journal; do
-    if [ -f "$DB_PATH$suffix" ]; then cp -a "$DB_PATH$suffix" "$DB_BACKUP_PATH"/; fi
-  done
-  touch "$DB_BACKUP_PATH/.complete"
 }
 
 install_cli_wrapper(){
@@ -1071,14 +981,18 @@ main(){
 
   if systemctl is-active --quiet "$APP_NAME" 2>/dev/null; then WAS_ACTIVE=1; fi
   info "Останавливаю службу…"
+  local path
+  for path in "$BACKUP_PATH" "$VENV_BACKUP_PATH" "$DB_BACKUP_PATH" "$BACKUP_DIR/unit_$STAMP.service"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then err "Копия $path уже существует."; exit 1; fi
+  done
   TOUCHED=1
-  systemctl stop "$APP_NAME" 2>/dev/null || warn "Служба не была запущена"
+  if ! stop_service_checked; then TOUCHED=0; exit 1; fi
 
   info "Резервная копия текущей установки → $BACKUP_PATH"
   # Метка могла остаться в каталоге после отката прежним скриптом: тогда она
   # попадала в новую копию первой же и «подтверждала» её ещё до конца копирования.
   rm -f "$APP_DIR/.complete"
-  cp -a "$APP_DIR" "$BACKUP_PATH"
+  backup_code "$BACKUP_PATH"
   # venv копируем тоже: рабочий код и библиотеки живут именно там
   info "Резервная копия окружения → $VENV_BACKUP_PATH"
   cp -a "$VENV_DIR" "$VENV_BACKUP_PATH"
@@ -1088,14 +1002,13 @@ main(){
   # обрывок на место рабочей установки.
   touch "$BACKUP_PATH/.complete"
 
+  CODE_REPLACED=1
   info "Обновление файлов…"
   if command -v rsync >/dev/null 2>&1; then
     rsync -ac --delete --exclude 'venv' --exclude '__pycache__' --exclude '.git' --exclude 'data' \
       --exclude '/wheels' "$SRC_DIR"/ "$APP_DIR"/
   else
-    rm -rf "$APP_DIR"/mailarchiver
-    cp -a "$SRC_DIR"/. "$APP_DIR"/ || { err "Не удалось скопировать новые файлы."; exit 1; }
-    rm -rf "$APP_DIR/venv" "$APP_DIR/.git" "$APP_DIR/wheels" 2>/dev/null || true
+    copy_source_without_rsync || { err "Не удалось скопировать новые файлы."; exit 1; }
   fi
   # (каталог wheels в установку не копируется: пакеты нужны только pip, а
   # каждая резервная копия кода иначе росла бы на их размер)
@@ -1175,15 +1088,17 @@ main(){
 
   # До этого места база не открывалась. Дальше новая версия обновит её схему —
   # снимаем копию, чтобы откат вернул и её.
-  backup_database
+  verify_service_data || exit 1
+  backup_database || exit 1
+  begin_update || exit 1
 
   info "Запуск службы…"
-  NEW_STARTED=1
   start_service_checked || exit 1
+  release_update || exit 1
 
   FINISHED=1     # успех — откат не нужен
   rm -f "$BACKUP_PATH/.complete"
-  if [ -d "$DB_BACKUP_PATH" ]; then
+  if [ "$DB_BACKUP_CREATED" = 1 ]; then
     if [ "${MA_KEEP_DB_BACKUP:-0}" = "1" ]; then
       info "Копия базы до обновления оставлена: $DB_BACKUP_PATH"
     else

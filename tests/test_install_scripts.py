@@ -295,13 +295,30 @@ def main():
     if not args:
         return 0
     cmd = args[0]
+    if cmd == "daemon-reload" and os.environ.get("FAKE_ROLLBACK") == "reload" and read("attempted"):
+        return 1
     if cmd in ("daemon-reload", "enable", "disable", "reset-failed"):
         return 0
     if cmd == "start":
+        # Не зависеть от того, успел ли надзиратель записать счётчик перезапусков.
+        if os.environ.get("FAKE_ROLLBACK"):
+            write("attempted", "1")
         start()
         return 0
     if cmd == "stop":
+        if os.environ.get("FAKE_STOP") == "refuse":
+            return 1
+        if os.environ.get("FAKE_STOP") == "noop":
+            return 0
+        if os.environ.get("FAKE_STOP") == "rollback" and read("stopped") != "1" and read("exit"):
+            return 1
         stop()
+        if read("attempted") and os.environ.get("FAKE_ROLLBACK") == "snapshot":
+            import glob
+            for path in glob.glob(os.path.join(os.environ["MA_INSTALL_DIR"], "backups", "**", ".complete"),
+                                  recursive=True):
+                if os.path.basename(os.path.dirname(path)).startswith(("database", "db_")):
+                    os.remove(path)
         return 0
     if cmd == "restart":
         stop()
@@ -575,8 +592,15 @@ def main(argv=None):
             if self.path == "/health":
                 with open(os.path.join(cfg.data_dir, "health_hits"), "a", encoding="utf-8") as fh:
                     fh.write(__version__ + "\n")
-            body = b'{"status":"ok"}' if self.path == "/health" else b"{}"
-            self.send_response(200 if self.path == "/health" else 404)
+            pending = os.path.isdir(os.path.join(cfg.data_dir, ".mailarchiver-update-pending"))
+            prepare = self.headers.get("X-MailArchiver-Update") == "prepare"
+            body = b'{"status":"prepared"}' if pending and kind != "incompatible" else b'{"status":"ok"}'
+            if self.path != "/health":
+                self.send_response(404)
+            elif pending != prepare or (kind == "postfail" and not pending):
+                self.send_response(503)
+            else:
+                self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -587,7 +611,7 @@ def main(argv=None):
     return 0
 ''',
     "web/__init__.py": "",
-    "web/app.py": "app = object()\n",
+    "web/app.py": "app = object()\nUPDATE_PREPARE_PROTOCOL = 1\n",
 }
 
 CONFIG = '''server:
@@ -1366,9 +1390,11 @@ def test_rollback_says_service_was_down_before_update(sandbox):
     sandbox.behaviour("crash:*")                    # падает любая версия
     sandbox.systemctl("restart", "mailarchiver")
     assert sandbox.wait_crashed(), sandbox.journal()
+    original = sandbox.db_text()
     proc = sandbox.run("update.sh", sandbox.sources(NEW, "src_new"))
     out = proc.stdout + proc.stderr
     assert proc.returncode != 0, _report(proc)
+    assert _saved_database(sandbox) == original
     assert "Служба не работает уже сейчас, до обновления" in out, _report(proc)
     assert "Application startup failed" in out
     assert "служба НЕ поднялась" in out and "До обновления служба тоже не работала" in out, _report(proc)
@@ -1398,6 +1424,194 @@ def test_update_detects_broken_import_before_start(sandbox):
     assert sandbox.db_text().startswith(before) and "opened-by-" + NEW not in sandbox.db_text()
 
 
+def test_update_wait_clock_handles_disk_pauses_final_probe_and_pid(tmp_path):
+    """Никакого реального ожидания, сети и systemd. Воспроизведение запуска на большой базе."""
+    from pathlib import Path
+
+    source = Path(ROOT, "scripts", "common.sh").read_text(encoding="utf-8")
+    simulated = tmp_path / "common.sh"
+    simulated.write_text(source.replace("SECONDS", "TEST_TIME"), encoding="utf-8")
+    script = r'''
+set -eu
+. "$1"
+LOG_PREFIX= BLU= RED= NC= YLW= GRN=
+APP_NAME=demo
+MA_HEALTH_URL=http://test.invalid/health
+svc_prop(){
+    case "$1" in
+        ActiveState) echo active ;; SubState) echo running ;;
+        MainPID) [ "$t" -lt "$switch" ] && echo 123 || echo 999 ;;
+        NRestarts) echo 0 ;;
+    esac
+}
+http_ok(){ [ "$t" -ge "$ready" ]; }
+http_probe(){ [ "$final" = 1 ]; }
+_svc_activity(){ echo "100 $((t >= 181 ? 38800000000 : t*200000000)) 7800000000"; }
+_svc_activity_note(){ :; }
+sleep(){ t=$((t+1)); [ "$t" != 180 ] || t=181; TEST_TIME=$t; }
+systemctl(){ return 0; }
+check(){
+    t=0; TEST_TIME=0; rc=0; ready="$1"; final="$2"; switch="$3"
+    wait_service_up 180 "$4" || rc=$?
+    echo "result=$rc time=$t"
+}
+check 192 0 999 3600
+check 999 0 999 195
+check 999 0 999 60
+check 999 1 999 195
+check 193 0 192 3600
+check 999 0 999 3600
+t=0; TEST_TIME=0; rc=0; ready=61
+rollback_start || rc=$?
+echo "return=$rc time=$t"
+MA_HEALTH_URL=
+cfg_value(){ :; }
+rc=0
+wait_service_up 180 || rc=$?
+echo "unknown=$rc"
+'''
+    proc = subprocess.run(["bash", "-c", script, "test", str(simulated)], capture_output=True, text=True,
+                          timeout=30, env={"PATH": os.environ["PATH"], "LC_ALL": "C"})
+    assert proc.returncode == 0, proc.stderr
+    assert [line for line in proc.stdout.splitlines() if line.startswith(("result=", "return=", "unknown="))] == [
+        "result=0 time=192", "result=2 time=195", "result=2 time=60", "result=0 time=195", "result=1 time=192",
+        "result=2 time=301", "return=0 time=61", "unknown=2"]
+
+
+@needs_root
+@pytest.mark.parametrize("reply", ["refuse", "noop"])
+def test_update_stop_must_be_confirmed(sandbox, reply):
+    sandbox.install_old()
+    src = sandbox.sources(NEW, "src_new")
+    before = sandbox.db_text()
+    proc = sandbox.run("update.sh", src, FAKE_STOP=reply)
+    assert proc.returncode != 0 and ("systemctl stop" in proc.stderr or "Остановка" in proc.stderr), _report(proc)
+    assert sandbox.wait_version() == OLD
+    assert sandbox.db_text() == before
+    assert not os.listdir(os.path.join(sandbox.install_dir, "backups"))
+
+
+@needs_root
+def test_failed_stop_before_rollback_preserves_new_state_and_old_backup(sandbox):
+    sandbox.install_old()
+    sandbox.behaviour("crash:" + NEW)
+    original = sandbox.db_text()
+    proc = sandbox.run("update.sh", sandbox.sources(NEW, "src_new"), FAKE_STOP="rollback")
+    assert proc.returncode != 0 and "Откат остановлен" in proc.stderr, _report(proc)
+    assert "opened-by-" + NEW in sandbox.db_text()
+    assert os.path.isdir(os.path.join(sandbox.data, ".mailarchiver-update-pending"))
+    assert _saved_database(sandbox) == original
+
+
+def _saved_database(sandbox):
+    from pathlib import Path
+
+    backup, = Path(sandbox.install_dir, "backups").glob("db_*/mailarchiver.db")
+    return backup.read_text(encoding="utf-8")
+
+
+@needs_root
+@pytest.mark.parametrize("case", ["postfail", "incompatible", "signal"])
+def test_update_after_release_cannot_replay_external_jobs(sandbox, case):
+    sandbox.install_old()
+    original = sandbox.db_text()
+    if case == "signal":
+        # Завершение скрипта сигналом сразу после удаления маркера, ещё до присвоения FINISHED.
+        _write(os.path.join(sandbox.bin, "rmdir"),
+               '#!/bin/sh\n/bin/rmdir "$@" || exit 1\ncase "$*" in *.mailarchiver-update-pending) '
+               'kill -TERM "$PPID";; esac\n', 0o755)
+    else:
+        sandbox.behaviour(case + ":" + NEW)
+    proc = sandbox.run("update.sh", sandbox.sources(NEW, "src_new"),
+                       MA_START_TIMEOUT="4", MA_START_TIMEOUT_MAX="6")
+    assert proc.returncode != 0 and "Откат не выполняется" in proc.stderr, _report(proc)
+    assert "opened-by-" + NEW in sandbox.db_text()
+    assert _saved_database(sandbox) == original
+    assert os.path.isdir(os.path.join(sandbox.data, ".mailarchiver-update-pending")) == (case == "incompatible")
+
+
+@needs_root
+def test_update_refuses_existing_marker_and_unsafe_paths(sandbox):
+    sandbox.install_old()
+    src = sandbox.sources(NEW, "src_new")
+    original = sandbox.db_text()
+    pending = os.path.join(sandbox.data, ".mailarchiver-update-pending")
+    os.mkdir(pending)
+    sandbox.forget_calls()
+    for script in ("update.sh", "install.sh"):
+        proc = sandbox.run(script, src)
+        assert proc.returncode != 0 and "Не завершено прежнее обновление" in proc.stderr, _report(proc)
+        assert os.path.isdir(pending)
+    os.rmdir(pending)
+    nested = os.path.join(sandbox.app_dir, "archive")
+    os.mkdir(nested, 0o755)
+    subprocess.run(["chown", "%s:%s" % (USER, GROUP), nested], check=True)
+    external = os.path.join(sandbox.base, "alias")
+    os.symlink(nested, external)
+    separate = os.path.join(sandbox.base, "separate")
+    os.mkdir(separate, 0o755)
+    subprocess.run(["chown", "%s:%s" % (USER, GROUP), separate], check=True)
+    for path in (nested, external, separate):
+        for script in ("update.sh", "install.sh"):
+            proc = sandbox.run(script, src, MA_DATA_DIR=path)
+            message = "не совпадает" if path == separate else "пересекается"
+            assert proc.returncode != 0 and message in proc.stderr, _report(proc)
+    assert not sandbox.changed_state(), sandbox.calls()
+    assert sandbox.db_text() == original
+    assert sandbox.wait_version() == OLD
+
+
+@needs_root
+def test_reinstall_restores_database_after_crash(sandbox):
+    sandbox.install_old()
+    sandbox.behaviour("crash:" + NEW)
+    proc = sandbox.run("install.sh", sandbox.sources(NEW, "src_new"))
+    assert proc.returncode != 0 and "Прежняя установка возвращена, служба работает" in proc.stdout, _report(proc)
+    assert "opened-by-" + NEW not in sandbox.db_text()
+    assert not os.path.exists(os.path.join(sandbox.data, ".mailarchiver-update-pending"))
+    assert sandbox.wait_version() == OLD
+
+
+@needs_root
+@pytest.mark.parametrize("script", ["update.sh", "install.sh"])
+@pytest.mark.parametrize("failure", ["skip", "snapshot", "reload", "unit", "venv"])
+def test_incomplete_rollback_never_starts_mixed_versions(sandbox, script, failure):
+    from pathlib import Path
+
+    sandbox.install_old()
+    sandbox.behaviour("crash:" + NEW)
+    sandbox.forget_calls()
+    original = sandbox.db_text()
+    if failure in ("unit", "venv"):
+        # Имитируем отказ копирования из резервной копии, когда служба уже остановлена.
+        target = sandbox.unit if failure == "unit" else sandbox.venv
+        _write(os.path.join(sandbox.bin, "cp"),
+               '#!/bin/sh\nfor target do :; done\n'
+               'case "$*" in */backups/*) [ "$target" != "%s" ] || exit 1;; esac\nexec /bin/cp "$@"\n'
+               % target, 0o755)
+    proc = sandbox.run(script, sandbox.sources(NEW, "src_new"), FAKE_ROLLBACK=failure,
+                       MA_SKIP_DB_BACKUP="1" if failure == "skip" else "0")
+    assert proc.returncode != 0 and "Служба оставлена остановленной" in proc.stderr, _report(proc)
+    assert sandbox.calls().count("start mailarchiver") == 1
+    assert not sandbox.active()
+    assert "opened-by-" + NEW in sandbox.db_text()
+    assert os.path.isdir(os.path.join(sandbox.data, ".mailarchiver-update-pending"))
+    if failure != "skip":
+        saved, = Path(sandbox.install_dir, "backups").rglob("mailarchiver.db")
+        assert saved.read_text(encoding="utf-8") == original
+
+
+@needs_root
+def test_update_rollback_keeps_requested_backup(sandbox):
+    sandbox.install_old()
+    original = sandbox.db_text()
+    sandbox.behaviour("crash:" + NEW)
+    proc = sandbox.run("update.sh", sandbox.sources(NEW, "src_new"), MA_KEEP_DB_BACKUP="1")
+    assert proc.returncode != 0 and "Сохранена копия базы" in proc.stdout, _report(proc)
+    assert _saved_database(sandbox) == original
+    assert sandbox.wait_version() == OLD
+
+
 @needs_root
 def test_update_waits_for_slow_start(sandbox):
     """Долгий первый запуск (миграция базы) — не повод для отката."""
@@ -1414,12 +1628,13 @@ def test_update_gives_up_on_hung_start(sandbox):
     sandbox.behaviour("hang:" + NEW)
     # срок больше, чем запасной способ «прожила 10 секунд»: так проверяется именно опрос /health
     began = time.time()
-    proc = sandbox.run("update.sh", sandbox.sources(NEW, "src_new"), MA_START_TIMEOUT="13")
+    proc = sandbox.run("update.sh", sandbox.sources(NEW, "src_new"), MA_START_TIMEOUT="13",
+                       MA_START_IDLE_TIMEOUT="20")
     out = proc.stdout + proc.stderr
     assert proc.returncode != 0, _report(proc)
-    assert "http://127.0.0.1:%d/health" % sandbox.port in out and "MA_START_TIMEOUT" in out, _report(proc)
-    # процесс спит: срок не продлевается
-    assert "уже ничего не делала" in out and "служба занята" not in out, _report(proc)
+    assert "http://127.0.0.1:%d/health" % sandbox.port in out, _report(proc)
+    # Несколько последовательных замеров без прогресса, но не один.
+    assert "не менялись несколько замеров" in out and "MA_START_IDLE_TIMEOUT" in out, _report(proc)
     assert "Откат" in out
     assert sandbox.wait_version() == OLD
     assert time.time() - began < 90, _report(proc)
@@ -1675,7 +1890,7 @@ def test_check_mode_warnings_do_not_fail(sandbox):
 
 @needs_root
 def test_check_mode_free_space(sandbox):
-    """Нет места для копии установки — отказ; не хватает только на копию базы — предупреждение."""
+    """Нет места для копии установки, базы или её возврата — отказ до остановки."""
     sandbox.install_old()
     with open(sandbox.db, "ab") as fh:                       # база на 60 МБ
         for _ in range(60):
@@ -1688,9 +1903,12 @@ def test_check_mode_free_space(sandbox):
 
     # на копию установки (и запас 50 МБ) хватает, на копию базы после неё — уже нет
     proc = sandbox.run("update.sh", src, args=("--check",), FAKE_DF_FREE_KB=str(need + 51200 + 2048))
-    assert proc.returncode == 0, _report(proc)
-    assert "Для копии базы (60 МБ) места не хватит" in proc.stdout and "без копии базы" in proc.stdout, _report(proc)
-    assert "Места для копии текущей установки хватает" in proc.stdout and not _marks(proc, "✗"), _report(proc)
+    assert proc.returncode != 0, _report(proc)
+    assert "Для копии базы (60 МБ) места не хватит" in proc.stderr, _report(proc)
+    assert "Места для копии текущей установки хватает" in proc.stdout, _report(proc)
+    _untouched(sandbox, before, proc, src)
+    proc = sandbox.run("update.sh", src, args=("--force",), FAKE_DF_FREE_KB=str(need + 102400))
+    assert proc.returncode != 0 and "для миграции и" in proc.stderr, _report(proc)
     _untouched(sandbox, before, proc, src)
 
     proc = sandbox.run("update.sh", src, args=("--check",), FAKE_DF_FREE_KB=str(need + 51200 - 1024))
@@ -1824,7 +2042,7 @@ def test_rollback_removes_only_its_own_dropin(sandbox):
     calls = sandbox.calls()
     assert calls.count("daemon-reload") == 2, calls
     last = len(calls) - 1 - calls[::-1].index("daemon-reload")
-    assert "restart mailarchiver" in calls[last:], calls
+    assert "start mailarchiver" in calls[last:], calls
     assert sandbox.wait_version() == OLD
 
     # дополнение уже было (его правил администратор) — остаётся как есть и при MA_RELAX_SANDBOX=1
@@ -2398,6 +2616,35 @@ def test_relative_data_dir_in_config_is_read_the_way_the_service_reads_it(sandbo
         assert "ReadWritePaths=%s\n" % inside in fh.read()
     with open(os.path.join(inside, "mailarchiver.db"), encoding="utf-8") as fh:
         assert "opened-by-" + NEW in fh.read()
+
+
+@needs_root
+@pytest.mark.parametrize("script", ["install.sh", "update.sh"])
+def test_backup_and_rollback_preserve_embedded_mail(sandbox, script):
+    from pathlib import Path
+
+    sandbox.install_old()
+    sandbox.stop()
+    inside = Path(sandbox.app_dir, "data")
+    sandbox.behaviour("crash:" + NEW)
+    os.rename(sandbox.data, inside)
+    previous_inode = inside.stat().st_ino
+    config = Path(sandbox.config_dir, "config.yaml")
+    config.write_text(config.read_text(encoding="utf-8").replace(sandbox.data, str(inside)), encoding="utf-8")
+    _set_unit_paths(sandbox, str(inside))
+    mail = inside / "example.eml"
+    mail.write_bytes(b"Subject: original\r\n")
+    sandbox.systemctl("start", "mailarchiver")
+    assert sandbox.wait_version() == OLD
+    src = sandbox.sources(NEW, "src_new")
+    _write(os.path.join(src, "data", "example.eml"), "must not replace real mail")
+    proc = sandbox.run(script, src, MA_DATA_DIR=str(inside))
+    assert proc.returncode != 0 and "База данных возвращена" in proc.stdout, _report(proc)
+    assert mail.read_bytes() == b"Subject: original\r\n"
+    assert inside.stat().st_ino == previous_inode
+    assert not list(Path(sandbox.install_dir, "backups").rglob("example.eml"))
+    assert not (inside / ".mailarchiver-update-pending").exists()
+    assert sandbox.wait_version() == OLD
 
 
 @needs_root

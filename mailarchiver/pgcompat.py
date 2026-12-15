@@ -642,6 +642,9 @@ class Engine:
                 if ver < MIN_SERVER_VERSION:
                     raise sqlite3.OperationalError(
                         f"нужен PostgreSQL 16 или новее, а сервер — {ver // 10000}.{ver % 10000 // 100}")
+                # Это отдельное соединение до создания пула, без параметров _kwargs.
+                if self.lock_timeout_ms:
+                    conn.execute(f"SET lock_timeout = {self.lock_timeout_ms}")
                 conn.execute("SELECT pg_advisory_lock(%s)", (WRITE_LOCK_KEY + 1,))
                 try:
                     _ensure_helpers(conn, _SETUP_SQL)

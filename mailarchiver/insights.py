@@ -30,7 +30,9 @@ FILTERS = {"backlog", "unassigned", "repeat", "answered_open", "escalated", "ove
            "day1", "day3", "day7", "flag", "fcr", "forwarded", "reopened"}
 DAY = 86400
 BATCH = 150
-RULES_VERSION = 3
+RULES_VERSION = 4
+_SEED_SIZE = 5000
+_SEED = "insights_seed_after"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS insight_pending (link INTEGER PRIMARY KEY);
@@ -77,6 +79,32 @@ CREATE TABLE IF NOT EXISTS insight_briefs (
 """
 
 
+def _protect_copy(conn):
+    """При удалении первой копии сохранить решения на другой копии того же входящего."""
+    # Дополнительные копии намеренно не входят в insight_members. Пока старое
+    # письмо и его заголовки не удалены каскадом, переносим внешние ключи.
+    # Нельзя привязать действия к другому клиенту с тем же Message-ID.
+    replacement = (
+        "SELECT d.id FROM reply_msgs r JOIN reply_msgs d ON d.mid=r.mid AND d.peer=r.peer "
+        "JOIN messages m ON m.id=d.id WHERE r.id=old.id AND d.id<>old.id AND r.dir=1 AND d.dir=1 "
+        "AND d.kind=0 AND d.ts>0 AND NOT EXISTS (SELECT 1 FROM reply_retry x WHERE x.message_id=d.id) "
+        "AND NOT EXISTS (SELECT 1 FROM insight_cards c WHERE c.id=d.id) "
+        "ORDER BY d.ts,(d.addressed=1) DESC,d.id LIMIT 1")
+    move = f"UPDATE insight_cards SET id=({replacement}),active=0,revision=revision+1 WHERE id=old.id"
+    if getattr(conn, "dialect", "") == "postgresql":
+        # PostgreSQL проверяет внешние ключи после каждого оператора функции.
+        body = (f"WITH moved AS ({move} RETURNING id), "
+                "members AS (UPDATE insight_members SET card_id=(SELECT id FROM moved) WHERE card_id=old.id) "
+                "UPDATE insight_events SET card_id=(SELECT id FROM moved) WHERE card_id=old.id;")
+    else:
+        # В SQLite одна операция DELETE включает все действия её триггеров.
+        body = (f"UPDATE insight_members SET card_id=({replacement}) WHERE card_id=old.id; "
+                f"UPDATE insight_events SET card_id=({replacement}) WHERE card_id=old.id; {move};")
+    conn.execute("CREATE TRIGGER IF NOT EXISTS insight_keep_copy BEFORE DELETE ON messages "
+                 "WHEN EXISTS (SELECT 1 FROM insight_cards WHERE id=old.id) "
+                 f"AND EXISTS ({replacement}) BEGIN {body} END")
+
+
 def ensure_schema(conn):
     conn.executescript(_SCHEMA)
     insight_staff.ensure_schema(conn)
@@ -88,8 +116,7 @@ def ensure_schema(conn):
             conn.execute(f"ALTER TABLE insight_cards ADD COLUMN {name} {decl}")
     if "initial_sla" not in fields:
         conn.execute("UPDATE insight_cards SET initial_sla=sla_seconds, first_cycle_out=outgoing")
-        conn.execute("INSERT INTO insight_pending(link) SELECT DISTINCT mid FROM reply_msgs WHERE 1=1 "
-                     "ON CONFLICT(link) DO NOTHING")
+    _protect_copy(conn)
     for action, ref in (("INSERT", "new"), ("DELETE", "old")):
         conn.execute(f"CREATE TRIGGER IF NOT EXISTS insight_reply_{action.lower()} AFTER {action} ON reply_msgs "
                      f"BEGIN INSERT OR IGNORE INTO insight_pending(link) VALUES({ref}.mid); "
@@ -99,10 +126,13 @@ def ensure_schema(conn):
                  "peer,flag_ans ON reply_msgs BEGIN INSERT OR IGNORE INTO insight_pending(link) VALUES(old.mid); "
                  "INSERT OR IGNORE INTO insight_pending(link) VALUES(COALESCE(old.root,old.mid)); "
                  "INSERT OR IGNORE INTO insight_pending(link) VALUES(new.mid); END")
-    if not conn.execute("SELECT 1 FROM meta WHERE key='insights_seeded'").fetchone():
-        conn.execute("INSERT INTO insight_pending(link) SELECT DISTINCT mid FROM reply_msgs WHERE 1=1 "
+    if "initial_sla" not in fields or not conn.execute("SELECT 1 FROM meta WHERE key='insights_seeded_v2'").fetchone():
+        # До готовности HTTP не копируем миллионы идентификаторов. Первая ссылка
+        # нужна, чтобы отчёты сразу показывали незавершённую индексацию.
+        conn.execute("DELETE FROM meta WHERE key='insights_scope'")
+        conn.execute("INSERT INTO insight_pending(link) SELECT mid FROM reply_msgs WHERE 1=1 ORDER BY id LIMIT 1 "
                      "ON CONFLICT(link) DO NOTHING")
-        conn.execute("INSERT INTO meta(key,value) VALUES('insights_seeded','1') ON CONFLICT(key) DO NOTHING")
+        conn.execute("INSERT INTO meta(key,value) VALUES('insights_seeded_v2','1') ON CONFLICT(key) DO NOTHING")
 
 
 def _calendar(svc, opts):
@@ -212,14 +242,25 @@ def _timeline(group, events, initial_sla):
 
     def manual(e):
         change = _edits(e)
-        if change.get("state") in CLOSED:
+        target = change.get("state")
+        if target and target != "resolved":
+            # Ветка могла открыться до того, как её связали с уже закрытой.
+            data["closed_at"] = None
+        if target in CLOSED:
             close_interval(e["at_ts"])
-            if change["state"] == "resolved" and data["first_closed"] is None:
+            if target == "resolved" and data["first_closed"] is None:
                 data["first_closed"] = e["at_ts"]
-        restoring = data["state"] == "excluded" and change.get("state") in ("new", "working", "forwarded")
-        if (change.get("state") == "reopened" or restoring) and data["waiting_since"] is None:
+        elif target and data["state"] == "resolved":
+            # Входящее, попавшее в индекс с опозданием, могло уже открыть
+            # вопрос до ручного возврата. Учитываем фактический переход один раз.
+            data["reopens"] += 1
+        restoring = target in ("new", "working", "forwarded") and data["state"] in CLOSED
+        if (target == "reopened" or restoring) and data["waiting_since"] is None:
             data.update(waiting_since=e["at_ts"], due_at=None, escalated=None)
-        for k in ("owner", "priority", "sla_seconds", "state", "reopens", "transfers", "closed_at",
+        # Счётчики отдельных карточек нельзя переносить как абсолютные значения.
+        if "transfers" in change:
+            data["transfers"] += 1
+        for k in ("owner", "priority", "sla_seconds", "state", "closed_at",
                   "due_at", "escalated"):
             if k in change:
                 data[k] = change[k]
@@ -264,26 +305,42 @@ def _events(conn, cid):
 
 def _sync_group(conn, group, old, departments, opts, calendar, now):
     first = group[0]
-    if old is None:
-        card_id = first["id"]
-        initial = int(opts["sla_hours"] * 3600)
+    card_id = first["id"]
+    # Письма из разных ящиков могут прийти в индекс в обратном порядке.
+    # Начальная тема, ящик и отдел должны относиться к одному и тому же письму.
+    current = old.get(card_id)
+    donors = [old[r["id"]] for r in group[1:] if r["id"] in old]
+    previous = current or (donors[0] if donors else None)
+    initial = ((previous["initial_sla"] or previous["sla_seconds"]) if previous
+               else int(opts["sla_hours"] * 3600))
+    origin = {}
+    if (not current or not current["active"] or current["account_id"] != first["account_id"]
+            or current["opened"] != first["ts"]):
         opening = departments.at(first["account_id"], first["ts"])
-        values = dict(id=card_id, account_id=first["account_id"], department=opening[0] if opening else "Без отдела",
-                      estimated_department=int(departments.predates_history(first["account_id"], first["ts"])),
-                      updated=now, initial_sla=initial, business=int(opts["sla_business"]), calendar=calendar,
-                      **_timeline(group, (), initial))
+        origin = dict(account_id=first["account_id"], department=opening[0] if opening else "Без отдела",
+                      estimated_department=int(departments.predates_history(first["account_id"], first["ts"])))
+    if not current:
+        values = dict(id=card_id, **origin, updated=now, initial_sla=initial,
+                      business=previous["business"] if previous else int(opts["sla_business"]),
+                      calendar=previous["calendar"] if previous else calendar, **_timeline(group, (), initial))
         conn.execute(f"INSERT INTO insight_cards({','.join(values)}) VALUES({','.join('?' * len(values))})",
                      tuple(values.values()))
-        _activity(conn, card_id, now, "system", "created")
-    else:
-        card_id = old["id"]
-        events = _events(conn, card_id) if old["revision"] > 1 else ()
-        data = _timeline(group, events, old["initial_sla"] or old["sla_seconds"])
-        changed = {k: v for k, v in data.items() if old[k] != v}
-        if data["reopens"] > old["reopens"]:
+        if not donors:
+            _activity(conn, card_id, now, "system", "created")
+    if donors:
+        # Одно запоздавшее письмо может объединить прежде независимые ветки.
+        # Сохраняем id событий и повторяем их вместе с письмами по времени.
+        for donor in donors:
+            conn.execute("UPDATE insight_events SET card_id=? WHERE card_id=?", (card_id, donor["id"]))
+            conn.execute("DELETE FROM insight_cards WHERE id=?", (donor["id"],))
+    if previous:
+        events = _events(conn, card_id) if donors or previous["revision"] > 1 else ()
+        data = {**origin, **_timeline(group, events, initial)}
+        changed = {k: v for k, v in data.items() if not current or current[k] != v}
+        if data["reopens"] > previous["reopens"]:
             _activity(conn, card_id, now, "system", "reopened")
-        if changed or not old["active"]:
-            changed.update(active=1, updated=now, revision=old["revision"] + 1)
+        if changed or donors or not current["active"]:
+            changed.update(active=1, updated=now, revision=previous["revision"] + 1)
             conn.execute(f"UPDATE insight_cards SET {','.join(k + '=?' for k in changed)} WHERE id=?",
                          (*changed.values(), card_id))
     conn.executemany("INSERT INTO insight_members(message_id,card_id) VALUES(?,?)",
@@ -314,8 +371,7 @@ def _batch(svc, now, opts, ctx, departments, calendar):
         groups = _conversations(rows.values(), ctx.org_domains, rp.compile_excludes(opts["exclude"]), now)
         used = set()
         for group in groups:
-            previous = next((old[r["id"]] for r in group if r["id"] in old), None)
-            cid = _sync_group(conn, group, previous, departments, opts, calendar, now)
+            cid = _sync_group(conn, group, old, departments, opts, calendar, now)
             used.add(cid)
         for cid in set(old) - used:
             conn.execute("UPDATE insight_cards SET active=0 WHERE id=?", (cid,))
@@ -403,6 +459,33 @@ def _monitor(svc, now, pending):
     return count
 
 
+def _seed_batch(db, scope):
+    """Поставить старые заголовки в очередь порциями. Курсор фиксируется вместе с порцией."""
+    with db.transaction() as conn:
+        row = conn.execute("SELECT value FROM meta WHERE key=? AND EXISTS "
+                           "(SELECT 1 FROM meta WHERE key='insights_scope' AND value=?)",
+                           (_SEED, scope)).fetchone()
+        if not row:
+            return False
+        after = int(row[0])
+        end, size = conn.execute(
+            "SELECT MAX(id),COUNT(*) FROM (SELECT id FROM reply_msgs WHERE id>? ORDER BY id LIMIT ?) batch",
+            (after, _SEED_SIZE)).fetchone()
+        if size:
+            conn.execute("INSERT INTO insight_pending(link) SELECT mid FROM reply_msgs WHERE id>? AND id<=? "
+                         "ON CONFLICT(link) DO NOTHING", (after, end))
+        if size < _SEED_SIZE:
+            conn.execute("DELETE FROM meta WHERE key=?", (_SEED,))
+            return False
+        conn.execute("UPDATE meta SET value=? WHERE key=?", (str(end), _SEED))
+        return True
+
+
+def _pending_count(db):
+    # Пустая очередь между порциями ещё не означает готовность индекса.
+    return db.scalar("SELECT COUNT(*) FROM insight_pending") or int(db.get_meta(_SEED) is not None)
+
+
 def refresh(svc, *, now=None, max_seconds=12):
     """Инкрементальная сверка с индексом ответов. Вызывается планировщиком и администратором."""
     now = int(time.time() if now is None else now)
@@ -413,9 +496,12 @@ def refresh(svc, *, now=None, max_seconds=12):
     scope = json.dumps([RULES_VERSION, sorted(ctx.org_domains), sorted(opts["exclude"])])
     if svc.db.get_meta("insights_scope") != scope:
         with svc.db.transaction() as conn:
-            conn.execute("INSERT INTO insight_pending(link) SELECT DISTINCT mid FROM reply_msgs WHERE 1=1 "
-                         "ON CONFLICT(link) DO NOTHING")
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,'0')", (_SEED,))
             conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('insights_scope',?)", (scope,))
+    if svc.db.get_meta(_SEED) is not None:
+        while _seed_batch(svc.db, scope):
+            if time.monotonic() - start >= max_seconds:
+                return {"processed": 0, "pending": _pending_count(svc.db), "escalated": 0, "as_of": now}
     with svc.db.transaction() as conn:
         insight_staff.record(conn)
     departments = insight_staff.Directory(svc.db)
@@ -430,7 +516,7 @@ def refresh(svc, *, now=None, max_seconds=12):
         count += added
         if not added or time.monotonic() - start >= max_seconds:
             break
-    pending = svc.db.scalar("SELECT COUNT(*) FROM insight_pending")
+    pending = _pending_count(svc.db)
     escalations = _monitor(svc, now, pending)
     return {"processed": count, "pending": pending, "escalated": escalations, "as_of": now}
 
@@ -574,7 +660,7 @@ def _rows(svc, *, since=None, until=None, account_id=None, department="", owner=
 
 def _complete(db, coverage, pending, now):
     # Ответ мог прийти позднее периода открытия обращения или из другого ящика.
-    return not (coverage["pending"] or pending or rp.pending_count(db) or db.scalar(
+    return not (coverage["pending"] or pending or db.get_meta(_SEED) is not None or rp.pending_count(db) or db.scalar(
         "SELECT 1 FROM insight_future WHERE ready_at<=? LIMIT 1", (now,)))
 
 
@@ -597,7 +683,7 @@ def board(svc, *, offset=0, limit=100, **filters):
         not c["backlog"], not bool(c["escalated"]), not c["overdue"], not c["soon"], rank[c["priority"]],
         c["remaining_s"] if c["remaining_s"] is not None else math.inf, c["opened"], c["id"]))
     brief = svc.db.query_one("SELECT * FROM insight_briefs ORDER BY day_key DESC LIMIT 1")
-    pending = svc.db.scalar("SELECT COUNT(*) FROM insight_pending")
+    pending = _pending_count(svc.db)
     coverage = rp.period_coverage(svc.db, [filters["account_id"]] if filters.get("account_id") else None,
                                   filters.get("since"), filters.get("until") or now + 1)
     return {"items": rows[offset:], "counts": dict(counts), "total": counts["all"],

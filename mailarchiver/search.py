@@ -29,6 +29,7 @@ import html as html_mod
 import re
 import time
 import unicodedata
+from email.errors import UndecodableBytesDefect
 from email.utils import getaddresses
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -45,6 +46,10 @@ _META_GEN = "search_gen"
 _REFRESH = "search_refresh_from"
 _REFRESH_END = "search_refresh_end"
 _CUT_BODY, _CUT_ATTACH, _CUT_ADDRESS, _CUT_SUBJECT = 1, 2, 4, 8
+# В старых строках известны только младшие четыре бита. Отметка формата
+# позволяет не переписывать весь search_state в транзакции запуска службы.
+_CHECKED_SQLITE, _CHECKED_PG = 16, 32
+_COVERAGE_VERSION = "search_coverage_version"
 _META_BODIES = "search_body_policy"
 # Значение stage у письма: -2 ещё не читали, -1 ошибка (повтор в следующем проходе),
 # 0 заголовки, 1 текст письма, 2 также вложения, 3 вложения с OCR.
@@ -88,12 +93,42 @@ def is_pg(conn_or_db) -> bool:
 #: Поля индекса и их веса в tsvector PostgreSQL.
 _FIELDS = ("subject", "addrs", "attach", "body")
 _WEIGHTS = {"subject": "A", "addrs": "B", "attach": "C", "body": "D"}
+_CUT_WEIGHT = {"A": _CUT_SUBJECT, "B": _CUT_ADDRESS, "C": _CUT_ATTACH, "D": _CUT_BODY}
 #: Наибольшая позиция слова в tsvector PostgreSQL.
 _PG_MAX_POS = 16383
 
 
+_SEED_BATCH = 50_000
+
+
+def _seed_state(conn, incremental: bool) -> None:
+    """Заполнить состояния старого архива, сохранив уже проиндексированные строки."""
+    if not incremental:
+        conn.execute("INSERT INTO search_state(message_id) SELECT id FROM messages WHERE 1=1 "
+                     "ON CONFLICT(message_id) DO NOTHING")
+        return
+    # SQLite. До первого commit уже создан триггер новых писем. Граница и
+    # вставка фиксируются одновременно, после обрыва продолжаем со следующего id.
+    row = conn.execute("SELECT value FROM meta WHERE key='search_seed_after'").fetchone()
+    after = int(row[0]) if row else None
+    while True:
+        clause, args = ("id > ?", (after,)) if after is not None else ("1=1", ())
+        end = conn.execute(f"SELECT MAX(id) FROM (SELECT id FROM messages WHERE {clause} "
+                           "ORDER BY id LIMIT ?)", (*args, _SEED_BATCH)).fetchone()[0]
+        if end is None:
+            break
+        conn.execute(f"INSERT INTO search_state(message_id) SELECT id FROM messages WHERE {clause} AND id <= ? "
+                     "ON CONFLICT(message_id) DO NOTHING", (*args, end))
+        conn.execute("INSERT INTO meta(key,value) VALUES('search_seed_after',?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(end),))
+        conn.commit()
+        after = end
+    conn.execute("DELETE FROM meta WHERE key='search_seed_after'")
+
+
 def ensure_schema(conn, *, partition_terms=False) -> bool:
     """Создать таблицу FTS5 и триггер удаления. False — FTS5 в этой сборке SQLite нет."""
+    incremental = not is_pg(conn) and not conn.in_transaction
     # Состояние относится к конкретному письму. Порядок фиксации транзакций в
     # PostgreSQL может отличаться от порядка id, а чтение файла может не удаться.
     conn.execute("CREATE TABLE IF NOT EXISTS semantic_vectors (message_id INTEGER PRIMARY KEY "
@@ -118,7 +153,13 @@ def ensure_schema(conn, *, partition_terms=False) -> bool:
     if "incomplete" not in {r[1] for r in conn.execute("PRAGMA table_info(search_state)").fetchall()}:
         # Старый индекс не различал усечение и полное чтение. Сохраняем его для поиска.
         conn.execute("ALTER TABLE search_state ADD COLUMN incomplete INTEGER NOT NULL DEFAULT 15")
+    coverage = str(_CHECKED_PG if is_pg(conn) else _CHECKED_SQLITE)
+    old = conn.execute("SELECT value FROM meta WHERE key=?", (_COVERAGE_VERSION,)).fetchone()
+    if not old or old[0] != coverage:
+        # В том числе при переносе SQLite → PostgreSQL, где позиции слов ограничены.
         _refresh(conn)
+        conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                     (_COVERAGE_VERSION, coverage))
     conn.execute("CREATE INDEX IF NOT EXISTS idx_search_pending ON search_state(message_id) WHERE stage < 0")
     # Только письма с таймаутом. По-прежнему можно искать по уже прочитанным частям письма.
     conn.execute("CREATE TABLE IF NOT EXISTS search_ocr_retry (message_id INTEGER PRIMARY KEY "
@@ -127,8 +168,7 @@ def ensure_schema(conn, *, partition_terms=False) -> bool:
                  "INSERT INTO search_state(message_id) VALUES (new.id); END")
     if not conn.execute("SELECT 1 FROM meta WHERE key='search_state_version'").fetchone():
         # Прежняя верхняя отметка не отличала прочитанные письма от ошибок.
-        conn.execute("INSERT INTO search_state(message_id) SELECT id FROM messages WHERE 1=1 "
-                     "ON CONFLICT(message_id) DO NOTHING")
+        _seed_state(conn, incremental)
         conn.execute("INSERT INTO meta(key,value) VALUES('search_state_version','1') ON CONFLICT(key) DO NOTHING")
     conn.execute("INSERT INTO meta(key,value) VALUES('search_gen','0') ON CONFLICT(key) DO NOTHING")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_search_date ON messages(internaldate, id)")
@@ -210,21 +250,34 @@ def extract(open_fn, *, with_body: bool, body_cap_chars: int) -> Dict[str, str]:
         res = mimestream.summarize(fh, _is_attachment, TEXT_CAP_BYTES if with_body else 0)
     top = res["headers"]
 
+    incomplete = 0
     def hdr(name):
+        nonlocal incomplete
         try:
-            value = top[name] if top is not None else None
+            values = top.get_all(name, ()) if top is not None else ()
+            value = values[0] if values else None
+            # email помечает и корректный UTF-8 без MIME-кодирования. Если
+            # символы действительно потеряны, при декодировании появится U+FFFD.
+            if (len(values) > 1 or "\ufffd" in str(value)
+                    or any(not isinstance(err, UndecodableBytesDefect) for err in getattr(value, "defects", ()))):
+                incomplete |= _CUT_SUBJECT if name == "Subject" else _CUT_ADDRESS
             return str(value) if value is not None else ""
         except Exception:  # noqa: BLE001
+            incomplete |= _CUT_SUBJECT if name == "Subject" else _CUT_ADDRESS
             return ""
+    sender, to, cc, reply = (hdr(name) for name in ("From", "To", "Cc", "Reply-To"))
     fields = {"subject": decode_mime_header(hdr("Subject")),
-              "addrs": _addresses(hdr("From"), hdr("To"), hdr("Cc"), hdr("Reply-To")),
-              "sender": _addresses(hdr("From")),
-              "recipients": _addresses(hdr("To"), hdr("Cc")),
+              "addrs": _addresses(sender, to, cc, reply),
+              "sender": _addresses(sender),
+              "recipients": _addresses(to, cc),
               "attach": " ".join(decode_mime_header(a.get("filename") or "") for a in res["attachments"])[:2000],
               "body": ""}
-    incomplete = 0
-    if top is None or bool(getattr(top, "defects", ())):
+    if top is None or bool(getattr(top, "defects", ())) or res.get("headers_incomplete"):
         incomplete |= _CUT_SUBJECT | _CUT_ADDRESS | _CUT_BODY | _CUT_ATTACH
+    if res.get("parts_incomplete"):
+        incomplete |= _CUT_BODY | _CUT_ATTACH
+    if (sender and not fields["sender"]) or ((to or cc) and not fields["recipients"]):
+        incomplete |= _CUT_ADDRESS
     if any(len(fields[k]) >= ADDRS_CAP for k in ("addrs", "sender", "recipients")):
         incomplete |= _CUT_ADDRESS
     if res["parts_truncated"] or res["attachments_total"] > len(res["attachments"]) or len(fields["attach"]) >= 2000:
@@ -298,8 +351,10 @@ def incomplete_ids(svc, ids: Iterable[int], query: str) -> set:
                 if need_attach and attachment_stage == _OCR else "")
     rows = db.query(f"SELECT m.id FROM messages m JOIN search_state s ON s.message_id=m.id "
                     f"JOIN {FTS_TABLE} f ON f.rowid=m.id WHERE m.id IN ({marks}) AND s.stage>=? "
-                    "AND (m.has_attach=0 OR s.stage>=?) AND (s.incomplete & ?)=0" + complete,
-                    (*wanted, stage, attachment_stage if need_attach else stage, mask))
+                    "AND (m.has_attach=0 OR s.stage>=?) AND (s.incomplete & ?)=0 "
+                    "AND (s.incomplete & ?)<>0" + complete,
+                    (*wanted, stage, attachment_stage if need_attach else stage, mask,
+                     _CHECKED_PG if is_pg(db) else _CHECKED_SQLITE))
     return wanted.difference(int(r[0]) for r in rows)
 
 
@@ -390,7 +445,8 @@ def reset_index(db, *, attachments_only=False) -> None:
         conn.execute("INSERT INTO meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET "
                      "value=CAST(COALESCE(value, '0') AS INTEGER) + 1", (_META_GEN,))
         conn.execute("DELETE FROM semantic_vectors")
-        conn.execute("DELETE FROM meta WHERE key IN (?,?)", (_REFRESH, _REFRESH_END))
+        if not attachments_only:
+            conn.execute("DELETE FROM meta WHERE key IN (?,?)", (_REFRESH, _REFRESH_END))
         conn.execute("DELETE FROM search_ocr_retry")
         if attachments_only:
             affected = "SELECT id FROM messages WHERE has_attach=1"
@@ -562,30 +618,56 @@ def _row_has(row, key: str):
 def tsvector_text(fields: Dict[str, str]) -> str:
     """tsvector PostgreSQL для полей письма: слова с позициями и весом поля (слова выделяет Python, а не
     сервер — так и запрос, и индекс делят текст одинаково)."""
+    return _vector(fields)[0]
+
+
+def _vector(fields: Dict[str, str]) -> Tuple[str, int]:
+    """Не позволяем повторам в тексте вытеснить тему или адрес из tsvector."""
     lexemes: Dict[str, List[str]] = {}
-    pos = 0
+    pos = cut = 0
     for name in _FIELDS:
         weight = _WEIGHTS[name]
         for word in _terms(fields.get(name) or ""):
-            pos = min(pos + 1, _PG_MAX_POS)
-            lexemes.setdefault(_fold(word)[:500], []).append(f"{pos}{weight}")
-        pos = min(pos + 1, _PG_MAX_POS)              # фраза не переходит из поля в поле
-    return " ".join("'" + w + "':" + ",".join(dict.fromkeys(p[-256:])) for w, p in lexemes.items())
+            pos += 1
+            key = _fold(word)
+            if pos > _PG_MAX_POS or len(key) > 500:
+                cut |= _CUT_WEIGHT[weight]
+            positions = lexemes.setdefault(key[:500], [])
+            if len(positions) == 256:
+                if positions[-1][-1] == weight:
+                    cut |= _CUT_WEIGHT[weight]
+                    continue
+                # Первое вхождение в новом поле. Убираем одно из повторных
+                # вхождений в предыдущих полях, сохраняя хотя бы одно в каждом.
+                for i in range(255, 0, -1):
+                    if positions[i][-1] == positions[i-1][-1]:
+                        cut |= _CUT_WEIGHT[positions.pop(i)[-1]]
+                        break
+            positions.append(f"{min(pos, _PG_MAX_POS)}{weight}")
+        pos += 1              # фраза не переходит из поля в поле
+    return " ".join("'" + w + "':" + ",".join(dict.fromkeys(p)) for w, p in lexemes.items()), cut
 
 
-def _write_rows(conn, batch: List[Tuple]) -> None:
+def _write_rows(conn, batch: List[Tuple]) -> Dict[int, int]:
     """Записать порцию индекса (id, тема, адреса, вложения, текст)."""
     if not batch:
-        return
+        return {}
     if is_pg(conn):
+        rows, omitted = [], {}
+        for b in batch:
+            vector, cut = _vector(dict(zip(_FIELDS, b[1:])))
+            rows.append(tuple(b) + (vector,))
+            if cut:
+                omitted[b[0]] = cut
         conn.executemany(f"INSERT INTO {FTS_TABLE}(rowid, subject, addrs, attach, body, tsv) "
                          f"VALUES(?,?,?,?,?, CAST(? AS tsvector)) ON CONFLICT (rowid) DO UPDATE SET "
                          f"subject=excluded.subject, addrs=excluded.addrs, attach=excluded.attach, "
                          f"body=excluded.body, tsv=excluded.tsv",
-                         [tuple(b) + (tsvector_text(dict(zip(_FIELDS, b[1:]))),) for b in batch])
-        return
+                         rows)
+        return omitted
     conn.executemany(f"INSERT OR REPLACE INTO {FTS_TABLE}(rowid, subject, addrs, attach, body) "
                      f"VALUES(?,?,?,?,?)", batch)
+    return {}
 
 
 def _stage(svc, with_body: bool, attach_cap: int) -> int:
@@ -657,8 +739,11 @@ def _store_batch(conn, batch, stage: int, gen: str, *, refresh: bool = False) ->
                 changed.discard(old[0])
     if changed:
         conn.execute(f"DELETE FROM semantic_vectors WHERE message_id IN ({','.join('?' * len(changed))})", tuple(changed))
-    _write_rows(conn, data)
-    conn.executemany("UPDATE search_state SET stage=?, sender=?, recipients=?, incomplete=? WHERE message_id=?", states)
+    omitted = _write_rows(conn, data)
+    checked = _CHECKED_PG if is_pg(conn) else _CHECKED_SQLITE
+    conn.executemany("UPDATE search_state SET stage=?, sender=?, recipients=?, incomplete=? WHERE message_id=?",
+                     [(level, src, dst, cut | omitted.get(mid, 0) | checked, mid)
+                      for level, src, dst, cut, mid in states])
     return len(data)
 
 

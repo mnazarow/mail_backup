@@ -602,6 +602,27 @@ class RsyncTarget(ReplicaTarget):
             raise self._fail(code, out, rel)
         return os.path.getsize(local_path)
 
+    def check_unindexed(self, mail_root, rels, *, cancel=None) -> None:
+        """Изменившийся файл без строки в БД не должен затереть письмо старого снимка."""
+        with tempfile.NamedTemporaryFile(dir=self._tmpdir()) as names:
+            for rel in rels:
+                names.write(os.fsencode(rel.removeprefix("mailboxes/")) + b"\0")
+            names.flush()
+            code, out = self.run(["--checksum", "--dry-run", "--existing", "--out-format=MA:%i",
+                                  "--from0", "--files-from=" + names.name, mail_root.rstrip("/") + "/",
+                                  self.remote_path("mailboxes") + "/"], cancel=cancel,
+                                 what="сверка файлов вне индекса")
+        if code == -1:
+            from ..errors import JobCancelled
+            raise JobCancelled("Сверка файлов вне индекса прервана.")
+        if code:
+            raise self._fail(code, out, "сверка файлов вне индекса")
+        # В %i после направления и типа файла идут изменения контрольной суммы
+        # и размера. Новый файл (у openrsync при отсутствующем каталоге) и
+        # отличия только времени изменения не означают перезапись содержимого.
+        if any(re.match(r"MA:[<>]f(c|.s)", line) for line in out.splitlines()):
+            raise ReplicaError("Файл вне индекса отличается от копии. Перезапись отменена.")
+
     def fetch_files(self, rels, folder, *, cancel=None) -> None:
         """Получить конкретные обычные файлы в пустой каталог, без масок в адресе SSH."""
         with tempfile.NamedTemporaryFile(dir=self._tmpdir()) as names:

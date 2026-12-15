@@ -22,7 +22,7 @@ import time
 import weakref
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import models
 from .logging_setup import get_logger
@@ -166,6 +166,7 @@ class Database:
         """``path`` — файл SQLite или (1.24.0) адрес PostgreSQL ``postgresql://…`` (см. :mod:`pgcompat`)."""
         from . import pgcompat
         self.path = path
+        self.day_provider: Callable[[], str] | None = None
         self.secret = secret_box
         self.busy_timeout_ms = busy_timeout_ms
         self.wal = wal
@@ -310,9 +311,37 @@ class Database:
         return row[0] if row is not None else None
 
     # -- схема ---------------------------------------------------------------
-    def init_schema(self, *, partition_terms=False) -> None:
+    def init_schema(self, *, partition_terms=False, progress=False) -> None:
+        """Этапы видны в журнале и во время длинного CREATE INDEX в SQLite."""
+        started = last = time.monotonic()
+        stage = "подключение"
+
+        def report(name=None):
+            nonlocal stage, last
+            if progress:
+                now = time.monotonic()
+                if name is not None:
+                    stage = name
+                if name is not None or now - last >= 30:
+                    log.info("Подготовка базы, %.1f с от начала — %s.", now - started, stage)
+                    last = now
+            return 0
+
+        report(stage)
         conn = self.connect()
+        heartbeat = progress and not self.is_pg
+        if heartbeat:
+            conn.set_progress_handler(report, 100_000)
+        try:
+            self._init_schema(conn, partition_terms, report)
+            report("завершена")
+        finally:
+            if heartbeat:
+                conn.set_progress_handler(None, 0)
+
+    def _init_schema(self, conn, partition_terms, report) -> None:
         with self._write_lock:
+            report("таблицы и индексы")
             try:
                 conn.executescript(_SCHEMA_SQL)
                 cur = conn.execute("SELECT value FROM meta WHERE key='schema_version'")
@@ -326,7 +355,9 @@ class Database:
             except BaseException:
                 self._safe_rollback(conn)
                 raise
+            report("миграция данных и счётчиков")
             self._migrate(conn)
+            report("поисковый индекс")
             # Полнотекстовый поиск (FTS5): таблица и триггер удаления. Без FTS5
             # в сборке SQLite поиск работает по теме и отправителю.
             from .search import ensure_schema as _ensure_search_schema
@@ -338,6 +369,7 @@ class Database:
                 raise
             # Отпечатки вложений для отчёта «Одинаковые вложения» (таблица и триггер удаления).
             from .dedup import ensure_schema as _ensure_dedup_schema
+            report("вложения и служебные таблицы")
             _ensure_dedup_schema(conn)
             # Сервер Axigen: снимок учётных записей, файлы FTP Backup, журнал команд.
             from .axigen.store import ensure_schema as _ensure_axigen_schema
@@ -359,6 +391,7 @@ class Database:
             from . import assurance
             assurance.ensure_schema(conn)
             control.ensure_schema(conn)
+            report("аналитика и отчёты")
             insights.ensure_schema(conn)
             reports.ensure_schema(conn)
             # почтовый клиент раздела «Почта»: папки сервера, отправители, черновики (1.17.0)
@@ -382,6 +415,7 @@ class Database:
             # единый вход: одноразовые отметки (SAML, 1.23.0)
             from .sso import ensure_schema as _ensure_sso
             _ensure_sso(conn)
+        report("источники писем и настройки")
         # До редактирования карточек фиксируем источник для архивов предыдущих версий.
         with self.transaction() as conn:
             missing_sources = conn.execute(
@@ -550,21 +584,20 @@ class Database:
         except sqlite3.Error as exc:
             self._safe_rollback(conn)
             log.warning("Не удалось создать индекс idx_login_attempts_kind: %s", exc)
-        # Даты резервных копий для базы прежней версии: первая — по самому
-        # раннему сохранённому письму, последняя — по истории прогонов.
-        try:
-            if conn.execute("SELECT 1 FROM accounts WHERE first_backup_at IS NULL LIMIT 1").fetchone():
+        # Однократно для старых баз, до первой фиксации imap_source. У ящика с
+        # известным источником пустая дата может быть следствием смены адреса:
+        # история прежнего сервера не подтверждает копию нового.
+        with self.transaction() as conn:
+            if conn.execute("INSERT INTO meta(key,value) VALUES('backup_dates_v1',?) "
+                            "ON CONFLICT(key) DO NOTHING", (utcnow_iso(),)).rowcount:
+                legacy = " AND NOT EXISTS (SELECT 1 FROM meta WHERE key='imap_source:' || CAST(accounts.id AS TEXT))"
                 conn.execute(
                     "UPDATE accounts SET first_backup_at=(SELECT MIN(backed_up_at) FROM messages m "
-                    "WHERE m.account_id=accounts.id) WHERE first_backup_at IS NULL")
+                    "WHERE m.account_id=accounts.id) WHERE first_backup_at IS NULL" + legacy)
                 conn.execute(
                     "UPDATE accounts SET last_backup_at=(SELECT MAX(finished_at) FROM runs r "
                     "WHERE r.account_id=accounts.id AND r.type='backup' AND r.status IN ('success','partial')) "
-                    "WHERE last_backup_at IS NULL")
-                conn.commit()
-        except sqlite3.Error as exc:
-            self._safe_rollback(conn)
-            log.warning("Не удалось заполнить даты резервных копий ящиков: %s", exc)
+                    "WHERE last_backup_at IS NULL" + legacy)
         self._drop_legacy_retention_schedules(conn)
         self._schedules_allow_global(conn)
         self._message_totals(conn)
@@ -598,13 +631,15 @@ class Database:
                     "LIMIT 1) WHERE employee_id IS NULL "
                     "AND EXISTS (SELECT 1 FROM employees e WHERE e.account_id = accounts.id)")
                 for row in conn.execute(
-                        "SELECT e.id, e.email, e.had_account, a.username FROM employees e "
+                        "SELECT e.id, e.email, e.had_account, a.username, e.known_logins FROM employees e "
                         "LEFT JOIN accounts a ON a.id = e.account_id "
                         "WHERE e.had_account = 1 OR e.account_id IS NOT NULL").fetchall():
                     logins = {x for x in ((row[1] or "") if row[2] else "", row[3] or "") if x}
                     if logins:
+                        # Миграция из старой версии могла не пройти с первого раза.
+                        # Не забываем адреса, отвязанные за это время вручную.
                         conn.execute("UPDATE employees SET known_logins=? WHERE id=?",
-                                     (_join_logins(logins), row[0]))
+                                     (_join_logins(_split_logins(row[4]) | logins), row[0]))
                 conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
                              (self._EMPLOYEE_ACCOUNTS_MARK, utcnow_iso()))
                 conn.commit()

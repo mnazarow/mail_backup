@@ -391,7 +391,7 @@ async function replicaCard(card, unsaved){
       <div class="small muted" style="margin-top:4px">${st.enabled?(st.next_run?`Следующий прогон: ${fmtDate(st.next_run)}.`:'Расписание не работает (выключен планировщик?).'):'Копирование по расписанию выключено.'}
         Снимков базы на сервере: ${snaps.length}${lastSnap?` (последний ${fmtDate(lastSnap.created_at)}, ${fmtBytes(lastSnap.size)}${lastSnap.encrypted?', зашифрован':''}${lastSnap.signed?', подписан':', без подписи'})`:''}.</div>
       ${st.active_job?`<div class="hint" style="margin-top:8px">⏳ Идёт копирование — задание #${st.active_job}. Ход — в разделе «Очередь и задания».</div>`:''}
-      ${last&&last.deletions_blocked?`<div class="hint" style="margin-top:8px;border-color:var(--warn)">⚠️ Удаление в копии приостановлено: прогон собирался удалить ${fmtNum(last.deletions_blocked)} файлов. Так выглядит отключившийся диск с почтой. Если удаление ожидаемо (очистка по сроку, удалённые ящики) — разрешите его.
+      ${last&&last.deletions_blocked&&last.deletion_token&&!last.assurance_held&&!st.active_job?`<div class="hint" style="margin-top:8px;border-color:var(--warn)">⚠️ Удаление в копии приостановлено: прогон собирался удалить ${fmtNum(last.deletions_blocked)} файлов. Так выглядит отключившийся диск с почтой. Если удаление ожидаемо (очистка по сроку, удалённые ящики) — разрешите его.
         <div class="btn-row" style="margin-top:6px"><button class="btn sm" data-allow>Разрешить удаление и запустить</button></div></div>`:''}
       <div class="btn-row" style="margin-top:10px">
         <button class="btn sm" data-check>Проверить подключение</button>
@@ -406,7 +406,7 @@ async function replicaCard(card, unsaved){
     box.querySelector('[data-run]').onclick=()=>run({});
     box.querySelector('[data-verify]').onclick=()=>run({verify:true});
     const allow=box.querySelector('[data-allow]');
-    if(allow) allow.onclick=async()=>{ if(await confirmDlg('Разрешить удаление в копии?', `В копии будут удалены файлы, которых больше нет в архиве (${fmtNum(last.deletions_blocked)}). Это разовое разрешение для одного прогона.`, {okText:'Разрешить', okClass:'danger'})) run({allow_mass_delete:true}); };
+    if(allow) allow.onclick=async()=>{ if(await confirmDlg('Разрешить удаление в копии?', `В копии будут удалены файлы, которых больше нет в архиве (${fmtNum(last.deletions_blocked)}). Это разовое разрешение для одного прогона.`, {okText:'Разрешить', okClass:'danger'})) run({allow_mass_delete:true,deletion_token:last.deletion_token}); };
     box.querySelector('[data-snap]').onclick=async()=>{ try{ const r=await api('/replica/snapshot',{method:'POST'}); toast('Снимок базы', `Задание #${r.job_id}.`); await refresh(); }catch(e){toastErr(e);} };
     box.querySelector('[data-check]').onclick=async(ev)=>{
       if(guard()) return;

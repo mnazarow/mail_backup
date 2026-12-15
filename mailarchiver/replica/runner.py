@@ -26,6 +26,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -229,7 +230,7 @@ def prepare_target(svc, *, force: bool = False) -> Dict:
 def check_target(svc) -> Dict:
     """Проверить место копии: доступ, запись, метка, свободное место. Не бросает исключений."""
     cfg = settings(svc)
-    result = {"ok": False, "target": "", "kind": cfg.get("target"), "checks": [], "marker": "",
+    result: Dict = {"ok": False, "target": "", "kind": cfg.get("target"), "checks": [], "marker": "",
               "free_bytes": None, "error": None, "hint": None}
 
     def note(ok: bool, text: str) -> None:
@@ -295,16 +296,48 @@ def check_target(svc) -> Dict:
     return result
 
 
-def status(svc) -> Dict:
-    """Состояние копии для интерфейса и мониторинга."""
-    cfg = settings(svc)
-    raw = svc.db.get_meta(_META_STATUS)
+def _last_run(raw):
     try:
         last = json.loads(raw) if raw else None
         if last is not None and not isinstance(last, dict):
             last = None
     except ValueError:
         last = None
+    return last
+
+
+def pending_deletion(db, token: str, *, consume=False) -> str:
+    """Время подтверждённого плана. Один план может получить только один исполнитель."""
+    raw = db.get_meta(_META_STATUS)
+    last = _last_run(raw)
+    if (not token or not last or last.get("deletion_token") != token or not last.get("started_at")
+            or not last.get("deletions_blocked") or last.get("assurance_held")):
+        return ""
+    if consume:
+        del last["deletion_token"]
+        if not db.execute("UPDATE meta SET value=? WHERE key=? AND value=?",
+                          (json.dumps(last, ensure_ascii=False), _META_STATUS, raw)).rowcount:
+            return ""
+    return last["started_at"]
+
+
+def take_deletion_grant(db, job) -> str:
+    """Убираем разрешение из сохранённого задания до первого сетевого действия."""
+    raw = job["params"]
+    params = json.loads(raw or "{}")
+    if "allow_mass_delete" not in params and "deletion_token" not in params:
+        return ""
+    allowed = params.pop("allow_mass_delete", False)
+    token = params.pop("deletion_token", "")
+    updated = db.execute("UPDATE jobs SET params=? WHERE id=? AND params=?",
+                         (json.dumps(params, ensure_ascii=False), job["id"], raw))
+    return token if updated.rowcount and allowed is True and isinstance(token, str) else ""
+
+
+def status(svc) -> Dict:
+    """Состояние копии для интерфейса и мониторинга."""
+    cfg = settings(svc)
+    last = _last_run(svc.db.get_meta(_META_STATUS))
     snaps = snapshots.list_snapshots(svc.cfg)
     return {"enabled": bool(cfg.get("enabled")), "target": cfg.get("target"),
             "last_run": last, "last_ok": svc.db.get_meta(_META_OK) or "",
@@ -354,6 +387,8 @@ class _ReplicaStats(TypedDict, total=False):
     files_deleted: int
     files_total: int
     deletions_blocked: int
+    deletion_token: str
+    plan_changed: bool
     kept_remote: int
     live_repaired: int
     readback: int
@@ -367,12 +402,18 @@ class _ReplicaStats(TypedDict, total=False):
 
 
 class ReplicaRunner:
-    def __init__(self, svc, ctx=None, *, allow_mass_delete: bool = False, force_verify: bool = False) -> None:
+    def __init__(self, svc, ctx=None, *, allow_mass_delete: bool = False, force_verify: bool = False,
+                 deletion_token: str = "") -> None:
         self.svc = svc
         self.db = svc.db
         self.ctx = ctx
         self.cfg = settings(svc)
-        self.allow_mass_delete = allow_mass_delete
+        # Прямой вызов из Python может подтвердить последний план. Заданию
+        # очереди всегда нужен явный идентификатор, полученный до постановки.
+        if allow_mass_delete and ctx is None and not deletion_token:
+            deletion_token = (_last_run(self.db.get_meta(_META_STATUS)) or {}).get("deletion_token", "")
+        self._approval = deletion_token if allow_mass_delete else ""
+        self._approved_at = ""
         self.force_verify = force_verify
         self.mail_root = svc.cfg.mail_root
         try:
@@ -387,14 +428,14 @@ class ReplicaRunner:
         self._inventory = generation.Inventory()
         self._can_repair = False
         try:
-            self.max_delete_pct = max(0, min(100, int(self.cfg.get("max_delete_percent"))))
+            self.max_delete_pct = max(0, min(100, int(self.cfg.get("max_delete_percent", 50))))
         except (TypeError, ValueError):
             self.max_delete_pct = 50
         self.stats: _ReplicaStats = {"files_up": 0, "bytes_up": 0, "files_deleted": 0, "errors": 0,
                       "deletions_blocked": 0, "kept_remote": 0, "files_total": 0, "verified": False,
                       "snapshot": "", "live_repaired": 0, "readback": 0}
         self._pending_deletes: List[Tuple[str, str]] = []   # (группа, путь)
-        self._delete_counts = Counter()
+        self._delete_counts: Counter[str] = Counter()
         self._error_events = 0
         self._started = datetime.now(timezone.utc)
 
@@ -522,6 +563,10 @@ class ReplicaRunner:
 
     # -- главный вход ------------------------------------------------------------------
     def run(self) -> Dict:
+        if self._approval:
+            self._approved_at = pending_deletion(self.db, self._approval, consume=True)
+            if not self._approved_at:
+                raise ReplicaError("Разрешение на удаление устарело. Запустите копирование без разрешения.")
         target = build_target(self.svc, self.cfg)
         self._proof = integrity.Verification(self.svc, target, self._check_cancel, self._cancelled)
         final = "success"
@@ -599,6 +644,8 @@ class ReplicaRunner:
         text = ", ".join(parts) + "."
         if s.get("assurance_held"):
             text += " Удаление во внешней копии отложено из-за блокировки сверки ящика."
+        elif s.get("plan_changed"):
+            text += " Место копии или список удаляемых файлов изменился. Проверьте новый список."
         elif s["deletions_blocked"]:
             text += (f" УДАЛЕНИЕ ПРИОСТАНОВЛЕНО: прогон собирался удалить в копии {s['deletions_blocked']} "
                      f"файлов — больше допустимых {self.max_delete_pct}%. Если это ожидаемо (очистка по сроку, "
@@ -729,16 +776,18 @@ class ReplicaRunner:
             raise ReplicaError(f"Не найдены каталоги ящиков из индекса: {', '.join(sorted(missing)[:10])}")
         return sorted(names, key=lambda n: int(n.split("_")[1]))
 
-    def _check_index(self, name: str, local: Dict, check_paths=None, *, target=None, record=False) -> None:
+    def _check_index(self, name: str, local: Dict, check_paths=None, *, target=None, record=False) -> set:
         """Пустая точка монтирования не означает, что все письма были удалены."""
         account = int(name.split("_")[1])
         heal = self._can_repair and target is not None
         source = None
+        unindexed = set(local if check_paths is None else check_paths)
         for row in self.db.iter_message_digests(account):
             path = row["stored_path"]
             if not path:
                 continue
             rel = f"mailboxes/{name}/{path}"
+            unindexed.discard(rel)
             if rel not in local and not heal:
                 raise ReplicaError(f"Файл из индекса не найден при обходе: {rel}")
             if check_paths is not None and rel in local and rel not in check_paths:
@@ -762,6 +811,7 @@ class ReplicaRunner:
                 self.stats["live_repaired"] += 1
             if record:
                 self._proof.record(rel, row["sha256"])
+        return unindexed
 
     def _quarantined(self) -> List[str]:
         """Каталоги ящиков (``account_N``), у которых есть карантин прежней копии (``account_N_old_…``).
@@ -803,20 +853,23 @@ class ReplicaRunner:
             local = self._walk_account(name)
             if verify:
                 remote = dict(target.list(grp + "/"))
-                self._check_index(name, local, target=target, record=bool(self._snapshots))
+                unindexed = self._check_index(name, local, target=target, record=bool(self._snapshots))
                 deletes = [rel for rel in remote if rel not in local]
                 # Оставляем кандидатов до фактического удаления. Ошибка, карантин
                 # или запрет массового удаления не должны потерять их в кэше.
                 self.db.replica_replace_group(grp, [(rel, grp, remote[rel], 0) for rel in deletes])
-                self._upload(target, grp, list(local), local, compare=remote)
+                self._upload(target, grp, list(local), local, compare=remote, unindexed=unindexed)
                 self._delete_counts[name] = len(remote)
             else:
                 state = self.db.replica_state_group(grp)
                 self._delete_counts[name] = len(state)
                 uploads = [rel for rel, v in local.items() if state.get(rel) != (v[0], v[1])]
-                self._check_index(name, local, set(uploads), target=target)
+                unindexed = self._check_index(name, local, set(uploads), target=target)
                 deletes = [rel for rel in state if rel not in local]
-                self._upload(target, grp, uploads, local)
+                # Кэш не доказывает отсутствие файла на цели. Старый снимок
+                # может ссылаться на него и при отключённой отправке базы.
+                existing = dict(target.list(grp + "/")) if unindexed else None
+                self._upload(target, grp, uploads, local, compare=existing, unindexed=unindexed)
             if grp in held:
                 if deletes:
                     held_groups.add(grp)
@@ -850,7 +903,8 @@ class ReplicaRunner:
         self.stats["files_total"] = self.db.replica_count_prefix("mailboxes/")
 
     def _upload(self, target: ReplicaTarget, grp: str, rels: List[str],
-                local: Dict[str, Tuple[int, int, str]], *, compare: Optional[Dict[str, int]] = None) -> None:
+                local: Dict[str, Tuple[int, int, str]], *, compare: Optional[Dict[str, int]] = None,
+                unindexed=()) -> None:
         if not rels:
             return
         done_rows: List[Tuple[str, str, int, int]] = []
@@ -861,6 +915,8 @@ class ReplicaRunner:
                 digest = snapshots.file_sha256(path)
                 same = compare is not None and compare.get(rel) == size and target.digest(rel) == digest
                 if not same:
+                    if rel in unindexed and compare is not None and rel in compare:
+                        raise ReplicaError("Файл вне индекса отличается от копии. Перезапись отменена.")
                     st = os.stat(path)
                     if (st.st_size, st.st_mtime_ns) != (size, mtime):
                         raise ReplicaError("Локальный файл изменился перед отправкой.")
@@ -922,7 +978,7 @@ class ReplicaRunner:
     def _sync_snapshots(self, target: ReplicaTarget, verify: bool) -> None:
         local = self._snapshot_files()
         pending = {rel for _, rel in self._pending_deletes}
-        protected = set()
+        protected: set = set()
         state = self.db.replica_state_group(DB_GROUP)
 
         def check(account, path, digest):
@@ -1003,6 +1059,13 @@ class ReplicaRunner:
         held = {f"account_{r[0]}" for r in self.db.query("SELECT account_id FROM assurance_gate")}
         return {p for p in paths if p.split("/")[1] in held} if held else set()
 
+    def _deletion_token(self, paths, started_at):
+        stamp = [started_at, fingerprint(self.cfg), self.db.get_meta(_META_MARKER)]
+        digest = hashlib.sha256(json.dumps(stamp).encode())
+        for path in sorted(set(paths)):
+            digest.update(b"\0" + path.encode())
+        return digest.hexdigest()
+
     def _blocked(self, paths):
         paths = list(paths)
         held = self._held_paths(paths)
@@ -1011,14 +1074,19 @@ class ReplicaRunner:
             self.stats["assurance_held"] = len(held)
             self._event("WARNING", f"Сверка заблокировала удаление файлов во внешней копии ({len(held)}).")
             return True
-        if self.allow_mass_delete:
+        if not paths:
             return False
-        plan = self._deletion_plan(paths)
-        if not plan["blocked"]:
+        if self._approval:
+            if self._approval == self._deletion_token(paths, self._approved_at):
+                return False
+            self.stats["plan_changed"] = True
+        elif not self._deletion_plan(paths)["blocked"]:
             return False
-        self.stats["deletions_blocked"] = plan["total"]
-        self._event("WARNING", f"Удаление {plan['total']} файлов в копии приостановлено. "
-                               f"Превышен предел {self.max_delete_pct}% хотя бы в одном ящике.")
+        self.stats["deletions_blocked"] = len(paths)
+        self.stats["deletion_token"] = self._deletion_token(paths, self._started.isoformat())
+        why = ("Место копии или список удаляемых файлов изменился." if self.stats.get("plan_changed")
+               else f"Превышен предел {self.max_delete_pct}% хотя бы в одном ящике.")
+        self._event("WARNING", f"Удаление {len(paths)} файлов в копии приостановлено. {why}")
         return True
 
     def _apply_deletes(self, target: ReplicaTarget) -> None:
@@ -1028,9 +1096,9 @@ class ReplicaRunner:
             # снимки. Удалять из-под них файлы без проверки ссылок нельзя.
             self.stats["kept_remote"] += len(pending)
             pending = []
+        self._require_target(target)
         if self._blocked(rel for _, rel in pending):
             return
-        self._require_target(target)
         stale_db = any(rel.startswith(DB_GROUP + "/") for rel in self._stale_copies)
         if stale_db and self._rotation_held():
             return
@@ -1088,13 +1156,15 @@ class ReplicaRunner:
         for name in names:
             self._check_cancel()
             local = self._walk_account(name)
-            self._check_index(name, local, target=target, record=not verify and bool(self._snapshots))
+            unindexed = self._check_index(name, local, target=target, record=not verify and bool(self._snapshots))
+            if unindexed:
+                target.check_unindexed(self.mail_root, unindexed, cancel=self._cancelled)
             self._delete_counts[name] = len(local)
             self.stats["files_total"] += len(local)
         if self.stats["errors"]:
             return
         mail = (target, self.mail_root, "mailboxes", "письма")
-        options = {"excludes": ["/account_*_old_*", "*.part", ".ma-retiring-*", ".pending-*"]}
+        options: Dict = {"excludes": ["/account_*_old_*", "*.part", ".ma-retiring-*", ".pending-*"]}
         self._rsync(*mail, **options)
         held = self._quarantined() if self.mirror else []
         self._note_held(len(held), None)
@@ -1132,8 +1202,6 @@ class ReplicaRunner:
                 for row in self.db.iter_message_digests(int(name.split("_")[1])):
                     if row["stored_path"]:
                         self._proof.require(f"mailboxes/{name}/{row['stored_path']}", row["sha256"])
-        if self._blocked("mailboxes/" + rel for rel in candidates):
-            return
         # В rsync доступны целые каталоги. Собираем частный набор только из
         # разрешённых файлов, чтобы не захватить старый открытый снимок или
         # незавершённую запись. Новая пара отправляется до очистки старых.
@@ -1167,7 +1235,9 @@ class ReplicaRunner:
             self._proof.flush()
             self._progress(2, 3, "Инструкция…")
             self._put_readme(target)
-            if self.stats["errors"]:
+            # До предложения подтвердить план убеждаемся, что цель всё ещё на месте.
+            self._require_target(target)
+            if self.stats["errors"] or self._blocked("mailboxes/" + rel for rel in candidates):
                 return
             for group, what, _ in groups:
                 self._require_target(target)
@@ -1179,7 +1249,7 @@ class ReplicaRunner:
             if self._blocked("mailboxes/" + rel for rel in candidates):
                 return
             self._rsync(*mail, **options, delete=True, allow_delete=sorted(candidates),
-                        max_delete=0 if self.allow_mass_delete else len(candidates))
+                        max_delete=len(candidates))
         self._progress(3, 3, "Готово")
 
 

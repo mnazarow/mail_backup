@@ -16,6 +16,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import chain
 from typing import Callable, Dict, List, Optional, Set
 
 from ..errors import (ImapConnectionError, ImapTimeoutError, JobCancelled, MailArchiverError,
@@ -218,8 +219,8 @@ class RestoreResult:
     reconnects: int = 0
     append_uncertain: bool = False
 
-    def add_error(self, text: str) -> None:
-        self.errors += 1
+    def add_error(self, text: str, count: int = 1) -> None:
+        self.errors += count
         if len(self.error_details) < 200:
             self.error_details.append(text)
 
@@ -281,18 +282,57 @@ class RestoreEngine:
         source_id = int(source_account_id or account.id)
         start_done = int(resume.get("done") or 0) if resume else 0
         pending = resume.get("append") if resume and not dry_run else None
+        done = start_done
+        per_message_events = [0]
+
+        def emit_msg(level: str, msg: str) -> None:
+            per_message_events[0] += 1
+            if per_message_events[0] <= MAX_MESSAGE_EVENTS:
+                emit(level, msg)
+            elif per_message_events[0] == MAX_MESSAGE_EVENTS + 1:
+                emit("WARNING", f"Сообщений об отдельных письмах больше {MAX_MESSAGE_EVENTS} — дальше "
+                                f"они пишутся только в журнал службы; итог — в конце задания.")
+            else:
+                log.log({"INFO": 20, "WARNING": 30, "ERROR": 40}.get(level, 20), "[restore %s] %s",
+                        account.name, msg)
+
         if message_ids is not None:
-            # Отдельные письма: в индексе их ищем по id и только в архиве ящика-источника.
+            # Проверяем каждый ещё не обработанный id. Между остановкой и повтором,
+            # а также между страницами выборки часть писем может исчезнуть.
             wanted = sorted({int(i) for i in message_ids})
-            present = self.db.message_ids_present(source_id, wanted)
-            missing = len(wanted) - len(present)
-            result.total = len(present)
-            if missing and not resume:
-                result.add_error(f"Писем нет в архиве: {missing}")
-                emit("WARNING", f"Выбрано писем: {len(wanted)}, из них в архиве уже нет {missing} (удалены по "
-                                f"сроку хранения или при пересборке копии) — они не восстанавливаются.")
-            messages = ((0, row) for row in self.db.messages_by_ids(
-                source_id, [i for i in present if i > (int(resume.get("last_id") or 0) if resume else 0)]))
+            last = int(resume.get("last_id") or 0) if resume else 0
+            remaining = [i for i in wanted if i > last]
+            result.total = len(wanted)
+
+            def report_missing(missing):
+                nonlocal done
+                done += missing
+                result.add_error(f"Писем нет в архиве: {missing}", count=missing)
+                emit_msg("WARNING", f"Выбрано писем: {len(wanted)}, из них в архиве уже нет {missing} "
+                                    "(удалены по сроку хранения или при пересборке копии).")
+
+            def selection():
+                index = 0
+                for row in self.db.messages_by_ids(source_id, remaining):
+                    # Записываем пропуск до следующей отметки APPEND. Тогда после
+                    # аварии ошибка останется в счётчиках и не будет учтена дважды.
+                    start = index
+                    while index < len(remaining) and remaining[index] < row["id"]:
+                        index += 1
+                    if index > start:
+                        report_missing(index - start)
+                    index += 1
+                    yield 0, row
+                if index < len(remaining):
+                    report_missing(len(remaining) - index)
+
+            rows = selection()
+            first = next(rows, None)
+            if first is None:
+                if pending:
+                    raise ValidationError("Не найдено исходное письмо незавершённого APPEND.")
+                return result
+            messages = chain((first,), rows)
         else:
             # Письма берём из индекса ПОТОКОМ (генератор с постраничным обходом):
             # прежняя выборка list_messages(limit=1 000 000) материализовала весь
@@ -314,19 +354,6 @@ class RestoreEngine:
         if not result.total and not pending:
             return result
 
-        per_message_events = [0]
-
-        def emit_msg(level: str, msg: str) -> None:
-            per_message_events[0] += 1
-            if per_message_events[0] <= MAX_MESSAGE_EVENTS:
-                emit(level, msg)
-            elif per_message_events[0] == MAX_MESSAGE_EVENTS + 1:
-                emit("WARNING", f"Сообщений об отдельных письмах больше {MAX_MESSAGE_EVENTS} — дальше "
-                                f"они пишутся только в журнал службы; итог — в конце задания.")
-            else:
-                log.log({"INFO": 20, "WARNING": 30, "ERROR": 40}.get(level, 20), "[restore %s] %s",
-                        account.name, msg)
-
         session = ReconnectingSession(account, self.options, emit, check_cancel)
         conn = session.open()
         try:
@@ -336,7 +363,6 @@ class RestoreEngine:
             failed_targets: Dict[str, int] = {}     # папки, которые не удалось создать
             dup_index = _DuplicateIndex(conn, emit)
 
-            done = start_done
             bytes_done = int(resume.get("bytes") or 0) if resume else 0
 
             def checkpoint(folder_idx: int, row_id: int) -> None:

@@ -7,10 +7,10 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timezone
-from typing import Dict, Iterator, List, Optional
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional
 
 from .config import Config
-from .coordination import check_service
+from .coordination import check_service, require_update_complete
 from .database import Database
 from .errors import StorageError, ValidationError
 from .imap.client import ConnectOptions
@@ -22,6 +22,9 @@ from .scheduler.scheduler import SchedulerService
 from .security import SecretBox
 from .storage import MaildirStore
 from .export.base import MailItem
+
+if TYPE_CHECKING:
+    from .worker import QueueProxy, SchedulerProxy, WorkerHost
 
 log = get_logger("service")
 
@@ -49,16 +52,17 @@ class Services:
         # «Сегодня» для дневной статистики — по часам пользователя, а не UTC
         self.db.day_provider = lambda: datetime.now(self.local_tz()).date().isoformat()
         self.notifier = Notifier(self)
-        self.queue = QueueManager(self)
-        self.scheduler = SchedulerService(self)
+        self.queue: QueueManager | QueueProxy = QueueManager(self)
+        self.scheduler: SchedulerService | SchedulerProxy = SchedulerService(self)
         self._started = False
+        self._recovery_pending = False
         #: Процесс заданий (server.worker_process): в веб-процессе — WorkerHost, иначе None.
-        self.worker = None
+        self.worker: WorkerHost | None = None
         #: «web» — служба (или консоль), «worker» — дочерний процесс заданий.
         self.role = "web"
 
     # -- жизненный цикл ------------------------------------------------------
-    def setup(self, *, generate_key: bool = False) -> None:
+    def setup(self, *, generate_key: bool = False, prepare_update: bool = False) -> None:
         """Подготовить каталоги, схему БД и настройки.
 
         ``generate_key`` — можно ли СОЗДАТЬ ключ шифрования, если шифрование
@@ -68,15 +72,23 @@ class Services:
         """
         check_service(self.cfg)
         self.cfg.ensure_dirs()
-        self.db.init_schema(partition_terms=self.cfg.get("search", "distributed_vectors"))
-        if self.db.is_pg:
-            from .volume_move import finish_move
-            finish_move(self.db, self.cfg.data_dir)
+        if not prepare_update:
+            require_update_complete(self.cfg.data_dir)
+        self.db.init_schema(partition_terms=self.cfg.get("search", "distributed_vectors"), progress=generate_key)
         # Настройки из раздела «Настройки» (БД) перекрывают config.yaml. Раньше
         # параметры хранилища брались только из файла, и переключатели «Сжимать
         # письма», fsync, «Минимум свободного места», «Проверять после записи»
         # в интерфейсе сохранялись, но ни на что не влияли.
-        self.apply_runtime_settings(generate_key=generate_key)
+        self.apply_runtime_settings(generate_key=generate_key, strict=prepare_update)
+        # Возврат снимка базы не отменит перемещения и удаления файлов.
+        self._recovery_pending = prepare_update
+        if not prepare_update:
+            self._recover_files()
+
+    def _recover_files(self) -> None:
+        if self.db.is_pg:
+            from .volume_move import finish_move
+            finish_move(self.db, self.cfg.data_dir)
         from .queue import retention
         try:
             retention.recover(self)
@@ -125,7 +137,7 @@ class Services:
         want = bool(self.rt("storage", "encrypt"))
         path = self.storage_key_path()
         recorded = self.db.get_meta("storage_key_id")
-        state = {"requested": want, "active": False, "key_path": path,
+        state: dict = {"requested": want, "active": False, "key_path": path,
                  "key_id": None, "recorded_key_id": recorded, "error": None, "generated": False,
                  "warnings": []}
         cipher = None
@@ -169,7 +181,7 @@ class Services:
         state["blocked"] = bool(self.store.encryption_blocked)
         for warning in state["warnings"]:
             log.warning("Шифрование копии: %s", warning)
-        if self.store.encrypt and not recorded:
+        if self.store.encrypt and cipher is not None and not recorded:
             self.db.set_meta("storage_key_id", cipher.key_id_hex)
             state["recorded_key_id"] = cipher.key_id_hex
         if state["error"]:
@@ -196,6 +208,10 @@ class Services:
         if self._started:
             return
         check_service(self.cfg)
+        require_update_complete(self.cfg.data_dir)
+        if self._recovery_pending:
+            self._recover_files()
+            self._recovery_pending = False
         orphans = self.db.reset_orphan_jobs()
         stale_runs = self.db.reset_orphan_runs()
         try:
@@ -207,25 +223,34 @@ class Services:
             log.info("Закрыто незавершённых записей прогонов: %d.", stale_runs)
         if orphans:
             log.warning("Обнаружено прерванных заданий при старте: %s (возвращены в очередь/помечены)", orphans)
+        self._started = True
+        try:
+            self._start_background()
+        except BaseException:
+            self.stop()
+            raise
+        log.info("Сервис запущен.")
+
+    def _start_background(self) -> None:
         from .worker import QueueProxy, SchedulerProxy, WorkerHost, worker_process_enabled
         if self.role == "web" and worker_process_enabled(self.cfg):
             # Задания и расписания — в отдельном процессе: веб-интерфейс не делит с ними интерпретатор
             # (GIL) и не тормозит, пока идут копии. Здесь — их заместители (см. mailarchiver/worker.py).
             self.worker = WorkerHost(self)
             self.worker.start()
+            if not self.worker.pid or not self.worker.alive():
+                raise StorageError("Процесс заданий не подтвердил запуск.")
             self.queue = QueueProxy(self.worker, self)
             self.scheduler = SchedulerProxy(self.worker)
         else:
             self.queue.start()
             self.scheduler.start()
-        self._started = True
-        if self.role == "web":
+        if self.role == "web" and self.rt("journal", "enabled"):
             try:
                 from .journal import ensure as _journal_ensure
                 _journal_ensure(self)          # приём журналирования по SMTP (1.20.0), если включён
             except Exception:  # noqa: BLE001
                 log.exception("Приём журналирования не запущен")
-        log.info("Сервис запущен.")
 
     def stop(self) -> None:
         try:
@@ -356,7 +381,7 @@ class Services:
         page = 2000
         count = 0
         delimiters: Dict[str, str] = {}
-        targets = list(dict.fromkeys(f for f in (folders or []) if f)) or [None]
+        targets: List[Optional[str]] = list(dict.fromkeys(f for f in (folders or []) if f)) or [None]
         for fld in targets:
             last_id = 0
             while True:
@@ -429,7 +454,7 @@ class Services:
                          date_from: Optional[str] = None, date_to: Optional[str] = None) -> int:
         """Сколько писем попадёт в экспорт — с учётом папок И периода."""
         since, until = self.day_bounds_utc(date_from, date_to)
-        targets = list(dict.fromkeys(f for f in (folders or []) if f)) or [None]
+        targets: List[Optional[str]] = list(dict.fromkeys(f for f in (folders or []) if f)) or [None]
         return sum(self.db.count_export_rows(account_id, fld, since, until) for fld in targets)
 
     # -- удобные фабрики -----------------------------------------------------

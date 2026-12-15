@@ -112,10 +112,11 @@ class Leaf:
 class _Reader:
     """Построчное чтение с учётом позиции и признака «начало строки»."""
 
-    __slots__ = ("fh", "at_bol", "_back", "_peek")
+    __slots__ = ("fh", "at_bol", "_back", "_peek", "headers_incomplete", "parts_incomplete")
 
     def __init__(self, fh) -> None:
         self.fh = fh
+        self.headers_incomplete = self.parts_incomplete = False
         self.at_bol = True
         self._back = None
         self._peek = b""
@@ -178,8 +179,7 @@ def scan(fh) -> Iterator[Tuple[str, Leaf, bytes]]:
     письма целиком (нужны для шапки). Для одиночного (не multipart) письма
     следом идёт обычное ``leaf``-событие для его тела.
     """
-    rd = _Reader(fh)
-    yield from _entity(rd, [], "text/plain", top=True)
+    yield from _entity(_Reader(fh), [], "text/plain", top=True)
 
 
 def _read_headers(rd: _Reader, stack: List[bytes]) -> bytes:
@@ -198,6 +198,7 @@ def _read_headers(rd: _Reader, stack: List[bytes]) -> bytes:
             break
         line, bol = item
         if bol and _delimiter(line, bol, stack):
+            rd.headers_incomplete = True
             rd.push_back(item)            # заголовки оборвались разделителем
             break
         if bol and line[:1] in (b"\r", b"\n"):
@@ -205,6 +206,7 @@ def _read_headers(rd: _Reader, stack: List[bytes]) -> bytes:
         if bol and not _HEADER_RE.match(line):
             # Не похоже на заголовок: тело без разделяющей пустой строки
             # (так же поступает email.feedparser — дефект MissingHeaderBodySeparator).
+            rd.headers_incomplete = True
             rd.push_back(item)
             break
         if bol and line[:1] not in (b" ", b"\t"):
@@ -213,6 +215,8 @@ def _read_headers(rd: _Reader, stack: List[bytes]) -> bytes:
             if bol and hdr and not hdr.endswith(b"\n"):
                 hdr += b"\r\n"          # предыдущую строку пришлось обрезать
             hdr += line
+        else:
+            rd.headers_incomplete = True
     return bytes(hdr)
 
 
@@ -221,7 +225,10 @@ def _entity(rd: _Reader, stack: List[bytes], default_type: str, top: bool = Fals
     try:
         headers = _HEADER_PARSER.parsebytes(raw_headers)
     except Exception:  # noqa: BLE001
+        rd.headers_incomplete = True
         headers = _HEADER_PARSER.parsebytes(b"")
+    if headers.defects:
+        rd.headers_incomplete = True
     if top:
         yield ("top", None, headers)
 
@@ -243,6 +250,8 @@ def _entity(rd: _Reader, stack: List[bytes], default_type: str, top: bool = Fals
     if maintype == "multipart" and boundary:
         yield from _multipart(rd, stack, headers, boundary)
         return
+    if maintype == "multipart":
+        rd.parts_incomplete = True
 
     if maintype == "message":
         # Как в email.feedparser: любой message/* кроме rfc822 разбирается как
@@ -255,6 +264,7 @@ def _entity(rd: _Reader, stack: List[bytes], default_type: str, top: bool = Fals
         except Exception:  # noqa: BLE001
             subtype = "rfc822"
         if subtype == "delivery-status":
+            rd.parts_incomplete = True
             _skip_body(rd, stack)
             return
         if subtype != "rfc822":
@@ -327,6 +337,7 @@ def _multipart(rd: _Reader, stack: List[bytes], headers, boundary: str):
     while True:
         item = rd.next()
         if item is None:
+            rd.parts_incomplete = True
             return                         # конец файла без закрывающей границы
         line, bol = item
         found = _delimiter(line, bol, child_stack)
@@ -334,6 +345,7 @@ def _multipart(rd: _Reader, stack: List[bytes], headers, boundary: str):
             continue                       # преамбула
         level, closing = found
         if level < len(child_stack) - 1:
+            rd.parts_incomplete = True
             rd.push_back(item)             # граница внешнего уровня — неявно закрываемся
             return
         if closing:
@@ -505,12 +517,17 @@ def summarize(fh, is_attachment: Callable, text_cap: int) -> Dict:
     parts = 0
     parts_truncated = False
     extra_text = False
-    events = scan(fh)
+    rd = _Reader(fh)
+    events = _entity(rd, [], "text/plain", top=True)
     try:
-        for kind, leaf, payload in events:
+        for kind, part, payload in events:
             if kind == "top":
                 top_headers = payload
                 continue
+            if part is None:
+                rd.parts_incomplete = True
+                continue
+            leaf: Leaf = part
             if kind == "leaf":
                 parts += 1
                 if parts > MAX_PARTS:
@@ -529,8 +546,12 @@ def summarize(fh, is_attachment: Callable, text_cap: int) -> Dict:
                     capture_leaf[leaf.ctype] = leaf
                     captured[leaf.ctype] = bytearray()
                     leaf.want = True
-                elif leaf.ctype in done_types:
+                elif leaf.ctype in done_types or leaf.ctype.startswith("text/"):
+                    # Например, отдельная text/calendar без Content-Disposition.
                     extra_text = True
+                else:
+                    # Встроенные части без имени не проходят через извлечение вложений.
+                    rd.parts_incomplete = True
                 continue
             if kind == "data":
                 buf = captured.get(leaf.ctype)
@@ -545,9 +566,9 @@ def summarize(fh, is_attachment: Callable, text_cap: int) -> Dict:
                     leaf.want = False       # дальше тело не нужно — не гоняем порции
                 continue
             if kind == "end":
-                item = listed.pop(id(leaf), None)
-                if item is not None:
-                    item["size"] = leaf.estimated_size()
+                attachment = listed.pop(id(leaf), None)
+                if attachment is not None:
+                    attachment["size"] = leaf.estimated_size()
                 if capture_leaf.get(leaf.ctype) is leaf:
                     if bytes(captured[leaf.ctype]).strip(b" \t\r\n"):
                         done_types.add(leaf.ctype)
@@ -561,4 +582,5 @@ def summarize(fh, is_attachment: Callable, text_cap: int) -> Dict:
         events.close()
     return {"headers": top_headers, "attachments": attachments, "attachments_total": attachments_total,
             "captured": captured, "capture_leaf": capture_leaf, "cut": cut,
-            "parts_truncated": parts_truncated, "extra_text": extra_text}
+            "parts_truncated": parts_truncated, "extra_text": extra_text,
+            "headers_incomplete": rd.headers_incomplete, "parts_incomplete": rd.parts_incomplete}

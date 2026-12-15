@@ -196,6 +196,9 @@ class QueueManager:
                 self.db.delete_meta(mark["key"])
         if row is not None and row["type"] == JobType.BACKUP_ALL:
             self._restart_sequence_window(int(job_id))
+        if row is not None and row["type"] == JobType.REPLICATE:
+            from ..replica.runner import take_deletion_grant
+            take_deletion_grant(self.db, row)
         self.db.requeue_job(job_id, reset_attempts=True, clear_cancel=True)
         self._wake.set()
 

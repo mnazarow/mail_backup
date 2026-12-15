@@ -54,7 +54,11 @@ usage(){
   MA_HOST, MA_PORT         адрес и порт веб-интерфейса в новой конфигурации
   MA_START_TIMEOUT=N       сколько секунд ждать ответа веб-интерфейса (180)
   MA_START_TIMEOUT_MAX=N   если срок вышел, а служба ещё занята, — сколько ждать всего (3600)
+  MA_START_IDLE_TIMEOUT=N  допустимое время без прогресса (120 с, не меньше 20)
+  MA_ROLLBACK_TIMEOUT=N    срок ожидания прежней версии до продления (180 с)
   MA_HEALTH_URL=URL        свой адрес проверки вместо взятого из конфигурации
+  MA_SKIP_DB_BACKUP=1      при установке поверх пропустить снимок SQLite и автоматический откат базы
+  MA_KEEP_DB_BACKUP=1      сохранять копию базы и после успешного отката
   MA_SKIP_OWNER_SCAN=1     при установке поверх не обходить весь каталог данных в
                            поисках файлов с чужим владельцем (верхний уровень — всё равно)
   MA_PROGRESS_EVERY=N      раз в сколько секунд долгие шаги пишут, как идут дела (30)
@@ -149,16 +153,27 @@ ROLLED_BACK=0
 FINISHED=0            # установка доведена до конца
 UNIT_EXISTED=0        # unit-файл был до нас (например установка в другой каталог) — при откате не трогаем
 WRAPPER_CREATED=0     # команду mailarchiver создали мы
+DB_PATH=""
+DB_BACKUP_PATH=""
+NEW_STARTED=0
+REINSTALL_RESTART=0
+REINSTALL_REPLACED=0
 REINSTALL_BACKUP=""   # каталог с копией прежней установки (при переустановке)
 cleanup_on_error(){
   local ec="${1:-1}" back_rc=0 reload=0
   err "Установка прервана (код $ec)."
+  if update_released; then
+    err "Фоновая работа могла начаться. Откат не выполняется. Проверьте службу и копии в $REINSTALL_BACKUP."
+    return 1
+  fi
   if [ "$ROLLBACK_ENABLED" = "1" ] && [ "$ROLLED_BACK" = "0" ]; then
     ROLLED_BACK=1
     if [ "$FRESH_INSTALL" = "1" ]; then
       warn "Выполняю откат частичной установки…"
+      if [ -f "$SERVICE_FILE" ] && { [ "$NEW_STARTED" = 1 ] || [ "$UNIT_EXISTED" = 0 ]; }; then
+        stop_service_checked || return 1
+      fi
       if [ "$UNIT_EXISTED" = "0" ]; then
-        systemctl stop "$APP_NAME" 2>/dev/null || true
         systemctl disable "$APP_NAME" 2>/dev/null || true
         rm -f "$SERVICE_FILE" 2>/dev/null || true
         reload=1
@@ -179,26 +194,22 @@ cleanup_on_error(){
         if [ "$VENV_EXISTED" = "0" ]; then rm -rf "$VENV_DIR" 2>/dev/null || true; fi
         warn "Откат завершён. Каталог $INSTALL_DIR был до установки и оставлен на месте; каталоги данных ($DATA_DIR) и конфигурации ($CONFIG_DIR) НЕ тронуты."
       fi
-    elif [ -n "$REINSTALL_BACKUP" ] && [ -f "$REINSTALL_BACKUP/.complete" ]; then
+    elif [ "$REINSTALL_REPLACED" = 1 ]; then
       # Установка ПОВЕРХ существующей. Раньше откат здесь был выключен
       # совсем: rsync --delete уже стирал рабочий код, а при падении
       # pip install сервер оставался с наполовину обновлённым окружением
       # и без единого способа вернуться назад.
       warn "Возврат прежней установки из $REINSTALL_BACKUP…"
-      systemctl stop "$APP_NAME" 2>/dev/null || true
-      if [ -d "$REINSTALL_BACKUP/app" ]; then rm -rf "$APP_DIR"; cp -a "$REINSTALL_BACKUP/app" "$APP_DIR"; fi
-      if [ -d "$REINSTALL_BACKUP/venv" ]; then rm -rf "$VENV_DIR"; cp -a "$REINSTALL_BACKUP/venv" "$VENV_DIR"; fi
-      if [ -f "$REINSTALL_BACKUP/mailarchiver.service" ]; then
-        cp -a "$REINSTALL_BACKUP/mailarchiver.service" "$SERVICE_FILE" 2>/dev/null || true
-        reload=1
+      if ! stop_service_checked || update_released; then
+        err "Откат остановлен. Резервные копии оставлены в $REINSTALL_BACKUP."
+        return 1
       fi
-      if remove_created_relax_sandbox; then reload=1; fi
-      if [ "$reload" = "1" ]; then systemctl daemon-reload 2>/dev/null || true; fi
-      # не «служба перезапущена» вслепую: проверяем, что прежняя установка поднялась
-      SVC_STARTED_AT="$(date '+%Y-%m-%d %H:%M:%S')"
-      systemctl reset-failed "$APP_NAME" 2>/dev/null || true
-      systemctl start "$APP_NAME" 2>/dev/null || true
-      wait_service_up 60 60 || back_rc=$?    # откат: ждём минуту, без продления
+      if [ ! -f "$REINSTALL_BACKUP/.complete" ] ||
+         ! restore_installation "$REINSTALL_BACKUP/app" "$REINSTALL_BACKUP/venv" "$REINSTALL_BACKUP/mailarchiver.service" "$SERVICE_FILE"; then
+        err "Откат остановлен. Служба оставлена остановленной. Копии в $REINSTALL_BACKUP сохранены для ручного восстановления."
+        return 1
+      fi
+      rollback_start || back_rc=$?
       if [ "$back_rc" = "0" ]; then
         warn "Прежняя установка возвращена, служба работает. Копия осталась в $REINSTALL_BACKUP."
       else
@@ -208,7 +219,9 @@ cleanup_on_error(){
     else
       # установка поверх, а копия прежней не снята: прежняя не тронута, но
       # созданное этим запуском дополнение оставлять нельзя
-      if remove_created_relax_sandbox; then systemctl daemon-reload 2>/dev/null || true; fi
+      if [ "$REINSTALL_RESTART" = 1 ]; then
+        rollback_start || err "Прежняя установка не изменилась, но запустить службу не удалось."
+      fi
     fi
   fi
   err "Подробности выше. Исправьте причину и запустите скрипт заново."
@@ -249,11 +262,16 @@ backup_existing(){
   REINSTALL_BACKUP="$INSTALL_DIR/backups/reinstall_$(date +%Y%m%d_%H%M%S)"
   info "Обнаружена существующая установка. Резервная копия → $REINSTALL_BACKUP"
   warn "Для обычного обновления версии предназначен scripts/update.sh."
-  mkdir -p "$REINSTALL_BACKUP"
-  cp -a "$APP_DIR" "$REINSTALL_BACKUP/app"
-  [ -d "$VENV_DIR" ] && cp -a "$VENV_DIR" "$REINSTALL_BACKUP/venv"
-  touch "$REINSTALL_BACKUP/.complete"   # метка «копия снята полностью»
-  systemctl stop "$APP_NAME" 2>/dev/null || true
+  mkdir -p "$INSTALL_DIR/backups"
+  chmod 700 "$INSTALL_DIR/backups"
+  mkdir -m 700 "$REINSTALL_BACKUP"
+  if systemctl is-active --quiet "$APP_NAME"; then REINSTALL_RESTART=1; fi
+  if ! stop_service_checked; then REINSTALL_RESTART=0; exit 1; fi
+  backup_code "$REINSTALL_BACKUP/app"
+  if [ -d "$VENV_DIR" ]; then cp -a "$VENV_DIR" "$REINSTALL_BACKUP/venv"; fi
+  if [ -f "$SERVICE_FILE" ]; then cp -a "$SERVICE_FILE" "$REINSTALL_BACKUP/mailarchiver.service"; fi
+  touch "$REINSTALL_BACKUP/.complete"
+  REINSTALL_REPLACED=1
   ok "Резервная копия создана."
 }
 
@@ -452,9 +470,7 @@ copy_source(){
   else
     # Без rsync: раньше ошибка копирования глоталась («|| true»), и установка
     # рапортовала «успешно» на старом коде.
-    rm -rf "$APP_DIR"/mailarchiver
-    cp -a "$SRC_DIR"/. "$APP_DIR"/ || { err "Не удалось скопировать файлы в $APP_DIR."; exit 1; }
-    rm -rf "$APP_DIR/venv" "$APP_DIR/.git" "$APP_DIR/data" "$APP_DIR/wheels" 2>/dev/null || true
+    copy_source_without_rsync || { err "Не удалось скопировать файлы в $APP_DIR."; exit 1; }
   fi
   # (каталог wheels в установку не копируется: пакеты нужны только pip)
   # Права исходников (их принёс rsync -a / cp -a) приводим к своим: см. common.sh.
@@ -543,10 +559,6 @@ write_config(){
 
 install_service(){
   info "Установка службы systemd…"
-  # прежний unit сохраняем для отката (переустановка поверх)
-  if [ -n "$REINSTALL_BACKUP" ] && [ -f "$SERVICE_FILE" ]; then
-    cp -a "$SERVICE_FILE" "$REINSTALL_BACKUP/mailarchiver.service" || true
-  fi
   if [ -f "$APP_DIR/systemd/mailarchiver.service" ]; then
     render_unit "$APP_DIR/systemd/mailarchiver.service"
   else
@@ -616,9 +628,19 @@ start_service(){
   info "Пробный импорт веб-приложения от имени службы…"
   check_app_import || exit 1
 
+  if [ "$FRESH_INSTALL" != 1 ]; then
+    DB_BACKUP_PATH="$REINSTALL_BACKUP/database"
+    verify_service_data || exit 1
+    backup_database || exit 1
+    begin_update || exit 1
+  fi
   info "Запуск службы…"
   local rc=0
   start_service_checked || rc=$?
+  if [ "$FRESH_INSTALL" != 1 ]; then
+    [ "$rc" = 0 ] || exit 1
+    release_update || exit 1
+  fi
   case "$rc" in
     0) ok "Служба запущена, веб-интерфейс отвечает." ;;
     2) warn "Служба работает, но подтвердить доступность веб-интерфейса не удалось — проверьте вручную." ;;
@@ -678,6 +700,11 @@ main(){
   if [ ! -d "$APP_DIR" ]; then FRESH_INSTALL=1; fi
   if [ -d "$VENV_DIR" ]; then VENV_EXISTED=1; fi
   if [ -f "$SERVICE_FILE" ]; then UNIT_EXISTED=1; fi
+  if [ "$FRESH_INSTALL" = 1 ]; then
+    check_update_paths "$DATA_DIR" || exit 1
+  else
+    check_existing_paths || exit 1
+  fi
   ROLLBACK_ENABLED=1
   if system_python_ready; then
     info "Установка без сети: $PYTHON с модулями venv и ensurepip уже есть — менеджер пакетов не вызывается (необязательные pst-utils, rsync и ssh при необходимости установите сами)."

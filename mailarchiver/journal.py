@@ -582,7 +582,7 @@ def status(svc) -> Dict:
     out["tls"] = bool(srv is not None and srv.ssl_context is not None)
     out["enabled"] = bool(svc.rt("journal", "enabled"))
     folder = str(svc.rt("journal", "folder") or "Журнал")
-    out["in_archive"] = int(svc.db.scalar("SELECT COUNT(*) FROM messages WHERE folder=?", (folder,)) or 0)
+    out["in_archive"] = int(svc.db.scalar("SELECT SUM(messages) FROM folder_totals WHERE folder=?", (folder,)) or 0)
     return out
 
 

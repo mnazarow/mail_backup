@@ -16,6 +16,15 @@ POLL_SECONDS = 2.0
 TIMEOUT_SECONDS = 10.0
 LOST_EXIT = 75
 _active: Coordinator | None = None
+UPDATE_MARKER = ".mailarchiver-update-pending"
+
+
+def require_update_complete(data_dir: str) -> None:
+    try:
+        os.lstat(os.path.join(data_dir, UPDATE_MARKER))
+    except FileNotFoundError:
+        return
+    raise StorageError("Ожидается подтверждение обновления MailArchiver.")
 
 
 class ArchiveLock:

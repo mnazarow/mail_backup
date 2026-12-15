@@ -304,6 +304,7 @@ def storage_convert(request: Request, body: StorageConvertBody, user: dict = Dep
 # =====================================================================
 class ReplicaRunBody(BaseModel):
     allow_mass_delete: bool = False
+    deletion_token: str = Field("", max_length=64)
     verify: bool = False
 
 
@@ -357,7 +358,11 @@ def replica_run(request: Request, body: ReplicaRunBody, user: dict = Depends(aut
         return {"ok": True, "job_id": job["id"], "already": True}
     params = {"by": user["username"]}
     if body.allow_mass_delete:
+        from ..replica.runner import pending_deletion
+        if not pending_deletion(svc.db, body.deletion_token):
+            raise ValidationError("Разрешение на удаление устарело. Запустите копирование без разрешения.")
         params["allow_mass_delete"] = True
+        params["deletion_token"] = body.deletion_token
     if body.verify:
         params["verify"] = True
     job_id = svc.queue.enqueue(JobType.REPLICATE, None, params, priority=4, created_by=user["username"])

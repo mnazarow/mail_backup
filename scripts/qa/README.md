@@ -8,6 +8,22 @@
 ## Регрессии резервного копирования и аналитики
 
 ```sh
+python -m pytest -q tests/test_update_readiness.py tests/test_insight_migrations.py \
+    tests/test_retention_continuity.py tests/test_replica_confirmation.py
+```
+
+Тест готовности поднимает Uvicorn на свободном порту 127.0.0.1. Обе пробы выполняет
+функция из `scripts/common.sh`. Отдельно проверяются остановка во время подготовки,
+возврат SQLite с заданием IMAP, отказ после разрешения очереди, таймаут блокировки
+PostgreSQL и продолжение миграции после прерванной порции.
+
+Для `tests/test_install_scripts.py` нужен одноразовый Linux-стенд с правами root,
+пользователем nobody и `runuser`. Задайте `MA_REQUIRE_SCRIPT_TESTS=1`, чтобы
+не пропустить этот набор при неверном окружении. Тесты имитируют systemd,
+смену PID, долгий запуск с паузами, отказ остановки, утрату снимка и ошибки
+возврата виртуального окружения. Внешние стенды описаны в `tests/integration`.
+
+```sh
 python -m pytest -q tests/test_safety_regressions.py tests/test_pg_continuity.py \
     tests/test_imap_reliability.py tests/test_imap_edge_cases.py \
     tests/test_replica_integrity.py tests/test_replica_transport_safety.py \

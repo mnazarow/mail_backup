@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 
@@ -38,8 +39,10 @@ from .push_api import router as push_router
 from .server_api import router as server_router
 from .proxy import SECURITY_HEADERS, BodyLimitMiddleware, ProxyHeadersMiddleware, SecurityHeadersMiddleware
 from .ws import router as ws_router
+from .update import PendingUpdate, UpdateMiddleware
 
 log = get_logger("web")
+UPDATE_PREPARE_PROTOCOL = 1
 
 
 def _asset_tag() -> str:
@@ -111,17 +114,36 @@ async def lifespan(app: FastAPI):
     setup_logging(cfg.log_dir, level=str(cfg.logging_cfg.get("level", "INFO")),
                   to_stdout=bool(cfg.logging_cfg.get("to_stdout", True)))
     services = Services(cfg)
-    # ключ шифрования (если шифрование включено в config.yaml, а ключа ещё нет)
-    # создаёт только сама служба — от своего пользователя
-    services.setup(generate_key=True)
-    services.start()
-    app.state.services = services
-    for warning in getattr(cfg, "warnings", []) or []:
-        log.warning("Конфигурация: %s", warning)
-    log.info("%s %s готов к работе (data_dir=%s)", APP_TITLE, __version__, cfg.data_dir)
+    task = None
+
+    def activate():
+        try:
+            services.start()
+            log.info("%s %s готов к работе (data_dir=%s)", APP_TITLE, __version__, cfg.data_dir)
+        finally:
+            # При обновлении запуск идёт в отдельном потоке.
+            services.db.close()
+
     try:
+        cfg.ensure_dirs()
+        pending = PendingUpdate(cfg.data_dir)
+        preparing = pending.marker is not None
+        app.state.pending_update = pending if preparing else None
+        log.info("%s %s. Подготовка базы данных.", APP_TITLE, __version__)
+        services.setup(generate_key=True, prepare_update=preparing)
+        app.state.services = services
+        for warning in getattr(cfg, "warnings", []) or []:
+            log.warning("Конфигурация: %s", warning)
+        if preparing:
+            log.info("База подготовлена. Ожидаю подтверждения update.sh. Задания приостановлены.")
+            task = asyncio.create_task(pending.activate(app, activate))
+        else:
+            activate()
         yield
     finally:
+        if task is not None:
+            pending.stopping.set()
+            await task
         services.stop()
 
 
@@ -189,6 +211,7 @@ def create_app() -> FastAPI:
     app.add_middleware(ProxyHeadersMiddleware, settings_getter=_proxy_settings,
                        trusted=_cfg.server.get("trusted_proxies", "127.0.0.1, ::1"),
                        enabled=bool(_cfg.server.get("behind_proxy", False)))
+    app.add_middleware(UpdateMiddleware)
 
     # групповые действия — раньше общих путей /accounts/{id}: «bulk» не номер ящика
     from .control_api import router as control_router
