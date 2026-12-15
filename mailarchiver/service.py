@@ -69,6 +69,9 @@ class Services:
         check_service(self.cfg)
         self.cfg.ensure_dirs()
         self.db.init_schema(partition_terms=self.cfg.get("search", "distributed_vectors"))
+        if self.db.is_pg:
+            from .volume_move import finish_move
+            finish_move(self.db, self.cfg.data_dir)
         # Настройки из раздела «Настройки» (БД) перекрывают config.yaml. Раньше
         # параметры хранилища брались только из файла, и переключатели «Сжимать
         # письма», fsync, «Минимум свободного места», «Проверять после записи»

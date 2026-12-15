@@ -36,6 +36,7 @@ class LocalAnalysis(BaseModel):
     account_id: Optional[int] = Field(default=None, ge=1, le=_MAX_ID)
     department: str = Field(default="", max_length=256)
     only: str = Field(default="", max_length=20)
+    full_history: bool = False
     days: int = Field(default=30, ge=0, le=3660)
     limit: int = Field(default=50, ge=1, le=300)
 

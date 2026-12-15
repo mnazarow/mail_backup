@@ -42,6 +42,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y tesseract-ocr-eng tesseract-ocr poppler-utils
           python scripts/qa/local_model.py --ocr
+          python scripts/qa/insight_quality.py
+          python scripts/qa/insight_quality.py scripts/qa/insight_holdout.json
       - name: Проверка типов новых модулей
         run: >-
           python -m mypy --ignore-missing-imports --follow-imports=silent --check-untyped-defs
@@ -56,7 +58,8 @@ jobs:
           mailarchiver/coordination.py mailarchiver/coordinator.py mailarchiver/audit_worm.py
           mailarchiver/kms_wrap.py mailarchiver/insight_kpi.py mailarchiver/insight_staff.py
           mailarchiver/disaster_drill.py mailarchiver/disaster_native.py mailarchiver/volume_move.py
-          scripts/qa/endurance.py
+          scripts/qa/endurance.py scripts/qa/insight_quality.py
+          mailarchiver/insight_language.py mailarchiver/replica/integrity.py
       - name: Проверка документов и локализации
         run: |
           python -m pytest -q tests/test_docs_generated.py tests/test_i18n.py

@@ -126,6 +126,7 @@ class DirTarget(ReplicaTarget):
             raise ReplicaError(f"Путь к папке для копии должен быть абсолютным: «{root}».",
                                hint="Например /mnt/backup/mailarchiver.")
         self.root = os.path.normpath(root)
+        self._identity: Optional[Tuple[int, int]] = None
 
     def describe(self) -> str:
         return self.root
@@ -144,6 +145,11 @@ class DirTarget(ReplicaTarget):
                         "доступ: sudo systemctl edit mailarchiver → [Service] ProtectHome=read-only и "
                         f"ReadWritePaths={self.root}.")
             raise ReplicaError(f"Папка для копии не найдена: {self.root}.", hint=hint, retryable=True)
+        st = os.stat(self.root)
+        identity = st.st_dev, st.st_ino
+        if self._identity is not None and self._identity != identity:
+            raise ReplicaError("Каталог внешней копии сменился во время работы. Проверьте подключение диска.")
+        self._identity = identity
 
     def read_marker(self) -> Optional[dict]:
         self._require_root()
@@ -182,6 +188,7 @@ class DirTarget(ReplicaTarget):
         return not [n for n in os.listdir(self.root) if n not in ("lost+found",)]
 
     def put(self, rel: str, local_path: str) -> int:
+        self._require_root()
         dest = self._abs(rel)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         tmp = dest + ".part"
@@ -202,6 +209,7 @@ class DirTarget(ReplicaTarget):
         return st.st_size
 
     def delete(self, rels: List[str]) -> List[str]:
+        self._require_root()
         failed = []
         for rel in rels:
             try:
@@ -240,7 +248,10 @@ class DirTarget(ReplicaTarget):
         return [unescape_component(n) for n in entries if stat.S_ISDIR(os.stat(os.path.join(base, n)).st_mode)]
 
     def digest(self, rel: str) -> str:
-        return file_sha256(self._abs(rel))
+        path = self._abs(rel)
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            raise ReplicaError(f"Вместо файла в копии найден объект другого типа: {rel}")
+        return file_sha256(path)
 
     def get(self, rel: str, dest: str) -> int:
         src = self._abs(rel)
@@ -509,10 +520,10 @@ class RsyncTarget(ReplicaTarget):
         return self._tmp
 
     def read_marker(self) -> Optional[dict]:
-        local = os.path.join(self._tmpdir(), "marker.json")
+        # rsync может пропустить файл с теми же длиной и временем изменения.
+        local = os.path.join(tempfile.mkdtemp(dir=self._tmpdir()), "marker.json")
         code, out = self.run([self.remote_path(MARKER_NAME), local], what="чтение метки")
-        if code == 23 and ("no such file" in out.lower() or "failed: no such" in out.lower()
-                           or "change_dir" in out.lower() or "link_stat" in out.lower()):
+        if code == 23 and "no such file" in out.lower():
             return None
         if code != 0:
             raise self._fail(code, out, "чтение метки")
@@ -541,7 +552,7 @@ class RsyncTarget(ReplicaTarget):
 
     def is_empty(self) -> bool:
         code, out = self.run(["--list-only", self.remote_path() + "/"], what="просмотр папки")
-        if code == 23:
+        if code == 23 and "no such file" in out.lower():
             return True                      # папки ещё нет — rsync её создаст
         if code != 0:
             raise self._fail(code, out, "просмотр папки")
@@ -590,6 +601,22 @@ class RsyncTarget(ReplicaTarget):
         if code != 0:
             raise self._fail(code, out, rel)
         return os.path.getsize(local_path)
+
+    def fetch_files(self, rels, folder, *, cancel=None) -> None:
+        """Получить конкретные обычные файлы в пустой каталог, без масок в адресе SSH."""
+        with tempfile.NamedTemporaryFile(dir=self._tmpdir()) as names:
+            for rel in rels:
+                if "\x00" in rel or any(p in ("", ".", "..") for p in rel.replace("\\", "/").split("/")):
+                    raise ReplicaError("Недопустимый путь файла для сверки rsync.")
+                names.write(os.fsencode(rel) + b"\0")
+            names.flush()
+            code, out = self.run(["--from0", "--files-from=" + names.name, self.remote_path() + "/", folder + "/"],
+                                 cancel=cancel, what="обратное чтение копии")
+        if code == -1:
+            from ..errors import JobCancelled
+            raise JobCancelled("Обратное чтение копии прервано.")
+        if code:
+            raise self._fail(code, out, "обратное чтение копии")
 
     def close(self) -> None:
         if self._tmp:

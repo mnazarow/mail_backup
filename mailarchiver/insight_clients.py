@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from itertools import groupby
 
+from . import insight_language as language
 from . import insight_text, insights, replies, search
 from .errors import ValidationError
 
@@ -15,11 +16,10 @@ DAY = 86400
 # Идём по индексу (peer,ts,id). Каждая страница списка ограничена числом рассматриваемых адресов.
 _SCAN = 300
 _BATCH = 400
-_COMPLAINT = re.compile(r"\b(?:жалоб\w*|претензи\w*|недовол\w*|рекламаци\w*|complain\w*|unhappy)\b", re.I)
 _OFFER = re.compile(r"\b(?:коммерческ\w+\s+предложени\w*|кп|смет[ауые]|quotation|price quote|proposal)\b", re.I)
 FOCUS = {"", "dormant", "unanswered", "repeat_complaint", "offer", "promise", "review", "forgotten",
-         "risk", "repeat", "lost", "silent", "open_complaint"}
-KIND = {"", "complaint", "offer", "promise", "review", "unanswered"}
+         "risk", "repeat", "lost", "silent", "open_complaint", "unresolved", "leaving", "delay", "evidence"}
+KIND = {"", "complaint", "offer", "promise", "review", "unanswered", "unresolved", "leaving", "delay", "evidence"}
 _STATUSES = {"promise": {"pending", "kept", "cancelled", "dismissed"},
              "complaint": {"pending", "resolved", "dismissed"}}
 
@@ -50,6 +50,7 @@ def _messages(svc, peers, end, read_text, *, message_id=None):
     sql = (
         "SELECT r.id,r.account_id,r.peer,r.mid,r.dir,r.ts,r.root,r.parent,m.subject,m.folder,a.name AS mailbox,"
         "p.status AS promise_status,p.revision AS promise_rev,z.status AS complaint_status,z.revision AS complaint_rev,"
+        "c.sla_seconds,c.due_at,c.business,c.calendar,c.reopens,c.transfers,"
         f"c.id AS card_id,c.waiting_since,c.state,c.owner,c.closed_at,{field} AS body "
         "FROM reply_msgs r JOIN messages m ON m.id=r.id JOIN accounts a ON a.id=r.account_id "
         "LEFT JOIN insight_reviews p ON p.message_id=r.id AND p.signal='promise' "
@@ -79,12 +80,28 @@ def _messages(svc, peers, end, read_text, *, message_id=None):
         cursor = (r["peer"], r["ts"], r["id"])
 
 
+def _delay(row, now, calendars):
+    """Факты о текущей просрочке. Владелец и передачи видны на момент расчёта."""
+    start = row["waiting_since"]
+    elapsed = insights._seconds(row["calendar"], start, now, calendars) if row["business"] else now - start
+    late = elapsed > row["sla_seconds"]
+    deadline = row["due_at"] is not None and now > row["due_at"]
+    if not late and not deadline:
+        return []
+    return [key for key, present in (("sla", late), ("deadline", deadline), ("owner", not row["owner"]),
+                                     ("handoff", row["transfers"]), ("reopened", row["reopens"])) if present]
+
+
 def _history(rows, since, now, tz, idle_days, *, details=False, kind="", offset=0, limit=50):
     """Письма поступают от новых к старым. Поздние входящие закрывают предложения своей цепочки."""
     seen, cards, mailboxes, waiting = set(), set(), set(), set()
     activity: defaultdict[str, Counter] = defaultdict(Counter)
     later: dict[int, int] = {}
     counts: Counter[str] = Counter()
+    problems: Counter[str] = Counter()
+    delays: Counter[str] = Counter()
+    calendars: dict[str, replies.Schedule] = {}
+    context = language.FollowUps()
     items = []
     anchor = peer = last = None
     previous = since - (now + 1 - since) if since is not None else None
@@ -122,15 +139,30 @@ def _history(rows, since, now, tz, idle_days, *, details=False, kind="", offset=
                 age = now - row["waiting_since"]
                 counts["forgotten"] += int(not row["owner"] and age >= 3 * DAY)
                 counts["lost"] += int(age >= 7 * DAY)
-        body = insight_text._SIGN.split(search.strip_quotes(row["body"] or ""), 1)[0]
+        delay = _delay(row, now, calendars) if unanswered else []
+        delays.update(delay)
+        counts["delay"] += bool(delay)
+        value, body = language.message_text(row["subject"], row["body"])
         counts["with_body"] += bool(body)
-        value = (row["subject"] or "")[:512] + "\n" + body
-        complaint = incoming and bool(_COMPLAINT.search(value))
+        signals = language.signals(value) if incoming else {}
+        complaint = incoming and signals["complaint"]
+        pending = row["complaint_status"] in (None, "pending") and row["state"] not in insights.CLOSED
+        leaving = incoming and signals["leaving"] and pending
+        unresolved = complaint and pending
+        counts["leaving"] += leaving
+        counts["unresolved"] += unresolved
+        if unresolved:
+            topics = insight_text._terms(value)[1]
+            topics.pop("Претензия", None)
+            problems.update(topics.keys())
         offer = (not incoming and bool(_OFFER.search(value)) and now - ts >= 3 * DAY
                  and not row["closed_at"] and later.get(row["mid"], 0) <= ts and later.get(row["root"], 0) <= ts)
         promises = []
-        if insight_text._PROMISE.search(value):
+        if language._INTENT.search(value):
             promises = insight_text._annotate(row, value, now, tz)["promises"]
+        context.inspect(row, value, promises)
+        evidence = any("evidence" in p for p in promises)
+        counts["evidence"] += evidence
         if row["promise_status"] not in (None, "pending"):
             for p in promises:
                 p["check"] = False
@@ -141,6 +173,8 @@ def _history(rows, since, now, tz, idle_days, *, details=False, kind="", offset=
         counts["promises"] += len(promises)
         counts["review"] += sum(bool(v["check"]) for v in promises)
         if not details or (kind and not {"complaint": complaint, "offer": offer, "review": review,
+                                         "delay": delay, "leaving": leaving, "unresolved": unresolved,
+                                         "evidence": evidence,
                                          "promise": bool(promises), "unanswered": unanswered}[kind]):
             continue
         counts["matched"] += 1
@@ -149,17 +183,21 @@ def _history(rows, since, now, tz, idle_days, *, details=False, kind="", offset=
             reviews = {k: {"status": row[k+"_status"] or "pending", "revision": row[k+"_rev"] or 0}
                        for k, present in (("complaint", complaint), ("promise", promises)) if present}
             items.append(dict(item, promises=promises, complaint=complaint, offer=offer, unanswered=unanswered,
-                              reviews=reviews))
+                              delay=delay, leaving=leaving, unresolved=unresolved, reviews=reviews))
     if last is None:
         return None
     silent = bool(counts["previous_incoming"] and not counts["current"])
     risks = [key for key, condition in (("lost", counts["lost"]), ("forgotten", counts["forgotten"]),
              ("review", counts["review"]), ("repeat_complaint", counts["open_complaints"] >= 2),
-             ("offer", counts["offers"]), ("silent", silent)) if condition]
+             ("offer", counts["offers"]), ("silent", silent), ("leaving", counts["leaving"]),
+             ("delay", counts["delay"] and not counts["lost"] and not counts["forgotten"])) if condition]
     return dict(anchor=anchor, peer=peer, last=last, incoming=counts["incoming"], outgoing=counts["outgoing"],
                 current=counts["current"], previous=counts["previous"] if since is not None else None,
                 cards=len(cards), accounts=sorted(mailboxes), unanswered=counts["unanswered"],
                 repeat=len(cards) > 1, lost=counts["lost"], silent=silent, risks=risks,
+                delay=counts["delay"], delay_reasons=dict(delays), leaving=counts["leaving"],
+                unresolved=counts["unresolved"], repeat_topics={k: v for k, v in problems.most_common() if v >= 2},
+                evidence=counts["evidence"],
                 open_complaints=counts["open_complaints"],
                 forgotten=counts["forgotten"], complaints=counts["complaints"], offers=counts["offers"],
                 promises=counts["promises"], review=counts["review"], with_body=counts["with_body"],
@@ -206,7 +244,8 @@ def _matches(data, focus):
         "offer": data["offers"], "promise": data["promises"], "review": data["review"],
         "unanswered": data["unanswered"], "forgotten": data["forgotten"], "lost": data["lost"],
         "repeat": data["repeat"], "risk": data["risks"], "open_complaint": data["open_complaints"],
-        "silent": data["silent"]}[focus])
+        "silent": data["silent"], "delay": data["delay"], "evidence": data["evidence"],
+        "leaving": data["leaving"], "unresolved": data["unresolved"]}[focus])
 
 
 def _domain_sql(db):
@@ -226,7 +265,8 @@ def _companies(svc, where, args, since, now, limit, focus, idle_days, read):
     selected = [r[0] for r in domains[:limit]]
     groups: defaultdict[str, Counter] = defaultdict(Counter)
     columns = ("incoming", "outgoing", "current", "previous", "cards", "unanswered", "forgotten", "lost",
-               "complaints", "open_complaints", "offers", "promises", "review", "repeat", "silent", "dormant")
+               "complaints", "open_complaints", "offers", "promises", "review", "repeat", "silent", "dormant",
+               "delay", "evidence", "leaving", "unresolved")
     last_peer = ""
     while selected:
         marks = ",".join("?" * len(selected))

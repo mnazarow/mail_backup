@@ -218,6 +218,20 @@ def _record_trial(svc, store, aid, result):
     assurance.trial(svc, aid, store, result)
 
 
+def _attempt_trial(svc, store, aid, root, point, cancelled):
+    # При сбое или прерывании не показывать прежнюю квитанцию как текущую.
+    # Неудачная проверка старой точки не должна отменять проверку новой.
+    current = f"history_trial_{store}_{aid}"
+    proof = f"history_proof:{store}:{aid}:{point}"
+    with svc.db.transaction() as conn:
+        conn.execute("DELETE FROM meta WHERE key=? AND value=(SELECT value FROM meta WHERE key=?)",
+                     (current, proof))
+        conn.execute("DELETE FROM meta WHERE key=?", (proof,))
+    result = _trial(svc, aid, root, point, cancelled)
+    _record_trial(svc, store, aid, result)
+    return result
+
+
 def _proof(svc, store, aid, value, source, point=None):
     try:
         saved = json.loads(value)
@@ -277,8 +291,7 @@ def _capture(ctx, aid, keys):
                 if not verification["ok"]:
                     raise StorageError("Новая версия не прошла проверку.")
             if cfg["trial_after"]:
-                trial = _trial(svc, aid, root, entry["point"], ctx.is_cancelled)
-                _record_trial(svc, key, aid, trial)
+                trial = _attempt_trial(svc, key, aid, root, entry["point"], ctx.is_cancelled)
                 if trial["seconds"] > cfg["rto_minutes"] * 60:
                     errors.append(key)
                     ctx.event("WARNING", "Время пробного восстановления превысило заданное RTO.")
@@ -341,8 +354,7 @@ def run_job(ctx):
                 "final_status": JobStatus.PARTIAL if result['conflicts'] else JobStatus.SUCCESS}
     root, peers = select(svc, args["store"])
     if op == "trial":
-        result = _trial(svc, aid, root, args["point"], ctx.is_cancelled)
-        _record_trial(svc, args["store"], aid, result)
+        result = _attempt_trial(svc, args["store"], aid, root, args["point"], ctx.is_cancelled)
         return {**result, "summary": f"Восстановлено и проверено во временном ящике: {result['verified']}."}
     if op not in ("verify", "heal"):
         raise ValidationError("Неизвестный вид проверки.")
@@ -411,15 +423,29 @@ def health(svc):
     target = cfg['rpo_hours'] * 3600
     mapping = roots(svc)
     coverage = _coverage(svc, mapping)
+    available = {key: _available(svc, root) for key, root in mapping.items()}
     sources = {r["id"]: svc.db._imap_key(r["host"], r["port"], r["username"], r["server_id"])
                for r in svc.db.query("SELECT id,host,port,username,server_id FROM accounts")}
     evidence = {r['key']: r['value'] for r in svc.db.query(
         "SELECT key,value FROM meta WHERE key LIKE 'history_capture_%' OR key LIKE 'history_trial_%'")}
-    protected = 0
+    protected = checked = restored = 0
     held = {r[0] for r in svc.db.query("SELECT account_id FROM assurance_gate")}
+    checks = {r[0]: r[1] for r in svc.db.query(
+        "SELECT account_id, MAX(id) FROM assurance_log WHERE kind='check' GROUP BY account_id")}
     for item in accounts:
         aid = item["id"]
         item["cleanup_blocked"] = aid in held
+        item.update(checked_at=None, integrity_ok=False, trial_at=None)
+        if aid in checks:
+            row = svc.db.query_one("SELECT * FROM assurance_log WHERE id=?", (checks[aid],))
+            if row:
+                try:
+                    check = assurance._open(svc, aid, row)
+                    item["checked_at"] = check.get("checked_at")
+                    item["integrity_ok"] = bool(aid not in held and check.get("complete")
+                                                and not check.get("needs_strong") and assurance._fresh(svc, aid, check))
+                except ValidationError:
+                    item["integrity_ok"] = False
         item["versions"] = {}
         for key in mapping:
             try:
@@ -430,22 +456,28 @@ def health(svc):
                     or not latest.get("index_sha256") or not latest.get("point")):
                 latest = {}
             test = _proof(svc, key, aid, evidence.get(f"history_trial_{key}_{aid}"), sources.get(aid), latest) if latest else None
+            if test and test.get("at") and available[key]:
+                item["trial_at"] = max(item["trial_at"] or "", test["at"])
             item["versions"][key] = {"last_capture": latest.get("created_at"), "point": latest.get("point"),
                                      "trial": test, "cold": coverage.get((key, aid))}
         last = monitoring._parse_iso(item["complete_at"])
         item["age"] = int((now-last).total_seconds()) if last and last <= now else None
-        item["in_time"] = item["age"] is not None and item["age"] <= target
+        item["fresh_copy"] = item["age"] is not None and item["age"] <= target
+        item["in_time"] = item["fresh_copy"] and not item["cleanup_blocked"]
         protected += int(item["enabled"] and item["in_time"])
+        checked += int(item["enabled"] and item["integrity_ok"])
+        restored += int(bool(item["enabled"] and item["trial_at"]))
     daily = max(0, monitoring._daily_growth(svc, 28))
     disk = state["disk"]
     measured = assurance.disk_rate(svc, disk)
     growth = daily if measured is None else measured
     return {"daily_disk": measured, "accounts": accounts, "in_time": protected, "enabled": state["accounts"]["enabled"],
+            "checked": checked, "trial_passed": restored,
             "messages": state["accounts"]["messages"], "bytes": state["accounts"]["bytes"],
             "rpo_hours": cfg["rpo_hours"], "rto_minutes": cfg["rto_minutes"],
             "encryption": state["encryption"], "last_drill": state["drill"],
             "replica": {k: state['replica'][k] for k in ("enabled", "target", "last_ok", "last_verify")},
-            "history": [{"id": k, "path": str(v), "available": _available(svc, v)} for k, v in mapping.items()],
+            "history": [{"id": k, "path": str(v), "available": available[k]} for k, v in mapping.items()],
             "cron": cfg["cron"], "disk": disk, "daily_input": round(daily),
             "forecast": [{"days": d, "input_bytes": round(d*daily), "free_after": round(disk["free"]-d*growth)}
                          for d in (30, 90, 365)], "pending_cleanup": svc.db.scalar("SELECT COUNT(*) FROM retention_batches"),

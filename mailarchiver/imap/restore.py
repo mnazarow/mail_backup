@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -22,6 +23,7 @@ from ..errors import (ImapConnectionError, ImapTimeoutError, JobCancelled, MailA
 from ..logging_setup import get_logger
 from ..models import Account
 from ..storage import MaildirStore
+from ..util import sha256_hex
 from .client import ConnectOptions, ImapConnection, ReconnectingSession
 
 log = get_logger("restore")
@@ -82,6 +84,39 @@ def _normalize_message_id(value: str) -> str:
     if mid.startswith("<") and mid.endswith(">"):
         mid = mid[1:-1].strip()
     return mid
+
+
+def _append_outcome(conn: ImapConnection, folder: str, before: dict, digest: str) -> Optional[bool]:
+    """После обрыва APPEND вернуть True при подтверждении, False при неизменном UIDNEXT.
+
+    Если доказательств недостаточно, повтор записи запрещён. Проверяются только
+    новые UID, поэтому уже существовавшая до операции копия не засчитывается.
+    """
+    validity, start = before.get("validity"), before.get("next")
+    if (type(start) is not int or type(validity) is not int
+            or not 0 < start < 2**32 or not 0 < validity < 2**32):
+        return None
+    try:
+        current = conn.select(folder, readonly=True)
+        end = current["uidnext"]
+        if current["uidvalidity"] != validity or end < start or end > 0xffffffff:
+            return None
+        if end == start:
+            return False
+        # После долгого перерыва не скачивать весь ящик ради сверки одной операции.
+        if end - start > 1000:
+            return None
+        candidates = conn.search(["UID", f"{start}:{end-1}"])
+        if not candidates or any(not start <= uid < end for uid in candidates):
+            return None
+        for msg in conn.fetch_messages(candidates):
+            if msg.get("raw") and sha256_hex(msg["raw"]) == digest:
+                return True
+    except (ImapConnectionError, ImapTimeoutError):
+        raise
+    except MailArchiverError:
+        return None
+    return None
 
 
 class _DuplicateIndex:
@@ -181,6 +216,7 @@ class RestoreResult:
     #: почему восстановление остановлено досрочно (квота ящика и т.п.)
     stopped: str = ""
     reconnects: int = 0
+    append_uncertain: bool = False
 
     def add_error(self, text: str) -> None:
         self.errors += 1
@@ -240,8 +276,11 @@ class RestoreEngine:
             if cancel_cb and cancel_cb():
                 raise JobCancelled("Восстановление отменено пользователем.")
 
+        if account.id is None:
+            raise ValidationError("Не указан ящик назначения.")
         source_id = int(source_account_id or account.id)
         start_done = int(resume.get("done") or 0) if resume else 0
+        pending = resume.get("append") if resume and not dry_run else None
         if message_ids is not None:
             # Отдельные письма: в индексе их ищем по id и только в архиве ящика-источника.
             wanted = sorted({int(i) for i in message_ids})
@@ -272,7 +311,7 @@ class RestoreEngine:
         if progress_cb:
             progress_cb(min(start_done, result.total), result.total, "Подготовка", 0, 0.0)
 
-        if not result.total:
+        if not result.total and not pending:
             return result
 
         per_message_events = [0]
@@ -289,9 +328,8 @@ class RestoreEngine:
                         account.name, msg)
 
         session = ReconnectingSession(account, self.options, emit, check_cancel)
-        session.open()
+        conn = session.open()
         try:
-            conn = session.conn
             conn.list_folders()
             delimiter = conn.delimiter
             ensured: set = set()
@@ -304,13 +342,14 @@ class RestoreEngine:
             def checkpoint(folder_idx: int, row_id: int) -> None:
                 if checkpoint_cb is None or dry_run:
                     return
-                try:
-                    checkpoint_cb({"folder_idx": folder_idx, "last_id": row_id, "done": done,
-                                   "bytes": bytes_done, "restored": result.restored, "skipped": result.skipped,
-                                   "errors": result.errors,
-                                   "dup_check_unavailable": result.dup_check_unavailable})
-                except Exception:  # noqa: BLE001 — отметка не должна ронять восстановление
-                    log.exception("[restore %s] не удалось записать отметку продолжения", account.name)
+                # Сбой отметки прерывает прогон. Следующий запуск должен сверить
+                # последнюю незавершённую запись до любого нового APPEND.
+                state = {"folder_idx": folder_idx, "last_id": row_id, "done": done,
+                         "bytes": bytes_done, "restored": result.restored, "skipped": result.skipped,
+                         "errors": result.errors, "dup_check_unavailable": result.dup_check_unavailable}
+                if pending:
+                    state["append"] = pending
+                checkpoint_cb(state)
 
             for folder_idx, row in messages:
                 check_cancel()
@@ -329,6 +368,8 @@ class RestoreEngine:
                 try:
                     raw = self.store.read_verified(source_id, row)
                 except MailArchiverError as exc:
+                    if pending:
+                        raise ValidationError("Не удалось сверить исходное письмо незавершённого APPEND.") from exc
                     result.add_error(f"{row['stored_path']}: {exc.message}")
                     emit_msg("ERROR", f"Файл копии недоступен: {exc.message}")
                     # письмо обработано (пусть и с ошибкой) — иначе прогресс-бар
@@ -339,20 +380,55 @@ class RestoreEngine:
 
                 flags = sanitize_flags_for_append((row["flags"] or "").split(","))
                 msg_time = self._iso_to_dt(row["internaldate"])
+                digest = row["sha256"] or sha256_hex(raw)
+                token = sha256_hex(json.dumps([source_id, row["id"], digest, account.id, account.host,
+                                                account.port, account.username, account.server_id, target]).encode())
+                if pending and (not isinstance(pending, dict) or pending.get("token") != token):
+                    raise ValidationError("Изменилось письмо или назначение незавершённого APPEND. "
+                                          "Проверьте результат предыдущего восстановления.")
+
+                def begin_append(unchecked):
+                    nonlocal pending
+                    status = conn.folder_status(target) or {}
+                    pending = {"token": token, "validity": status.get("uidvalidity"),
+                               "next": status.get("uidnext"), "unchecked": unchecked}
+                    checkpoint(folder_idx, row["id"] - 1)
+
                 outcome = None
-                for _attempt in range(MAX_APPEND_ATTEMPTS):
+                for attempt in range(MAX_APPEND_ATTEMPTS + 1):
                     try:
-                        outcome = self._restore_one(session.conn, dup_index, ensured, failed_targets,
+                        if pending:
+                            confirmed = _append_outcome(conn, target, pending, digest)
+                            if confirmed is None:
+                                break
+                            if confirmed:
+                                outcome = "restored"
+                                result.dup_check_unavailable += int(pending.get("unchecked", False))
+                                dup_index.remember(target, row["message_id"], digest)
+                                emit_msg("INFO", f"UID {row['uid']}: запись в «{target}» подтверждена по SHA-256.")
+                                pending = None
+                                break
+                            pending = None
+                        if attempt == MAX_APPEND_ATTEMPTS:
+                            break
+                        outcome = self._restore_one(conn, dup_index, ensured, failed_targets,
                                                     target, row, raw, flags, msg_time,
-                                                    check_duplicates, result, emit_msg)
+                                                    check_duplicates, result, emit_msg, begin_append)
+                        pending = None
                         break
                     except (ImapConnectionError, ImapTimeoutError) as exc:
-                        # Обрыв: переподключаемся и повторяем ЭТО ЖЕ письмо. Набор
-                        # Message-ID папки перечитываем — если APPEND успел лечь на
-                        # сервер до обрыва, проверка дублей это увидит.
-                        session.reconnect(exc)
-                        dup_index.rebind(session.conn, target)
+                        if attempt == MAX_APPEND_ATTEMPTS:
+                            break
+                        conn = session.reconnect(exc)
+                        dup_index.rebind(conn, target)
                         ensured.discard(target)
+                if pending:
+                    result.append_uncertain = True
+                    result.stopped = (f"UID {row['uid']}: неизвестен результат APPEND в «{target}». "
+                                      "Автоматический повтор остановлен. Проверьте письмо на сервере.")
+                    result.add_error(result.stopped)
+                    emit("ERROR", result.stopped)
+                    break
                 if outcome is None:
                     # связь рвалась на каждой попытке — письмо не залито
                     result.add_error(f"UID {row['uid']} -> «{target}»: связь с сервером обрывалась "
@@ -384,6 +460,8 @@ class RestoreEngine:
                     elapsed = max(0.001, time.time() - started)
                     progress_cb(done, result.total, f"Восстановлено {result.restored}/{result.total}",
                                 bytes_done, bytes_done / elapsed)
+            if pending and not result.stopped:
+                raise ValidationError("Не найдено исходное письмо незавершённого APPEND.")
             for folder, count in failed_targets.items():
                 if count:
                     emit("ERROR", f"В папку «{folder}» не залито писем: {count} — папку на сервере "
@@ -405,7 +483,7 @@ class RestoreEngine:
     def _restore_one(self, conn: ImapConnection, dup_index: "_DuplicateIndex", ensured: set,
                      failed_targets: Dict[str, int], target: str, row, raw: bytes, flags: List[str],
                      msg_time, check_duplicates: bool, result: RestoreResult,
-                     emit_msg: EventCB) -> str:
+                     emit_msg: EventCB, begin_append: Callable[[bool], None]) -> str:
         """Залить одно письмо. Возвращает restored | skipped | error | quota.
 
         Ошибки соединения пробрасываются — их обрабатывает вызывающий
@@ -428,20 +506,15 @@ class RestoreEngine:
                 return "error"
             ensured.add(target)
 
-        if check_duplicates and not row["message_id"]:
-            # У письма нет Message-ID — проверить дубль нечем. Раньше такие
-            # письма молча проходили мимо проверки и при повторном запуске
-            # восстановления дублировались, и в отчёте об этом не было ни слова.
-            result.dup_check_unavailable += 1
+        unchecked = check_duplicates and not row["message_id"]
         if check_duplicates and row["message_id"]:
             is_dup = dup_index.is_duplicate(target, row["message_id"], row["sha256"])
             if is_dup:
                 result.skipped += 1
                 return "skipped"
-            if is_dup is None:
-                # Проверить не удалось. Это НЕ «дублей нет»: письмо заливаем
-                # (чтобы восстановление не встало), но факт учитываем в итоге.
-                result.dup_check_unavailable += 1
+            unchecked = is_dup is None
+        if not result.dry_run:
+            begin_append(unchecked)
         try:
             if not result.dry_run:
                 conn.append(target, raw, flags=flags, msg_time=msg_time)
@@ -455,6 +528,7 @@ class RestoreEngine:
             emit_msg("ERROR", f"Ошибка заливки письма: {exc.message}")
             return "error"
         dup_index.remember(target, row["message_id"], row["sha256"])
+        result.dup_check_unavailable += int(unchecked)
         return "restored"
 
     # -- helpers -------------------------------------------------------------

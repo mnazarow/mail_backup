@@ -403,7 +403,9 @@ def main(argv=None):
     load.add_argument("--password-file")
     load.add_argument("--apply", action="store_true")
     load.add_argument("--postgres", action="store_true", help="новая схема из MAILARCHIVER_RECOVERY_URL")
-    drill = sub.add_parser("drill", help="автономное учение SQLite на отдельной установке")
+    drill = sub.add_parser("drill", help="учение на отдельной установке SQLite или PostgreSQL")
+    drill.add_argument("--postgres", action="store_true",
+                       help="создать временную БД на стенде из MAILARCHIVER_DRILL_URL")
     drill.add_argument("package")
     drill.add_argument("--keys", required=True)
     drill.add_argument("--password-file", required=True)

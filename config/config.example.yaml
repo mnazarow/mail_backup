@@ -164,7 +164,7 @@ history:
   compression: gzip         # gzip или zstd, только новые объекты
   verify_after: true
   assurance_after: false    # проверять UID и локальные SHA-256 после полных копий IMAP
-  loss_percent: 10          # при такой доле исчезнувших UID блокировать очистку до разбора
+  loss_percent: 10          # потери между сверками и по часовым описям за последние 7 суток
   trial_after: false        # восстановление каждой версии во временный ящик со сверкой SHA-256
   heal_live: false          # разрешить исправление файлов рабочего архива перед копированием
   rpo_hours: 24
@@ -179,7 +179,8 @@ replica:                     # копия архива вне сервера (do
   mirror_deletions: true     # удалять в копии удалённое из архива
   max_delete_percent: 50     # защита от массового удаления
   parallel: 4
-  verify_every_days: 7       # полная сверка копии с архивом
+  verify_every_days: 7       # перечитать файлы всех сохраняемых снимков
+  heal_live: false           # исправлять EML по проверенной реплике, сохранить исходные байты в damaged/
   timeout_s: 120
   dir_path: ""               # /mnt/backup/mailarchiver
   rsync_dest: ""             # backup@backup.example.ru:/srv/mailarchiver

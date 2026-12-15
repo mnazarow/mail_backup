@@ -817,6 +817,8 @@ class Session:
             conn.execute("BEGIN")
             if immediate:
                 conn.execute("SELECT pg_advisory_xact_lock(%s)", (self.engine.write_key,))
+            from .coordination import check_writer
+            check_writer(conn, self.engine.url)
         except BaseException:
             ctx.__exit__(None, None, None)
             raise
@@ -834,6 +836,12 @@ class Session:
 
     def commit(self) -> None:
         if self._conn is not None:
+            from .coordination import check_writer
+            try:
+                check_writer(self._conn, self.engine.url)
+            except BaseException:
+                self.rollback()
+                raise
             try:
                 self._end("COMMIT")
             except Exception as exc:  # noqa: BLE001
@@ -889,6 +897,9 @@ class Session:
             return cur
 
         def go(conn):
+            if self._conn is None and _translate_static(sql).kind in ("INSERT", "UPDATE", "DELETE"):
+                from .coordination import check_writer
+                check_writer(conn, self.engine.url)
             cur = run(conn)
             if cur is None:
                 return Cursor([], 0, None, None)

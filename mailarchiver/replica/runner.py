@@ -15,9 +15,9 @@
 Как понимаем, что уже скопировано. Для сетевой папки и S3 служба ведёт
 таблицу ``replica_files`` (путь, размер, время изменения): каждый прогон
 обходит локальные файлы и отправляет только новые и изменённые, а удалённые
-локально — удаляет и в копии. Раз в ``replica.verify_every_days`` дней (и после
-смены места копии) делается полная сверка по списку и SHA-256 файлов в самой
-копии. rsync сверяет содержимое с --checksum.
+локально — удаляет и в копии. По расписанию, при смене места и набора
+снимков делается полная сверка SHA-256, включая письма прежних поколений.
+Для rsync во время полной сверки письма дополнительно читаются с цели.
 
 Защита от «разрушительной синхронизации»: если прогон собирается удалить в
 копии больше ``replica.max_delete_percent`` % файлов (например, отвалился диск с
@@ -34,16 +34,18 @@ import socket
 import stat
 import tempfile
 import uuid
+import zlib
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, TypedDict
 
-from ..errors import JobCancelled, MailArchiverError, ReplicaError
+from ..errors import JobCancelled, MailArchiverError, ReplicaError, StorageError
 from ..logging_setup import get_logger
 from ..util import human_size
 from ..version import __version__
-from . import generation, snapshots
+from . import generation, history, integrity, snapshots
 
 #: Снимок базы, снятый не раньше этого (секунды), повторно не снимается — например, ежедневный из обслуживания.
 SNAPSHOT_MAX_AGE_S = 600
@@ -67,6 +69,7 @@ _META_STATUS = "replica_last_run"
 _META_OK = "replica_last_ok"
 _META_VERIFY = "replica_last_verify"
 _META_PENDING = "replica_verify_pending"
+_META_GENERATIONS = "replica_verified_snapshots"
 _META_MARKER = "replica_marker_id"
 _META_TARGET = "replica_target_fp"
 #: Отпечаток места, где метка этого архива уже была (записана или найдена).
@@ -345,6 +348,24 @@ def generate_ssh_key(svc) -> str:
 # ---------------------------------------------------------------------------
 #  Прогон
 # ---------------------------------------------------------------------------
+class _ReplicaStats(TypedDict, total=False):
+    files_up: int
+    bytes_up: int
+    files_deleted: int
+    files_total: int
+    deletions_blocked: int
+    kept_remote: int
+    live_repaired: int
+    readback: int
+    errors: int
+    verified: bool
+    snapshot: str
+    assurance_held: int
+    deletes_held: int
+    deletes_held_accounts: int
+    generation: str
+
+
 class ReplicaRunner:
     def __init__(self, svc, ctx=None, *, allow_mass_delete: bool = False, force_verify: bool = False) -> None:
         self.svc = svc
@@ -364,13 +385,14 @@ class ReplicaRunner:
         self._stale_copies: List[str] = []
         self._snapshots: List[Dict] = []
         self._inventory = generation.Inventory()
+        self._can_repair = False
         try:
             self.max_delete_pct = max(0, min(100, int(self.cfg.get("max_delete_percent"))))
         except (TypeError, ValueError):
             self.max_delete_pct = 50
-        self.stats = {"files_up": 0, "bytes_up": 0, "files_deleted": 0, "errors": 0,
+        self.stats: _ReplicaStats = {"files_up": 0, "bytes_up": 0, "files_deleted": 0, "errors": 0,
                       "deletions_blocked": 0, "kept_remote": 0, "files_total": 0, "verified": False,
-                      "snapshot": ""}
+                      "snapshot": "", "live_repaired": 0, "readback": 0}
         self._pending_deletes: List[Tuple[str, str]] = []   # (группа, путь)
         self._delete_counts = Counter()
         self._error_events = 0
@@ -399,6 +421,25 @@ class ReplicaRunner:
         self._check_cancel()
         if self.db.scalar("SELECT 1 FROM retention_batches LIMIT 1"):
             raise ReplicaError("Идёт очистка архива. Публикация копии и удаление отложены.", retryable=True)
+
+    def _require_target(self, target):
+        self._require_stable()
+        marker = target.read_marker()
+        if not marker or marker.get("id") != self.db.get_meta(_META_MARKER):
+            raise ReplicaError("Во время копирования изменилась метка места. Удаление отменено.")
+
+    def _rotation_held(self, rsync=None):
+        # Снимок БД общий для всех ящиков. Удаление любой его части затронет
+        # в том числе ящики, чья сверка сейчас запрещает очистку.
+        if not self.db.scalar("SELECT 1 FROM assurance_gate LIMIT 1"):
+            return False
+        if rsync:
+            preview = self._rsync(*rsync, delete=True, dry_run=True)
+            if not any(line.startswith("*deleting ") for line in preview.splitlines()):
+                return False
+        self.stats["assurance_held"] = 1
+        self._error("Сверка ящика заблокировала удаление прежних снимков на цели.")
+        return True
 
     def _error(self, text: str) -> None:
         self.stats["errors"] += 1
@@ -482,9 +523,13 @@ class ReplicaRunner:
     # -- главный вход ------------------------------------------------------------------
     def run(self) -> Dict:
         target = build_target(self.svc, self.cfg)
+        self._proof = integrity.Verification(self.svc, target, self._check_cancel, self._cancelled)
         final = "success"
         try:
             self._event("INFO", f"Копия вне сервера: {target.describe()}.")
+            self._can_repair = bool(self.svc.cfg.section("replica").get("heal_live") is True
+                                    and self.db.get_meta(_META_MARKER)
+                                    and self.db.get_meta(_META_CONFIRMED) == fingerprint(self.cfg))
             need_verify = self._ensure_marker(target)
             self._require_stable()
             if self.snapshot_keep > 0:
@@ -492,14 +537,16 @@ class ReplicaRunner:
             if self.include_db:
                 self._settings_copy()
             self._check_cancel()
+            generations = json.dumps([snap["name"] for snap in self._snapshots])
+            # Перед ротацией подтверждаем все остающиеся поколения.
+            verify = need_verify or self._verify_due() or bool(
+                self._snapshots and self.db.get_meta(_META_GENERATIONS) != generations)
+            if verify:
+                self.db.set_meta(_META_PENDING, "1")
+                self._event("INFO", "Полная сверка списка и SHA-256 файлов копии с архивом.")
             if isinstance(target, RsyncTarget):
-                self._run_rsync(target)
+                self._run_rsync(target, verify)
             else:
-                verify = need_verify or self._verify_due()
-                if verify:
-                    # После прерывания проверка должна повториться даже при verify_every_days=0.
-                    self.db.set_meta(_META_PENDING, "1")
-                    self._event("INFO", "Полная сверка списка и SHA-256 файлов копии с архивом.")
                 self._sync_mailboxes(target, verify)
                 self._require_stable()
                 if self._snapshots and not self.stats["errors"]:
@@ -509,12 +556,14 @@ class ReplicaRunner:
                 self._put_readme(target)
                 if not self.stats["errors"]:
                     self._apply_deletes(target)
-                if verify and not self.stats["errors"] and not self.stats["deletions_blocked"]:
-                    self.stats["verified"] = True
-                    self.db.set_meta(_META_VERIFY, datetime.now(timezone.utc).isoformat())
-                    self.db.set_meta(_META_PENDING, "")
+            self.stats["readback"] = self._proof.read
             if self.stats["errors"] or self.stats["deletions_blocked"]:
                 final = "partial"
+            elif verify:
+                self.stats["verified"] = True
+                self.db.set_meta(_META_VERIFY, datetime.now(timezone.utc).isoformat())
+                self.db.set_meta(_META_GENERATIONS, generations)
+                self.db.set_meta(_META_PENDING, "")
         except JobCancelled:
             final = "cancelled"
             self._save_status(target, final, "Прервано — продолжится при следующем прогоне.")
@@ -525,6 +574,7 @@ class ReplicaRunner:
             self._save_status(target, final, text)
             raise
         finally:
+            self._proof.close()
             target.close()
         message = self._summary(target)
         self._save_status(target, final, message)
@@ -542,10 +592,14 @@ class ReplicaRunner:
             parts.append(f"снимок базы {s['snapshot']}")
         if s["verified"]:
             parts.append("выполнена полная сверка")
+        if s["live_repaired"]:
+            parts.append(f"восстановлено локальных писем из копии {s['live_repaired']}")
         if s["errors"]:
             parts.append(f"ошибок {s['errors']} (повторим при следующем прогоне)")
         text = ", ".join(parts) + "."
-        if s["deletions_blocked"]:
+        if s.get("assurance_held"):
+            text += " Удаление во внешней копии отложено из-за блокировки сверки ящика."
+        elif s["deletions_blocked"]:
             text += (f" УДАЛЕНИЕ ПРИОСТАНОВЛЕНО: прогон собирался удалить в копии {s['deletions_blocked']} "
                      f"файлов — больше допустимых {self.max_delete_pct}%. Если это ожидаемо (очистка по сроку, "
                      f"удаление ящиков), нажмите «Разрешить удаление» в настройках копии.")
@@ -645,6 +699,8 @@ class ReplicaRunner:
                 continue
             rel_root = os.path.relpath(root, self.mail_root).replace(os.sep, "/")
             for fn in files:
+                if fn.startswith(".pending-"):
+                    continue
                 path = os.path.join(root, fn)
                 st = checked_stat(path)
                 if not stat.S_ISREG(st.st_mode):
@@ -673,21 +729,39 @@ class ReplicaRunner:
             raise ReplicaError(f"Не найдены каталоги ящиков из индекса: {', '.join(sorted(missing)[:10])}")
         return sorted(names, key=lambda n: int(n.split("_")[1]))
 
-    def _check_index(self, name: str, local: Dict, check_paths=None) -> None:
+    def _check_index(self, name: str, local: Dict, check_paths=None, *, target=None, record=False) -> None:
         """Пустая точка монтирования не означает, что все письма были удалены."""
         account = int(name.split("_")[1])
+        heal = self._can_repair and target is not None
+        source = None
         for row in self.db.iter_message_digests(account):
             path = row["stored_path"]
             if not path:
                 continue
             rel = f"mailboxes/{name}/{path}"
-            if rel not in local:
+            if rel not in local and not heal:
                 raise ReplicaError(f"Файл из индекса не найден при обходе: {rel}")
-            if row["sha256"] and (check_paths is None or rel in check_paths):
-                self._check_cancel()
+            if check_paths is not None and rel in local and rel not in check_paths:
+                continue
+            self._check_cancel()
+            if not row["sha256"]:
+                raise ReplicaError(f"В индексе нет SHA-256 письма: {rel}")
+            if heal and source is None:
+                source = history._source(self.svc, account)
+            before = history._revision(Path(self.svc.store.message_path(account, path))) if heal else None
+            try:
                 digest, _ = self.svc.store.hash_message(account, path)
                 if digest != row["sha256"]:
-                    raise ReplicaError(f"SHA-256 локального письма не совпадает с индексом: {rel}")
+                    raise StorageError("SHA-256 локального письма не совпадает с индексом.")
+                if rel not in local:
+                    raise ReplicaError(f"Изменился список файлов во время проверки: {rel}")
+            except (OSError, StorageError, EOFError, zlib.error) as exc:
+                if not heal:
+                    raise ReplicaError(f"Не подтверждена SHA-256 локального письма {rel}: {exc}") from exc
+                local[rel] = integrity.restore_file(self.svc, target, source, account, row, rel, before, self._cancelled)
+                self.stats["live_repaired"] += 1
+            if record:
+                self._proof.record(rel, row["sha256"])
 
     def _quarantined(self) -> List[str]:
         """Каталоги ящиков (``account_N``), у которых есть карантин прежней копии (``account_N_old_…``).
@@ -729,7 +803,7 @@ class ReplicaRunner:
             local = self._walk_account(name)
             if verify:
                 remote = dict(target.list(grp + "/"))
-                self._check_index(name, local)
+                self._check_index(name, local, target=target, record=bool(self._snapshots))
                 deletes = [rel for rel in remote if rel not in local]
                 # Оставляем кандидатов до фактического удаления. Ошибка, карантин
                 # или запрет массового удаления не должны потерять их в кэше.
@@ -740,7 +814,7 @@ class ReplicaRunner:
                 state = self.db.replica_state_group(grp)
                 self._delete_counts[name] = len(state)
                 uploads = [rel for rel, v in local.items() if state.get(rel) != (v[0], v[1])]
-                self._check_index(name, local, set(uploads))
+                self._check_index(name, local, set(uploads), target=target)
                 deletes = [rel for rel in state if rel not in local]
                 self._upload(target, grp, uploads, local)
             if grp in held:
@@ -784,10 +858,13 @@ class ReplicaRunner:
         def work(rel: str):
             size, mtime, path = local[rel]
             try:
-                digest = snapshots.file_sha256(path) if compare is not None else None
+                digest = snapshots.file_sha256(path)
                 same = compare is not None and compare.get(rel) == size and target.digest(rel) == digest
                 if not same:
-                    if target.put(rel, path) != size or (digest and target.digest(rel) != digest):
+                    st = os.stat(path)
+                    if (st.st_size, st.st_mtime_ns) != (size, mtime):
+                        raise ReplicaError("Локальный файл изменился перед отправкой.")
+                    if target.put(rel, path) != size or target.digest(rel) != digest:
                         raise ReplicaError("Содержимое после записи не совпадает с оригиналом.")
                 st = os.stat(path)
                 if (st.st_size, st.st_mtime_ns) != (size, mtime):
@@ -852,12 +929,14 @@ class ReplicaRunner:
             if collect:
                 self._inventory.add(account, path, digest)
             rel = f"mailboxes/account_{account}/{path}"
+            disk_path = self.svc.store.message_path(account, path)
             if rel in pending:
                 protected.add(rel)
-            elif os.path.isfile(self.svc.store.message_path(account, path)):
+            elif not verify and os.path.isfile(disk_path):
                 return
-            if not target.exists(rel):
-                raise ReplicaError(f"Снимок ссылается на отсутствующее в копии письмо: {rel}")
+            # Полная сверка уже связала SHA-256 из индекса с прочитанными на цели
+            # байтами актуального архива. Для старых писем читаем саму реплику.
+            self._proof.require(rel, digest)
 
         for n, snap in enumerate(self._snapshots):
             self._check_cancel()
@@ -867,6 +946,7 @@ class ReplicaRunner:
             # письма. Проверяем каждое остающееся поколение до публикации и удаления.
             if collect or verify or pending or state.get(rel) != local[rel][:2]:
                 snapshots.visit_messages(self.svc, snap, check)
+        self._proof.flush()
         self._pending_deletes = [(g, r) for g, r in self._pending_deletes if r not in protected]
         self.stats["kept_remote"] += len(protected)
         self._sync_group(target, verify, DB_GROUP, local)
@@ -919,7 +999,18 @@ class ReplicaRunner:
                 "blocked": any(row["blocked"] for row in accounts), "limit": sum(row["limit"] for row in accounts),
                 "accounts": accounts, "items": sample, "truncated": len(eligible) + len(protected) > len(sample)}
 
+    def _held_paths(self, paths):
+        held = {f"account_{r[0]}" for r in self.db.query("SELECT account_id FROM assurance_gate")}
+        return {p for p in paths if p.split("/")[1] in held} if held else set()
+
     def _blocked(self, paths):
+        paths = list(paths)
+        held = self._held_paths(paths)
+        if held:
+            self.stats["deletions_blocked"] = len(paths)
+            self.stats["assurance_held"] = len(held)
+            self._event("WARNING", f"Сверка заблокировала удаление файлов во внешней копии ({len(held)}).")
+            return True
         if self.allow_mass_delete:
             return False
         plan = self._deletion_plan(paths)
@@ -939,14 +1030,15 @@ class ReplicaRunner:
             pending = []
         if self._blocked(rel for _, rel in pending):
             return
-        self._require_stable()
-        marker = target.read_marker()
-        if not marker or marker.get("id") != self.db.get_meta(_META_MARKER):
-            raise ReplicaError("Во время копирования изменилась метка места. Удаление отменено.")
+        self._require_target(target)
+        stale_db = any(rel.startswith(DB_GROUP + "/") for rel in self._stale_copies)
+        if stale_db and self._rotation_held():
+            return
         if self._snapshots and isinstance(target, DirTarget):
             self.stats["generation"] = generation.publish(self.svc, target, self._snapshots[0], self._inventory)
         self._require_stable()
         if self._stale_copies:
+            self._require_target(target)
             failed = set(target.delete(self._stale_copies))
             self.db.replica_delete([r for r in self._stale_copies if r not in failed])
             if failed:
@@ -954,8 +1046,10 @@ class ReplicaRunner:
                 return
         rels = [rel for _g, rel in pending]
         for start in range(0, len(rels), 1000):
-            self._require_stable()
+            self._require_target(target)
             batch = rels[start:start + 1000]
+            if self._held_paths(batch):
+                raise ReplicaError("После сверки удаление писем ящика заблокировано.")
             try:
                 failed = set(target.delete(batch))
             except MailArchiverError as exc:
@@ -987,19 +1081,20 @@ class ReplicaRunner:
                 self.stats["files_deleted"] += stats["deleted"]
         return out
 
-    def _run_rsync(self, target: RsyncTarget) -> None:
+    def _run_rsync(self, target: RsyncTarget, verify: bool) -> None:
         self._event("INFO", "Синхронизация писем (rsync)…")
         self._progress(0, 3, "Синхронизация писем (rsync)…")
-        for name in self._local_groups():
+        names = self._local_groups()
+        for name in names:
             self._check_cancel()
             local = self._walk_account(name)
-            self._check_index(name, local)
+            self._check_index(name, local, target=target, record=not verify and bool(self._snapshots))
             self._delete_counts[name] = len(local)
             self.stats["files_total"] += len(local)
         if self.stats["errors"]:
             return
         mail = (target, self.mail_root, "mailboxes", "письма")
-        options = {"excludes": ["/account_*_old_*", "*.part", ".ma-retiring-*"]}
+        options = {"excludes": ["/account_*_old_*", "*.part", ".ma-retiring-*", ".pending-*"]}
         self._rsync(*mail, **options)
         held = self._quarantined() if self.mirror else []
         self._note_held(len(held), None)
@@ -1021,16 +1116,22 @@ class ReplicaRunner:
                 candidates.clear()
 
         def protect(account, path, digest):
+            self.svc.store.message_path(account, path)
             rel = f"account_{account}/{path}"
             if rel in candidates:
                 candidates.remove(rel)
                 self.stats["kept_remote"] += 1
+            self._proof.require("mailboxes/" + rel, digest)
 
         for snap in self._snapshots:
-            if not candidates:
-                break
             self._check_cancel()
             snapshots.visit_messages(self.svc, snap, protect)
+        if verify:
+            # Файлы, добавленные позже последнего снимка, также входят в сверку.
+            for name in names:
+                for row in self.db.iter_message_digests(int(name.split("_")[1])):
+                    if row["stored_path"]:
+                        self._proof.require(f"mailboxes/{name}/{row['stored_path']}", row["sha256"])
         if self._blocked("mailboxes/" + rel for rel in candidates):
             return
         # В rsync доступны целые каталоги. Собираем частный набор только из
@@ -1061,18 +1162,24 @@ class ReplicaRunner:
                         except OSError:
                             shutil.copy2(path, dest)
                     self._rsync(target, folder, group, what)
+                if verify:
+                    self._proof.check_group(files)
+            self._proof.flush()
             self._progress(2, 3, "Инструкция…")
             self._put_readme(target)
             if self.stats["errors"]:
                 return
             for group, what, _ in groups:
-                self._require_stable()
+                self._require_target(target)
+                if group == DB_GROUP and self._rotation_held((target, os.path.join(stage, group), group, what)):
+                    return
                 self._rsync(target, os.path.join(stage, group), group, what, delete=True)
         if candidates:
-            self._require_stable()
+            self._require_target(target)
+            if self._blocked("mailboxes/" + rel for rel in candidates):
+                return
             self._rsync(*mail, **options, delete=True, allow_delete=sorted(candidates),
                         max_delete=0 if self.allow_mass_delete else len(candidates))
-        self.stats["verified"] = True
         self._progress(3, 3, "Готово")
 
 
@@ -1095,7 +1202,7 @@ def preview_deletions(svc) -> Dict:
                 run._check_index(name, local, set())
                 run._delete_counts[name] = len(local)
             output = run._rsync(target, run.mail_root, "mailboxes", "прогноз удалений", delete=True, dry_run=True,
-                                excludes=["/account_*_old_*", "*.part", ".ma-retiring-*"])
+                                excludes=["/account_*_old_*", "*.part", ".ma-retiring-*", ".pending-*"])
             for line in output.splitlines():
                 if line.startswith("*deleting ") and not line.endswith("/"):
                     path = line.split(None, 1)[1]
@@ -1117,6 +1224,7 @@ def preview_deletions(svc) -> Dict:
             return run._deletion_plan(candidates, candidates)
         quarantined = set(run._quarantined())
         protected = {r for r in candidates if r.split("/")[1] in quarantined}
+        protected.update(run._held_paths(candidates))
         if run.snapshot_keep > 0:
             encrypted = snapshots.snapshot_cipher(svc) is not None
             kind = "postgresql" if svc.db.is_pg else "sqlite"
@@ -1174,7 +1282,7 @@ def pull(target: ReplicaTarget, dest_dir: str, *, echo=print, include_mail: bool
     size_total = 0
     skipped = 0
     marker = target.read_marker()
-    if marker is None:
+    if not marker or not marker.get("id"):
         raise ReplicaError(f"В {target.describe()} нет копии MailArchiver (не найдена метка .mailarchiver-replica).",
                            hint="Проверьте путь (бакет, префикс) к копии.")
     from ..settings_backup import AUTO_DIR
@@ -1194,12 +1302,17 @@ def pull(target: ReplicaTarget, dest_dir: str, *, echo=print, include_mail: bool
                     and snapshots.file_sha256(dest) == target.digest(rel)):
                 skipped += 1
                 continue
-            if target.get(rel, dest) != size:
-                raise ReplicaError(f"Размер скачанного файла изменился: {rel}")
-            try:
-                os.chmod(dest, 0o600)
-            except OSError:
-                pass
+            # Прежний файл сохранится и при обрыве чтения, и при выдаче
+            # испорченных байтов той же длины.
+            folder = os.path.dirname(dest)
+            os.makedirs(folder, mode=0o700, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=folder, prefix=".replica-") as private:
+                staged = os.path.join(private, "received")
+                if (target.get(rel, staged) != size or os.stat(staged).st_size != size
+                        or snapshots.file_sha256(staged) != target.digest(rel)):
+                    raise ReplicaError(f"Не совпадает размер или SHA-256 скачанного файла: {rel}")
+                os.chmod(staged, 0o600)
+                os.replace(staged, dest)
             files += 1
             size_total += size
             if files % 1000 == 0:

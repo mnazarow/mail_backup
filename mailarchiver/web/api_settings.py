@@ -488,14 +488,14 @@ def search_attachments(request: Request, user: dict = Depends(auth_mod.require_a
 @router.post("/search/reindex")
 def search_reindex(request: Request, user: dict = Depends(auth_mod.require_admin)):
     """Перестроить индекс поиска с нуля (например, после смены настроек индексации)."""
-    from ..search import fts_available, reset_index
+    from ..search import fts_available, refresh_index
     svc = svc_dep(request)
     if not fts_available(svc.db):
         raise ValidationError("Полнотекстовый поиск недоступен: SQLite собран без FTS5.")
     for job in svc.db.active_jobs():
         if job["type"] == JobType.SEARCH_INDEX:
             svc.queue.cancel(job["id"])
-    reset_index(svc.db)
+    refresh_index(svc.db)
     job_id = svc.queue.enqueue(JobType.SEARCH_INDEX, None, {}, priority=8, created_by=user["username"])
     svc.db.add_audit(user["username"], "search_reindex", "")
     return {"ok": True, "job_id": job_id}

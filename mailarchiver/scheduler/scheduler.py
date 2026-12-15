@@ -613,7 +613,7 @@ class SchedulerService:
         try:
             if not bool(svc.rt("search", "enabled")):
                 return None
-            from ..search import deferred_pending, fts_available, pending_count
+            from ..search import deferred_pending, fts_available, pending_count, refreshing
             from ..semantic import needs_pass as semantic_pending
             if not fts_available(svc.db):
                 return None
@@ -621,7 +621,7 @@ class SchedulerService:
             pending = (svc.db.scalar("SELECT 1 FROM search_state WHERE stage<0 LIMIT 1")
                        if svc.cfg.get("search", "defer_attachments") else pending_count(svc.db))
             job_id = None
-            if JobType.SEARCH_INDEX not in active and (pending or semantic_pending(svc)):
+            if JobType.SEARCH_INDEX not in active and (pending or refreshing(svc.db) or semantic_pending(svc)):
                 job_id = svc.queue.enqueue(JobType.SEARCH_INDEX, None, {}, priority=8, created_by="scheduler")
             if JobType.SEARCH_ATTACH not in active and deferred_pending(svc):
                 attachment_job = svc.queue.enqueue(JobType.SEARCH_ATTACH, None, {}, priority=8, created_by="scheduler")

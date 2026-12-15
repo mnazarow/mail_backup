@@ -1,4 +1,4 @@
-"""Двухэтапный перенос локального каталога SQLite на другой том."""
+"""Двухэтапный перенос каталога данных SQLite или PostgreSQL на другой том."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +11,7 @@ import stat
 import sys
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from itertools import zip_longest
 from pathlib import Path
 
@@ -99,26 +99,49 @@ def _copy(source, target, expected, *, live=False):
     return None
 
 
-def _context(config, to):
+@contextmanager
+def _source_index(cfg, box):
+    if cfg.db_url:
+        db = Database(cfg.db_target, box)
+        try:
+            yield db.connect()
+        finally:
+            db.close_all()
+    else:
+        with closing(snapshots._read_sqlite(cfg.db_path)) as conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
+
+
+def _context(config, to, postgres=False):
     path = Path(config).absolute()
     if not path.is_file() or path.is_symlink() or not Path(to).is_absolute() or ".." in Path(to).parts:
         raise ValidationError("Нужен обычный файл настроек и абсолютный путь назначения без переходов наверх.")
     raw = path.read_bytes()
     cfg = load_config(str(path), create_dirs=False)
-    if cfg.db_url or not Path(cfg.get("paths", "data_dir") or "").is_absolute():
-        raise ValidationError("Поддерживается локальная SQLite с явным абсолютным paths.data_dir в YAML.")
+    if bool(cfg.db_url) != postgres or os.environ.get("MA_TEST_PG"):
+        raise ValidationError("Проверьте тип базы и флаг --postgres. Перенос тестовой схемы MA_TEST_PG запрещён.")
+    if not Path(cfg.get("paths", "data_dir") or "").is_absolute():
+        raise ValidationError("Укажите абсолютный paths.data_dir в YAML.")
     src = Path(cfg.data_dir)
     dest = Path(to).parent.resolve(strict=True) / Path(to).name
     stage = dest.with_name("." + dest.name + ".mailarchiver-move")
-    if (not src.is_dir() or src.is_symlink() or not Path(cfg.db_path).is_file() or Path(cfg.db_path).is_symlink()
+    if (not src.is_dir() or src.is_symlink() or (not postgres and not Path(cfg.db_path).is_file())
+            or Path(cfg.db_path).is_symlink()
             or os.path.lexists(dest) or path.resolve().is_relative_to(src.resolve())):
         raise ValidationError("Нужны существующие исходные данные, отдельный конфиг и новый каталог назначения.")
+    if os.path.lexists(src / _JOURNAL):
+        raise StorageError("Предыдущее переключение тома ещё не завершено.")
     keys, blocked = key_backup._active(cfg)
+    box = SecretBox(keys["secret.key"].strip())
     for folder in blocked:
         root = Path(folder).resolve()
         if any(p.is_relative_to(root) or root.is_relative_to(p) for p in (dest, stage)):
             raise ValidationError("Назначение пересекается с данными, репликой или историей.")
-    with closing(snapshots._read_sqlite(cfg.db_path)) as db:
+    with _source_index(cfg, box) as db:
+        identity = (list(db.execute("SELECT current_database(),current_schema(),oid FROM pg_namespace "
+                                    "WHERE nspname=current_schema()").fetchone()) + [cfg.db_url]
+                    if postgres else _identity(Path(cfg.db_path)))
         for section, option in (("storage", "encryption_key_file"), ("export", "tmp_dir"), ("replica", "dir_path")):
             override = db.execute("SELECT value FROM settings WHERE key=?", (f"{section}.{option}",)).fetchone()
             for value in (cfg.get(section, option), json.loads(override[0]) if override else None):
@@ -126,10 +149,9 @@ def _context(config, to):
                     raise ValidationError(f"Вынесите явный путь {section}.{option} за пределы исходного архива.")
     if path.read_bytes() != raw:
         raise StorageError("Настройки изменились во время чтения.")
-    box = SecretBox(keys["secret.key"].strip())
     signer = hmac.new(box.derive("volume-move-v1"), digestmod="sha256")
     signer.update(json.dumps([str(path), hashlib.sha256(raw).hexdigest(), str(src), _identity(src), str(dest),
-                              _identity(dest.parent), _identity(Path(cfg.db_path)),
+                              _identity(dest.parent), identity,
                               hashlib.sha256(keys.get("storage.key", b"")).hexdigest()]).encode())
     cipher = None
     if "storage.key" in keys:
@@ -148,12 +170,11 @@ def _token(stage, signer):
     return _digest(manifest, signer)
 
 
-def _preverify(src, tree, catalog, cipher):
+def _preverify(src, tree, catalog, cipher, cfg, box):
     """Проверить почту заранее. Привязать результат к файлу, его версии и строке индекса."""
     store = MaildirStore(str(tree / "mailboxes"), cipher=cipher)
     verified = last = 0
-    with closing(snapshots._read_sqlite(str(src / _DB))) as db:
-        db.row_factory = sqlite3.Row
+    with _source_index(cfg, box) as db:
         maximum = db.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
         while last < maximum:
             rows = db.execute("SELECT id,account_id,stored_path,sha256,size FROM messages WHERE id>? AND id<=? "
@@ -181,9 +202,9 @@ def _index(row):
     return json.dumps([row["account_id"], row["sha256"], row["size"]])
 
 
-def prepare(config, to):
+def prepare(config, to, *, postgres=False):
     started = time.monotonic()
-    _, _, src, dest, stage, _, signer, cipher, _ = _context(config, to)
+    _, _, src, dest, stage, box, signer, cipher, cfg = _context(config, to, postgres)
     stage.mkdir(mode=0o700)
     tree = stage / "tree"
     tree.mkdir(mode=0o700)
@@ -206,7 +227,7 @@ def prepare(config, to):
             catalog.execute("INSERT INTO files VALUES (?,?,?,?,NULL)", (name, signature, _stamp(st), digest))
             copied += 1
             size += st.st_size
-        verified = _preverify(src, tree, catalog, cipher)
+        verified = _preverify(src, tree, catalog, cipher, cfg, box)
         catalog.commit()
     key_backup._sync(stage)
     return {"destination": str(dest), "prepared": copied, "bytes": size, "deferred": deferred,
@@ -308,7 +329,7 @@ def _database(src, candidate, dest, box, cipher, catalog, cfg):
         db.close_all()
 
 
-def _publish(path, raw, candidate, dest, token):
+def _publish(path, raw, candidate, dest, token, expected_url="", check_lock=None):
     document = yaml.safe_load(raw)
     document["paths"]["data_dir"] = str(dest)
     backup = path.with_name(path.name + ".before-" + token[:16])
@@ -320,7 +341,7 @@ def _publish(path, raw, candidate, dest, token):
             stream.flush()
             os.fsync(stream.fileno())
         checked = load_config(str(new_path), create_dirs=False)
-        if checked.db_url or checked.data_dir != str(dest):
+        if checked.db_url != expected_url or checked.data_dir != str(dest):
             raise StorageError("Не подтверждён новый каталог данных.")
         with os.fdopen(os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as old:
             old.write(raw)
@@ -332,6 +353,8 @@ def _publish(path, raw, candidate, dest, token):
         key_backup._sync(dest.parent)
         if path.is_symlink() or path.read_bytes() != raw:
             raise StorageError("Настройки изменены. Переключение отменено.")
+        if check_lock:
+            check_lock()
         os.replace(new_path, path)
         key_backup._sync(path.parent)
     finally:
@@ -339,17 +362,85 @@ def _publish(path, raw, candidate, dest, token):
     return str(backup)
 
 
-def switch(config, to, *, confirm, stopped=False, verify_all=False):
+_JOURNAL = ".mailarchiver-volume-pending"
+
+
+def _exports(conn, src, dest):
+    for table in ("exports", "case_exports"):
+        for pk, value in conn.execute(f"SELECT id,path FROM {table} WHERE path<>''").fetchall():
+            old = Path(value)
+            if not old.is_absolute():
+                continue
+            if old.is_relative_to(dest / "exports"):
+                continue
+            if ".." in old.parts or not old.is_relative_to(src / "exports"):
+                raise StorageError("Обнаружен экспорт вне каталога данных.")
+            new = dest / old.relative_to(src)
+            conn.execute(f"UPDATE {table} SET path=? WHERE id=?", (str(new), pk))
+
+
+def _journal(candidate, src, dest, db):
+    data = [str(src), str(dest), hashlib.sha256(db.path.encode()).hexdigest()]
+    with (candidate / _JOURNAL).open("x", encoding="ascii") as stream:
+        stream.write(db.secret.encrypt(json.dumps(data)))
+        stream.flush()
+        os.fsync(stream.fileno())
+    key_backup._sync(candidate)
+
+
+def finish_move(db, destination):
+    """Повтор после обрыва между атомарной заменой YAML и COMMIT PostgreSQL."""
+    dest = Path(destination)
+    journal = dest / _JOURNAL
+    if not os.path.lexists(journal):
+        return
+    if journal.is_symlink() or not journal.is_file() or journal.stat().st_size > 65536:
+        raise StorageError("Некорректный журнал переноса тома.")
+    src, target, stamp = json.loads(db.secret.decrypt(journal.read_text(encoding="ascii")))
+    if target != str(dest) or not hmac.compare_digest(stamp, hashlib.sha256(db.path.encode()).hexdigest()):
+        raise StorageError("Настройки не совпадают с журналом переноса.")
+    with db.transaction() as conn:
+        _exports(conn, Path(src), dest)
+    journal.unlink()
+    key_backup._sync(dest)
+
+
+@contextmanager
+def _locked_index(cfg, src, box):
+    if not cfg.db_url:
+        with closing(sqlite3.connect((src / _DB).resolve().as_uri() + "?mode=rw", uri=True, timeout=2)) as lock:
+            lock.execute("BEGIN IMMEDIATE")
+            yield lock, None, None
+        return
+    from .coordination import ArchiveLock, SessionLock
+    session = SessionLock(cfg.db_url)
+    archive = ArchiveLock(src)
+    db = Database(cfg.db_target, box)
+    try:
+        if not session.acquire() or not archive.acquire():
+            raise StorageError("Остановите все координаторы перед переключением.")
+        with db.transaction() as conn:
+            def check():
+                if not (conn.in_transaction and conn.execute("SELECT 1").fetchone()
+                        and session.check() and archive.check()):
+                    raise StorageError("Потеряна блокировка при переключении тома.")
+            yield conn, db, check
+            check()
+    finally:
+        db.close_all()
+        archive.close()
+        session.close()
+
+
+def switch(config, to, *, confirm, stopped=False, verify_all=False, postgres=False):
     if not stopped or not confirm:
         raise ValidationError("Остановите службу и все процессы записи. Нужны --stopped и --confirm из prepare.")
     started = time.monotonic()
-    path, raw, src, dest, stage, box, signer, cipher, cfg = _context(config, to)
+    path, raw, src, dest, stage, box, signer, cipher, cfg = _context(config, to, postgres)
     if not hmac.compare_digest(_token(stage, signer.copy()), confirm):
         raise ValidationError("Не совпадают подтверждение, исходный архив, том, настройки или опись.")
     candidate = stage / "candidate"
-    with closing(sqlite3.connect((src / _DB).resolve().as_uri() + "?mode=rw", uri=True, timeout=2)) as lock:
-        # Не даём другому писателю SQLite изменить индекс до переключения конфига.
-        lock.execute("BEGIN IMMEDIATE")
+    with _locked_index(cfg, src, box) as (lock, pg, check_lock):
         if (lock.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running') LIMIT 1").fetchone()
                 or lock.execute("SELECT 1 FROM retention_batches LIMIT 1").fetchone()
                 or lock.execute("SELECT 1 FROM webmail_drafts WHERE status='sending' LIMIT 1").fetchone()):
@@ -357,11 +448,22 @@ def switch(config, to, *, confirm, stopped=False, verify_all=False):
         candidate.mkdir(mode=0o700)
         with closing(snapshots._read_sqlite(str(stage / "manifest.db"), immutable=True)) as catalog:
             signature, copied, reused = _delta(src, stage, candidate, catalog, verify_all)
-            result = _database(src, candidate, dest, box, cipher, catalog, cfg)
+            if pg is None:
+                result = _database(src, candidate, dest, box, cipher, catalog, cfg)
+            else:
+                store = _MovedStore(candidate, cipher, catalog)
+                result = disaster._verify(pg, store, candidate, required=cfg.get("history", "native", []))
+                result["reused_messages"] = store.reused
+                _exports(lock, src, dest)
         _unchanged(src, candidate, signature)
-        if not hmac.compare_digest(_context(config, to)[6].digest(), signer.digest()):
+        if not hmac.compare_digest(_context(config, to, postgres)[6].digest(), signer.digest()):
             raise StorageError("Настройки изменились. Переключение отменено.")
-        backup = _publish(path, raw, candidate, dest, confirm)
+        if pg is not None:
+            _journal(candidate, src, dest, pg)
+        backup = _publish(path, raw, candidate, dest, confirm, cfg.db_url, check_lock)
+    if postgres:
+        (dest / _JOURNAL).unlink()
+        key_backup._sync(dest)
     return dict(result, switched=True, copied=copied, reused=reused, verify_all=verify_all,
                 destination=str(dest), backup=backup,
                 staging=str(stage), seconds=round(time.monotonic() - started, 3))
@@ -373,6 +475,7 @@ def main(argv=None):
     for name in ("prepare", "switch"):
         command = sub.add_parser(name)
         command.add_argument("--config", required=True)
+        command.add_argument("--postgres", action="store_true", help="перенос файлов без смены базы PostgreSQL")
         command.add_argument("--to", required=True)
         if name == "switch":
             command.add_argument("--confirm", required=True)
@@ -380,8 +483,9 @@ def main(argv=None):
             command.add_argument("--verify-all", action="store_true", help="перечитать и уже проверенные файлы")
     args = parser.parse_args(argv)
     try:
-        result = (prepare(args.config, args.to) if args.op == "prepare" else
-                  switch(args.config, args.to, confirm=args.confirm, stopped=args.stopped, verify_all=args.verify_all))
+        result = (prepare(args.config, args.to, postgres=args.postgres) if args.op == "prepare" else
+                  switch(args.config, args.to, confirm=args.confirm, stopped=args.stopped, verify_all=args.verify_all,
+                         postgres=args.postgres))
         print(json.dumps(result))
         return 0
     except (Exception, KeyboardInterrupt) as exc:

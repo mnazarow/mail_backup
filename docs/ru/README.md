@@ -42,6 +42,8 @@
 | [cold-storage.md](cold-storage.md) | Отправка и возврат версий с внешней реплики |
 | [native-backup.md](native-backup.md) | Групповые ящики, API, календари, контакты, Sieve и права папок |
 | [26-insights.md](26-insights.md) | Обращения, сроки, рабочий календарь, анализ и отчёты |
+| [imap-reliability.md](imap-reliability.md) | Сверка UID и флагов, повтор восстановления при потере ответа |
+| [replica-integrity.md](replica-integrity.md) | Проверка всех поколений и возврат повреждённых писем |
 | [screenshots/](screenshots/) | Скриншоты интерфейса |
 
 Справочник параметров (`05-parameters-reference.md`) генерируется командой:

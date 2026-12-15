@@ -587,6 +587,8 @@ def _parse(data: bytes) -> Dict[str, Any]:
     if version != FORMAT_VERSION:
         raise BackupError(f"Копия сделана в формате {doc.get('version')!r}, эта версия понимает {FORMAT_VERSION}.",
                           hint="Восстановите копию в той версии MailArchiver, которой она сделана, или новее.")
+    if ("kdf" in doc or doc.get("encrypted")) and not isinstance(doc.get("kdf"), dict):
+        raise BackupError("Копия повреждена: заголовок шифрования не читается.")
     return doc
 
 
@@ -602,7 +604,7 @@ def open_backup(data: bytes, *, password: str = "", box=None) -> Dict[str, Any]:
                 "notes": doc.get("notes") or []}
     from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    kdf = doc.get("kdf") if isinstance(doc.get("kdf"), dict) else {}
+    kdf = doc["kdf"]
     head.update(encrypted=True, kdf=kdf, cipher=doc.get("cipher"), nonce=doc.get("nonce"))
     if doc.get("cipher") != "aes-256-gcm":
         raise BackupError("Копия повреждена: неизвестный способ шифрования.")
@@ -620,7 +622,9 @@ def open_backup(data: bytes, *, password: str = "", box=None) -> Dict[str, Any]:
             key = _password_key(password, kdf)
         else:
             raise BackupError("Копия повреждена: неизвестный способ шифрования.")
-        nonce = base64.b64decode(str(doc.get("nonce") or ""), validate=True)
+        nonce = base64.b64decode(doc["nonce"], validate=True)
+        if len(nonce) != 12:
+            raise ValueError("неверная длина nonce")
         sealed = base64.b64decode(str(doc.get("data") or ""), validate=True)
     except (KeyError, TypeError, ValueError):
         raise BackupError("Копия повреждена: заголовок шифрования не читается.") from None

@@ -688,6 +688,8 @@ def imap_coverage(ctx, acc, emit, state: Optional[Dict[str, Tuple[int, int]]] = 
 
     ``state`` — сюда записывается (UIDVALIDITY, UIDNEXT) каждой папки на момент сверки: перед удалением
     :func:`imap_changed` проверит, что с тех пор писем не прибавилось."""
+    from ..errors import ImapProtocolError
+    from ..imap.resync import full_search
     from .imap_ops import _cancelled, connect, copied_to_archive, missing_in_archive
     gaps: List[str] = []
     conn = connect(ctx, acc)
@@ -697,17 +699,20 @@ def imap_coverage(ctx, acc, emit, state: Optional[Dict[str, Tuple[int, int]]] = 
             if not f.selectable:
                 continue
             info = conn.select(f.name, readonly=True)
+            try:
+                uids = full_search(conn, f.name, info)
+            except ImapProtocolError as exc:
+                return False, f"«{f.name}» — {exc.message}"
+            if not info["uidvalidity"] or not info["uidnext"]:
+                return False, f"«{f.name}» — сервер не сообщил UIDVALIDITY или UIDNEXT"
             if state is not None:
-                state[f.name] = (int(info.get("uidvalidity") or 0), int(info.get("uidnext") or 0))
-            if not int(info.get("exists") or 0):
-                continue
-            uids = conn.search_uids(info)
+                state[f.name] = (info["uidvalidity"], info["uidnext"])
             if not uids:
                 continue
             if not copied_to_archive(ctx.svc, acc, f):
                 gaps.append(f"«{f.name}»: папка не копируется в архив (исключена в настройках), писем {len(uids)}")
                 continue
-            missing = missing_in_archive(ctx, acc, f.name, info.get("uidvalidity"), uids, conn=conn)
+            missing = missing_in_archive(ctx, acc, f.name, info["uidvalidity"], uids, conn=conn)
             if missing:
                 gaps.append(f"«{f.name}»: нет в архиве {len(missing)} из {len(uids)}")
         if conn.bad_folder_names:

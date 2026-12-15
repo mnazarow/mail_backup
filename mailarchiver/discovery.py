@@ -5,6 +5,7 @@ import hmac
 import re
 from collections import Counter
 
+from . import insight_language as language
 from . import insight_text as local
 from .errors import ValidationError
 
@@ -60,12 +61,12 @@ def evidence(question, text):
     lines = [line.strip() for line in re.split(r"(?<=[.!?])\s+|\n+", text) if line.strip()]
     def weight(line):
         match = sum((local._terms(line)[0] & terms).values())
-        return match, sum(bool(r.search(line)) for r in (local._AMOUNTS, local._PROMISE, local._DATES, _STATE))
+        return match, bool(language.commitment(line)) + sum(bool(r.search(line)) for r in (local._AMOUNTS, local._DATES, _STATE))
     quote = max(lines, key=weight, default="")
     topics = local._terms(text)[1]
     refs = _REF.findall(quote)
     states = set("open" if s.casefold().startswith(("не", "not", "un")) else "paid" for s in _STATE.findall(quote))
     return dict(quote=quote, dates=local._DATES.findall(quote)[:5], amounts=local._AMOUNTS.findall(quote)[:5],
-                commitment=bool(local._PROMISE.search(quote)), topics=[k for k, _ in topics.most_common(2)],
+                commitment=bool(language.commitment(quote)), topics=[k for k, _ in topics.most_common(2)],
                 ref=" ".join(refs[0]).casefold().replace("ё", "е") if len(refs) == 1 else "",
                 state=next(iter(states)) if len(states) == 1 else "")

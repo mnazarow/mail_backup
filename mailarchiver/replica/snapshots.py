@@ -208,6 +208,9 @@ def verify_signature(box, path: str, sig_path: Optional[str] = None) -> Dict:
             sig = json.loads(fh.read(64 * 1024))
         if not isinstance(sig, dict) or sig.get("format") != _SIG_FORMAT:
             raise ValueError("не та подпись")
+        mac = sig.get("hmac")
+        if not isinstance(mac, str) or not re.fullmatch(r"[0-9a-f]{64}", mac):
+            raise ValueError("неверный формат HMAC")
     except (OSError, ValueError) as exc:
         return {"status": "bad", "message": f"Файл подписи не читается: {exc}"}
     key = _sig_key(box)
@@ -215,8 +218,7 @@ def verify_signature(box, path: str, sig_path: Optional[str] = None) -> Dict:
         return {"status": "other_key", "message": "Снимок подписан другим ключом secret.key (другой сервер или ключ "
                                                   "сменился)."}
     digest = file_sha256(path)
-    if not hmac.compare_digest(str(sig.get("hmac") or ""), _sig_mac(key, digest)) \
-            or str(sig.get("sha256") or "") != digest:
+    if not hmac.compare_digest(mac, _sig_mac(key, digest)) or sig.get("sha256") != digest:
         return {"status": "bad", "message": "Подпись не совпадает: снимок изменён или повреждён после снятия."}
     return {"status": "ok", "message": "Подпись снимка верна."}
 

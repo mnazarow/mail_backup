@@ -378,7 +378,10 @@ class S3Client:
                     _s, headers, _b = self._call(
                         "PUT", key, query={"partNumber": str(number), "uploadId": upload_id}, body=chunk,
                         extra_signed={"content-md5": _md5_b64(chunk)}, what=f"часть {number} файла {key}")
-                    parts.append((number, headers.get("etag", "")))
+                    etag = headers.get("etag")
+                    if not etag:
+                        raise ReplicaError(f"Хранилище S3 не подтвердило часть {number} файла {key}.")
+                    parts.append((number, etag))
             xml = ["<CompleteMultipartUpload>"]
             for number, etag in parts:
                 xml.append(f"<Part><PartNumber>{number}</PartNumber><ETag>{xml_escape(etag)}</ETag></Part>")
@@ -387,7 +390,11 @@ class S3Client:
             _s, _h, done = self._call("POST", key, query={"uploadId": upload_id}, body=payload,
                                       what=f"завершение загрузки {key}", ok=(200,))
             # Ошибка может прийти с кодом 200 — внутри тела ответа.
-            if b"<Error>" in done:
+            try:
+                result = ET.fromstring(done.strip())
+            except ET.ParseError as exc:
+                raise ReplicaError(f"Хранилище S3 не подтвердило сборку файла {key}.") from exc
+            if _local(result.tag) != "CompleteMultipartUploadResult":
                 code, message = _parse_error(done)
                 raise ReplicaError(f"Хранилище S3 не собрало файл {key}: {code} {message}".strip(),
                                    retryable=True)
@@ -471,7 +478,11 @@ class S3Client:
                         time.sleep(2 ** attempt)
                         continue
                     raise self._error(resp.status, code, message, f"скачивание {key}")
-                expected = resp.getheader("Content-Length")
+                content_length = resp.getheader("Content-Length")
+                try:
+                    expected = int(content_length) if content_length is not None else None
+                except ValueError as exc:
+                    raise ReplicaError(f"Хранилище S3 вернуло неверный размер файла {key}.") from exc
                 got = 0
                 digest = hashlib.sha256()
                 if dest:
@@ -486,7 +497,7 @@ class S3Client:
                         else:
                             digest.update(block)
                         got += len(block)
-                if expected is not None and int(expected) != got:
+                if expected is not None and expected != got:
                     raise ReplicaError(f"Файл {key} скачан не полностью ({got} из {expected} байт).",
                                        retryable=True)
                 if tmp and dest:
@@ -545,44 +556,27 @@ class S3Client:
                         failed.append(key)
                 continue
             try:
-                root = ET.fromstring(body) if body else None
-            except ET.ParseError:
-                root = None
-            if root is not None:
-                for child in root:
-                    if _local(child.tag) == "Error":
-                        failed.append(_child_text(child, "Key"))
-        return failed
-
-    def list_prefixes(self, prefix: str) -> List[str]:
-        """«Подкаталоги» первого уровня под префиксом (CommonPrefixes с разделителем «/»)."""
-        out: List[str] = []
-        token = ""
-        while True:
-            query = {"list-type": "2", "max-keys": "1000", "prefix": prefix, "delimiter": "/"}
-            if token:
-                query["continuation-token"] = token
-            _s, _h, body = self._call("GET", query=query, bucket_level=True, what="список каталогов",
-                                      ok=(200,))
-            try:
                 root = ET.fromstring(body)
             except ET.ParseError as exc:
-                raise ReplicaError("Хранилище S3 вернуло непонятный ответ на запрос списка.") from exc
+                raise ReplicaError("Хранилище S3 не подтвердило пакетное удаление.") from exc
+            if _local(root.tag) != "DeleteResult":
+                raise ReplicaError("Хранилище S3 не подтвердило пакетное удаление.")
             for child in root:
-                if _local(child.tag) == "CommonPrefixes":
-                    value = _child_text(child, "Prefix")
-                    if value:
-                        out.append(value)
-            truncated = _child_text(root, "IsTruncated").lower() == "true"
-            token = _child_text(root, "NextContinuationToken")
-            if not truncated or not token:
-                return out
+                if _local(child.tag) == "Error":
+                    key = _child_text(child, "Key")
+                    if key not in batch:
+                        raise ReplicaError("В ответе S3 об ошибке удаления не удалось определить объект.")
+                    failed.append(key)
+        return failed
 
-    def list(self, prefix: str = "") -> Iterator[Tuple[str, int]]:
-        """Все объекты с префиксом: (ключ, размер)."""
+    def _pages(self, prefix, folders=False):
+        """Обрыв выдачи или повтор страницы запрещает принимать перечень за полный."""
+        seen = set()
         token = ""
         while True:
             query = {"list-type": "2", "max-keys": "1000", "prefix": prefix}
+            if folders:
+                query["delimiter"] = "/"
             if token:
                 query["continuation-token"] = token
             _s, _h, body = self._call("GET", query=query, bucket_level=True, what="список объектов",
@@ -590,18 +584,42 @@ class S3Client:
             try:
                 root = ET.fromstring(body)
             except ET.ParseError as exc:
-                raise ReplicaError("Хранилище S3 вернуло непонятный ответ на запрос списка объектов.") from exc
+                raise ReplicaError("Хранилище S3 вернуло непонятный ответ на запрос списка.") from exc
+            truncated = _child_text(root, "IsTruncated").lower()
+            if _local(root.tag) != "ListBucketResult" or truncated not in ("true", "false"):
+                raise ReplicaError("Хранилище S3 не подтвердило полноту списка.")
+            if truncated == "true":
+                token = _child_text(root, "NextContinuationToken")
+                if not token or token in seen:
+                    raise ReplicaError("Хранилище S3 вернуло неполный список без нового маркера продолжения.")
+                seen.add(token)
+            yield root
+            if truncated == "false":
+                return
+
+    def list_prefixes(self, prefix: str) -> List[str]:
+        """«Подкаталоги» первого уровня под префиксом (CommonPrefixes с разделителем «/»)."""
+        out: List[str] = []
+        for root in self._pages(prefix, folders=True):
+            for child in root:
+                if _local(child.tag) == "CommonPrefixes":
+                    value = _child_text(child, "Prefix")
+                    if not value.startswith(prefix) or not value.endswith("/") or value == prefix:
+                        raise ReplicaError("S3 вернул недопустимый префикс каталога.")
+                    out.append(value)
+        return out
+
+    def list(self, prefix: str = "") -> Iterator[Tuple[str, int]]:
+        """Все объекты с префиксом: (ключ, размер)."""
+        for root in self._pages(prefix):
             for child in root:
                 if _local(child.tag) != "Contents":
                     continue
-                key = _child_text(child, "Key")
+                key = next((e.text or "" for e in child if _local(e.tag) == "Key"), "")
                 try:
-                    size = int(_child_text(child, "Size", "0") or 0)
-                except ValueError:
-                    size = 0
-                if key:
-                    yield key, size
-            truncated = _child_text(root, "IsTruncated").lower() == "true"
-            token = _child_text(root, "NextContinuationToken")
-            if not truncated or not token:
-                return
+                    size = int(_child_text(child, "Size"))
+                except ValueError as exc:
+                    raise ReplicaError("Хранилище S3 не указало размер объекта.") from exc
+                if size < 0 or not key or not key.startswith(prefix):
+                    raise ReplicaError("Хранилище S3 вернуло недопустимое описание объекта.")
+                yield key, size

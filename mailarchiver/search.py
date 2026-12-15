@@ -42,6 +42,9 @@ _META_WATERMARK = "search_last_id"
 #: «Поколение» индекса: перестройка его меняет, и проход, начатый до неё, не
 #: запишет свою порцию поверх очищенного индекса.
 _META_GEN = "search_gen"
+_REFRESH = "search_refresh_from"
+_REFRESH_END = "search_refresh_end"
+_CUT_BODY, _CUT_ATTACH, _CUT_ADDRESS, _CUT_SUBJECT = 1, 2, 4, 8
 _META_BODIES = "search_body_policy"
 # Значение stage у письма: -2 ещё не читали, -1 ошибка (повтор в следующем проходе),
 # 0 заголовки, 1 текст письма, 2 также вложения, 3 вложения с OCR.
@@ -110,7 +113,12 @@ def ensure_schema(conn, *, partition_terms=False) -> bool:
                  "actor TEXT NOT NULL, useful INTEGER NOT NULL, PRIMARY KEY(message_id,question,actor))")
     conn.execute("CREATE TABLE IF NOT EXISTS search_state (message_id INTEGER PRIMARY KEY "
                  "REFERENCES messages(id) ON DELETE CASCADE, stage INTEGER NOT NULL DEFAULT -2, "
-                 "sender TEXT NOT NULL DEFAULT '', recipients TEXT NOT NULL DEFAULT '')")
+                 "sender TEXT NOT NULL DEFAULT '', recipients TEXT NOT NULL DEFAULT '', "
+                 "incomplete INTEGER NOT NULL DEFAULT 15)")
+    if "incomplete" not in {r[1] for r in conn.execute("PRAGMA table_info(search_state)").fetchall()}:
+        # Старый индекс не различал усечение и полное чтение. Сохраняем его для поиска.
+        conn.execute("ALTER TABLE search_state ADD COLUMN incomplete INTEGER NOT NULL DEFAULT 15")
+        _refresh(conn)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_search_pending ON search_state(message_id) WHERE stage < 0")
     # Только письма с таймаутом. По-прежнему можно искать по уже прочитанным частям письма.
     conn.execute("CREATE TABLE IF NOT EXISTS search_ocr_retry (message_id INTEGER PRIMARY KEY "
@@ -214,6 +222,15 @@ def extract(open_fn, *, with_body: bool, body_cap_chars: int) -> Dict[str, str]:
               "recipients": _addresses(hdr("To"), hdr("Cc")),
               "attach": " ".join(decode_mime_header(a.get("filename") or "") for a in res["attachments"])[:2000],
               "body": ""}
+    incomplete = 0
+    if top is None or bool(getattr(top, "defects", ())):
+        incomplete |= _CUT_SUBJECT | _CUT_ADDRESS | _CUT_BODY | _CUT_ATTACH
+    if any(len(fields[k]) >= ADDRS_CAP for k in ("addrs", "sender", "recipients")):
+        incomplete |= _CUT_ADDRESS
+    if res["parts_truncated"] or res["attachments_total"] > len(res["attachments"]) or len(fields["attach"]) >= 2000:
+        incomplete |= _CUT_ATTACH
+    if res["attachments_total"]:
+        fields["_has_parts"] = "1"
     if with_body:
         texts = {}
         for ctype, buf in res["captured"].items():
@@ -222,10 +239,20 @@ def extract(open_fn, *, with_body: bool, body_cap_chars: int) -> Dict[str, str]:
             data = dec.feed(bytes(buf)) + dec.close()
             texts[ctype] = decode_text_bytes(data, leaf.charset)
         text = texts.get("text/plain") or html_to_text(texts.get("text/html", ""))
-        text = strip_quotes(text)
+        if texts.get("text/plain") and texts.get("text/html"):
+            if text.split() != html_to_text(texts["text/html"]).split():
+                incomplete |= _CUT_BODY
+        stripped = strip_quotes(text)
+        if (any(res["cut"].values()) or res["parts_truncated"] or res.get("extra_text")
+                or stripped.strip() != text.strip().replace("\r\n", "\n") or "\ufffd" in text):
+            incomplete |= _CUT_BODY
+        text = stripped
         text = re.sub(r"[ \t\r\f\v]+", " ", text)
         text = re.sub(r"\n\s*\n+", "\n", text).strip()
         fields["body"] = text[:body_cap_chars]
+        if len(text) > body_cap_chars:
+            incomplete |= _CUT_BODY
+    fields["_incomplete"] = str(incomplete)
     return {k: normalize(v) for k, v in fields.items()}
 
 
@@ -256,6 +283,9 @@ def incomplete_ids(svc, ids: Iterable[int], query: str) -> set:
     fields = {field for _, _, field in _query_terms(query)}
     need_body = bool(fields & {"", "body"})
     need_attach = bool(fields & {"", "attach"})
+    mask = sum(flag for name, flag in (("body", _CUT_BODY), ("attach", _CUT_ATTACH),
+                                      ("addrs", _CUT_ADDRESS), ("subject", _CUT_SUBJECT))
+               if "" in fields or name in fields)
     if not fields or (need_body and not bodies_enabled(svc)):
         return wanted
     stage = _BODY if need_body else _HEADERS
@@ -268,8 +298,8 @@ def incomplete_ids(svc, ids: Iterable[int], query: str) -> set:
                 if need_attach and attachment_stage == _OCR else "")
     rows = db.query(f"SELECT m.id FROM messages m JOIN search_state s ON s.message_id=m.id "
                     f"JOIN {FTS_TABLE} f ON f.rowid=m.id WHERE m.id IN ({marks}) AND s.stage>=? "
-                    "AND (m.has_attach=0 OR s.stage>=?)" + complete,
-                    (*wanted, stage, attachment_stage if need_attach else stage))
+                    "AND (m.has_attach=0 OR s.stage>=?) AND (s.incomplete & ?)=0" + complete,
+                    (*wanted, stage, attachment_stage if need_attach else stage, mask))
     return wanted.difference(int(r[0]) for r in rows)
 
 
@@ -309,6 +339,7 @@ def status(svc) -> Dict:
     pending = pending_count(db) if available else 0
     return {"enabled": bool(svc.rt("search", "enabled")), "available": available,
             "indexed": max(0, total - pending), "total": total, "pending": pending, "last_id": last,
+            "refreshing": refreshing(db),
             "errors": int(db.scalar("SELECT (SELECT COUNT(*) FROM search_state WHERE stage=-1) + "
                                     "(SELECT COUNT(*) FROM search_ocr_retry)") or 0),
             "bodies": bodies_enabled(svc), "attachments": attachments_enabled(svc),
@@ -335,12 +366,31 @@ def _db_size(db) -> int:
         return 0
 
 
+def _refresh(conn):
+    end = conn.execute("SELECT COALESCE(MAX(id),0) FROM messages").fetchone()[0]
+    for key, value in ((_REFRESH, 0), (_REFRESH_END, end)):
+        conn.execute("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                     (key, str(value)))
+
+
+def refreshing(db):
+    return int(db.get_meta(_REFRESH) or 0) < int(db.get_meta(_REFRESH_END) or 0)
+
+
+def refresh_index(db):
+    """Ручная перестройка. Заменяем записи только после успешного повторного чтения."""
+    with db.transaction() as conn:
+        conn.execute("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key=?", (_META_GEN,))
+        _refresh(conn)
+
+
 def reset_index(db, *, attachments_only=False) -> None:
     """Очистить индекс — следующий проход проиндексирует архив заново."""
     with db.transaction() as conn:
         conn.execute("INSERT INTO meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET "
                      "value=CAST(COALESCE(value, '0') AS INTEGER) + 1", (_META_GEN,))
         conn.execute("DELETE FROM semantic_vectors")
+        conn.execute("DELETE FROM meta WHERE key IN (?,?)", (_REFRESH, _REFRESH_END))
         conn.execute("DELETE FROM search_ocr_retry")
         if attachments_only:
             affected = "SELECT id FROM messages WHERE has_attach=1"
@@ -395,7 +445,7 @@ def ocr_settings(svc) -> Optional[Dict]:
         return {"lang": "rus+eng", "max_pages": 5, "time_s": 60.0}
 
 
-def attachments_text(svc, open_fn, cap_chars: int, on_ocr_timeout=None) -> str:
+def attachments_text(svc, open_fn, cap_chars: int, on_ocr_timeout=None, incomplete=None) -> str:
     """Текст поддерживаемых вложений письма (PDF, Word, Excel…), не больше ``cap_chars``."""
     from email import message_from_binary_file
     from email.policy import compat32
@@ -415,9 +465,14 @@ def attachments_text(svc, open_fn, cap_chars: int, on_ocr_timeout=None) -> str:
     with open_fn() as fh:
         msg = message_from_binary_file(fh, policy=compat32)
     out: List[str] = []
+    def missing():
+        if incomplete:
+            incomplete()
+
     left = cap_chars
     for part in _iter_parts(msg):
         if left <= 0:
+            missing()
             break
         ctype = (part.get_content_type() or "").lower()
         try:
@@ -425,7 +480,11 @@ def attachments_text(svc, open_fn, cap_chars: int, on_ocr_timeout=None) -> str:
         except Exception:  # noqa: BLE001
             filename = ""
         disp = part.get_content_disposition()
-        if not _is_attachment(ctype, disp, filename) or not attachtext.kind_of(filename, ctype, ocr=bool(ocr)):
+        if not _is_attachment(ctype, disp, filename):
+            continue
+        kind = attachtext.kind_of(filename, ctype, ocr=bool(ocr))
+        if not kind:
+            missing()
             continue
         if ctype == "message/rfc822":
             payload = part.as_bytes() if not part.is_multipart() else b""
@@ -438,12 +497,25 @@ def attachments_text(svc, open_fn, cap_chars: int, on_ocr_timeout=None) -> str:
         else:
             payload = _decoded_payload(part) or b""
         if not payload or len(payload) > max_one:
+            missing()
             continue
+        # Лимиты срабатывают до нормализации пробелов. Даже короткий результат
+        # не доказывает полноту. В сканах, PDF и вложенных EML часть текста может
+        # отсутствовать из-за отбора страниц или вложенных MIME-частей.
+        if ((kind in attachtext.TEXT_EXT and len(payload) > left * 4)
+                or (kind in attachtext.HTML_EXT and len(payload) > left * 8)
+                or kind in attachtext.IMAGE_EXT or kind in (".pdf", ".eml")):
+            missing()
         text = attachtext.extract(filename, ctype, payload, left, time_s, ocr=ocr, on_ocr_timeout=on_ocr_timeout)
+        if not text or len(text) >= left or "\ufffd" in text:
+            missing()
         if text:
             out.append(text)
             left -= len(text)
-    return "\n".join(out)[:cap_chars]
+    joined = "\n".join(out)
+    if len(joined) > cap_chars:
+        missing()
+    return joined[:cap_chars]
 
 
 def _row_fields(svc, row, with_body: bool, body_cap: int, attach_cap: int = 0) -> Tuple[Dict[str, str], str]:
@@ -463,10 +535,15 @@ def _row_fields(svc, row, with_body: bool, body_cap: int, attach_cap: int = 0) -
         return fields, str(getattr(exc, "message", None) or exc) or "ошибка чтения"
     if not full["subject"]:
         full["subject"] = fields["subject"]
+    def skipped():
+        full["_incomplete"] = str(int(full.get("_incomplete", 0)) | _CUT_ATTACH)
+
+    if full.get("_has_parts") and (not _row_has(row, "has_attach") or not attach_cap):
+        skipped()
     if attach_cap and _row_has(row, "has_attach") and int(_row_has(row, "size") or 0) <= ATTACH_MESSAGE_MAX:
         try:
             text = attachments_text(svc, lambda r=row: svc.store.open_message(r["account_id"], r["stored_path"]),
-                                    attach_cap, lambda: full.update(ocr_timeout="1"))
+                                    attach_cap, lambda: full.update(ocr_timeout="1"), skipped)
         except Exception as exc:  # noqa: BLE001 - вложения не прочитались — письмо остаётся в индексе
             log.debug("Текст вложений письма #%s не извлечён: %s", row["id"], exc)
             return full, str(exc) or "ошибка чтения вложений"
@@ -519,7 +596,7 @@ def _stage(svc, with_body: bool, attach_cap: int) -> int:
     return _OCR if ocr_settings(svc) else _ATTACH
 
 
-def _store_batch(conn, batch, stage: int, gen: str) -> Optional[int]:
+def _store_batch(conn, batch, stage: int, gen: str, *, refresh: bool = False) -> Optional[int]:
     """Зафиксировать данные и покрытие вместе. Удалённые за время чтения письма не воскрешаем."""
     lock = " FOR UPDATE" if is_pg(conn) else ""
     now_gen = conn.execute("SELECT value FROM meta WHERE key=?" + lock, (_META_GEN,)).fetchone()
@@ -566,12 +643,22 @@ def _store_batch(conn, batch, stage: int, gen: str) -> Optional[int]:
             actual = _BODY
         data.append((mid, *(fields[k] for k in _FIELDS)))
         states.append((actual, _address_words(fields.get("sender", fields["addrs"])),
-                       _address_words(fields.get("recipients", "")), mid))
+                       _address_words(fields.get("recipients", "")), int(fields.get("_incomplete", 15)), mid))
     changed = keep | {row[0] for row in data}
+    if refresh and data:
+        # Удаление вектора удаляет и оценки пользователя. При фоновой перестройке
+        # оставим их, если состав доступных для модели полей полностью совпадает.
+        values = {row[0]: (state[0], *row[1:]) for row, state in zip(data, states)}
+        for old in conn.execute(
+                f"SELECT v.message_id,s.stage,f.subject,f.addrs,f.attach,f.body FROM semantic_vectors v "
+                f"JOIN search_state s ON s.message_id=v.message_id JOIN {FTS_TABLE} f ON f.rowid=v.message_id "
+                f"WHERE v.message_id IN ({','.join('?' * len(values))})", tuple(values)):
+            if values[old[0]] == tuple(old)[1:]:
+                changed.discard(old[0])
     if changed:
         conn.execute(f"DELETE FROM semantic_vectors WHERE message_id IN ({','.join('?' * len(changed))})", tuple(changed))
     _write_rows(conn, data)
-    conn.executemany("UPDATE search_state SET stage=?, sender=?, recipients=? WHERE message_id=?", states)
+    conn.executemany("UPDATE search_state SET stage=?, sender=?, recipients=?, incomplete=? WHERE message_id=?", states)
     return len(data)
 
 
@@ -587,6 +674,11 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
     attach_cap = 0 if deferred else _attach_cap(svc)
     stage = _stage(svc, with_body, attach_cap)
     total_pending = pending_count(db)
+    cursor = int(db.get_meta(_REFRESH) or 0)
+    end = int(db.get_meta(_REFRESH_END) or 0)
+    if cursor < end:
+        total_pending += int(db.scalar("SELECT COUNT(*) FROM search_state WHERE stage>=0 AND message_id>? "
+                                       "AND message_id<=?", (cursor, end)))
     last = done = errors = 0
     started = time.monotonic()
     while True:
@@ -594,15 +686,27 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
             break
         if max_seconds is not None and time.monotonic() - started > max_seconds:
             break
-        rows = db.query("SELECT id, account_id, stored_path, subject, from_addr, size, has_attach FROM messages "
-                        "WHERE id IN (SELECT message_id FROM search_state WHERE stage < 0 AND message_id > ? "
-                        "UNION ALL SELECT message_id FROM search_ocr_retry WHERE attempts<? AND message_id>? "
-                        "ORDER BY message_id LIMIT ?) ORDER BY id", (last, 0 if deferred else _OCR_ATTEMPTS, last, BATCH))
+        refreshing_batch = cursor < end
+        query = "SELECT id, account_id, stored_path, subject, from_addr, size, has_attach FROM messages "
+        if refreshing_batch:
+            rows = db.query(query + "WHERE id>? AND id<=? ORDER BY id LIMIT ?", (cursor, end, BATCH))
+            if not rows:
+                with db.transaction() as conn:
+                    conn.execute("UPDATE meta SET value=? WHERE key=? AND value=? "
+                                 "AND (SELECT value FROM meta WHERE key=?)=?",
+                                 (str(end), _REFRESH, str(cursor), _META_GEN, gen))
+                cursor = end
+                continue
+        else:
+            rows = db.query(query + "WHERE id IN (SELECT message_id FROM search_state WHERE stage < 0 AND message_id > ? "
+                            "UNION ALL SELECT message_id FROM search_ocr_retry WHERE attempts<? AND message_id>? "
+                            "ORDER BY message_id LIMIT ?) ORDER BY id", (last, 0 if deferred else _OCR_ATTEMPTS, last, BATCH))
         if not rows:
             break
         batch = []
         for row in rows:
-            fields, error = _row_fields(svc, row, with_body, body_cap, attach_cap)
+            fields, error = _row_fields(svc, row, with_body, body_cap,
+                                        _attach_cap(svc) if refreshing_batch and deferred else attach_cap)
             if error:
                 errors += 1
                 if errors <= 20 and event is not None:
@@ -610,15 +714,20 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
             batch.append((row, fields, error))
             last = int(row["id"])
         with db.transaction() as conn:
-            count = _store_batch(conn, batch, stage, gen)
+            batch_stage = _stage(svc, with_body, _attach_cap(svc)) if refreshing_batch and deferred else stage
+            count = _store_batch(conn, batch, batch_stage, gen, refresh=refreshing_batch)
             if count is None:
                 break
+            if refreshing_batch:
+                conn.execute("UPDATE meta SET value=? WHERE key=? AND value=?", (str(last), _REFRESH, str(cursor)))
+                cursor = last
             conn.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET "
                          "value=excluded.value WHERE CAST(meta.value AS BIGINT)< ?", (_META_WATERMARK, str(last), last))
         done += count
         if progress is not None:
             progress(done, max(total_pending, done), f"Проиндексировано писем: {done} из {total_pending}")
     return {"indexed": done, "errors": errors, "pending": pending_count(db), "available": True,
+            "refreshing": refreshing(db),
             "bodies": with_body}
 
 

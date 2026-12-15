@@ -42,9 +42,11 @@ async function viewRecovery(c, tab='health', initialId=0) {
     <div class="btn-row">${btn('drill','Проверить восстановление')}${state.replica.enabled?btn('deletions','Предпросмотр удалений'):''}<a href="#/jobs" class="btn ghost">Очередь и задания</a></div>
     <div id="rc-deletion-plan"></div></div>
     <div class="card"><h3>Почтовые ящики</h3>
-    ${accounts.length?table(['Ящик','Писем','Последняя полная копия','Статус',''],accounts.map(a=>`<tr>
+    ${accounts.length?table(['Ящик','Писем','Последняя полная копия','Статус','Целостность','Пробный возврат последней версии',''],accounts.map(a=>`<tr>
       <td>${uesc(a.name)}<div class="small muted">${uesc(a.username)}</div></td><td>${fmtNum(a.messages)}</td><td>${dates(a.complete_at)}</td>
       <td>${!a.enabled?'<span class="badge queued">Выключен</span>':a.in_time?'<span class="badge success">В срок</span>':'<span class="badge partial">Проверить</span>'}</td>
+      <td>${a.integrity_ok?'<span class="badge success">Подтверждена</span>':a.cleanup_blocked?'<span class="badge failed">Есть расхождения</span>':'<span class="badge queued">Нет свежей сверки</span>'}
+      <div class="small muted">${dates(a.checked_at)}</div></td><td>${dates(a.trial_at)}</td>
       <td>${a.cleanup_blocked?`<button class="btn danger sm" data-block="${Number(a.id)}">Очистка заблокирована</button>`:''}
       <button class="btn sm" data-versions="${Number(a.id)}">Версии</button></td></tr>`)):'<a href="#/accounts">Добавить ящик</a>'}</div>
     <div class="card"><h3>Прогноз места на диске</h3>
@@ -105,6 +107,7 @@ async function viewRecovery(c, tab='health', initialId=0) {
         ${r.complete?'<span class="badge">Сверка завершена</span>':'<b class="badge failed">Есть расхождения</b>'}
         ${r.blocked?'<b class="badge failed">Блокировка при сверке</b>':''}
         ${r.can_release?`<button class="btn danger sm" data-release="${Number(r.id)}">Принять опись и снять блокировку</button>`:''}</div>
+        ${r.cumulative?`<p class="badge failed">${t('Накопленная потеря')} · ${uesc(r.cumulative.folder)} · ${fmtNum(r.cumulative.removed)} / ${fmtNum(r.cumulative.before)} · ${dates(r.cumulative.since)}</p>`:''}
         ${r.needs_strong?'<p>Нужна повторная глубокая сверка</p>':''}
         ${local?`<p>Локальных файлов · ${fmtNum(local.count)} / ${fmtBytes(local.bytes)}　Повреждено · ${fmtNum(local.corrupt)}</p>
           ${local.samples.map(v=>`<p>${uesc(v.folder)} · UID ${Number(v.uid)} · №${Number(v.id)}</p>`).join('')}`:''}

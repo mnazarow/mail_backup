@@ -14,7 +14,7 @@ from bisect import bisect_left, bisect_right
 from imapclient.exceptions import IMAPClientError
 from imapclient.response_parser import parse_fetch_response
 
-from ..errors import ImapConnectionError, ImapError, ImapTimeoutError
+from ..errors import ImapConnectionError, ImapError, ImapProtocolError, ImapTimeoutError
 from ..logging_setup import get_logger
 from .client import _map_exception, uid_set
 
@@ -69,7 +69,7 @@ def _unpack(value: str) -> list[int]:
     return uids
 
 
-def _changes(conn, old, old_mod, old_next, info):
+def _changes(conn, old, old_mod, old_next, info, changed):
     # IMAPClient.fetch фильтрует результат по заданным UID и не принимает «1:*».
     wire = conn.client._imap
     quick = conn._resync_mode == "QRESYNC"
@@ -91,6 +91,8 @@ def _changes(conn, old, old_mod, old_next, info):
         uid = item[b"UID"]
         if not 0 < uid < info["uidnext"] or (uid < old_next and uid not in values):
             return None
+        if uid < old_next:
+            changed.add(uid)
         values.add(uid)
     if len(values) != info["exists"]:
         return None  # в частности, CONDSTORE без VANISHED при удалениях
@@ -101,7 +103,7 @@ def _changes(conn, old, old_mod, old_next, info):
     return sorted(values)
 
 
-def _reuse(conn, data, info, now):
+def _reuse(conn, data, info, now, changed):
     if (data["validity"] != info["uidvalidity"] or data["next"] > info["uidnext"]
             or data["mod"] > info["highestmodseq"] or not 0 <= now - data["full"] < FULL_AFTER):
         return None
@@ -112,34 +114,120 @@ def _reuse(conn, data, info, now):
         if data["next"] == info["uidnext"] and len(old) == info["exists"]:
             return old
         return None
-    return _changes(conn, old, int(data["mod"]), int(data["next"]), info)
+    return _changes(conn, old, int(data["mod"]), int(data["next"]), info, changed)
 
 
-def search(db, conn, acc, folder, info, state):
-    if not (getattr(conn, "_resync_mode", "") and info.get("highestmodseq", 0) > 0 and
-            info["uidvalidity"] > 0 and info["uidnext"] > 1 and 0 < info["exists"] <= MAX_UIDS
+def full_search(conn, folder, info):
+    """Только проверенный набор UID можно использовать для отметок об удалении."""
+    for attempt in range(2):
+        if attempt:
+            fresh = conn.select(folder, readonly=True)
+            if fresh["uidvalidity"] != info["uidvalidity"]:
+                raise ImapProtocolError("UIDVALIDITY изменилась во время поиска. Повторите копирование.")
+            info.clear()
+            info.update(fresh)
+        values = conn.search_uids(info)
+        # Письмо могло поступить или исчезнуть между EXAMINE и SEARCH.
+        limit = info.get("uidnext") or 2**32
+        if (len(values) == info["exists"] and 0 < limit <= 2**32
+                and all(type(uid) is int and 0 < uid < limit for uid in values)
+                and len(set(values)) == len(values)):
+            return values
+    raise ImapProtocolError("Повторный SEARCH не согласуется с EXAMINE. "
+                            f"В папке {info['exists']} писем, получено {len(values)} UID. "
+                            "Состояние папки сохранено без изменений.")
+
+
+def _cacheable(info):
+    return (info.get("highestmodseq", 0) > 0 and info["uidvalidity"] > 0
+            and info["uidnext"] > 1 and 0 < info["exists"] <= MAX_UIDS)
+
+
+def search(db, conn, acc, folder, info, state, *, sync_flags=None):
+    if not (getattr(conn, "_resync_mode", "") and _cacheable(info)
             and hasattr(db, "get_meta") and hasattr(db, "set_imap_cache")):
-        return conn.search_uids(info)
+        values = full_search(conn, folder, info)
+        if sync_flags:
+            sync_flags(values)
+        return values
     source = json.dumps([acc.host, acc.port, acc.username, acc.server_id, folder])
     key = f"resync1:{acc.id}:" + hashlib.sha256(source.encode()).hexdigest()
     raw = db.get_meta(key) if state else None
     now = time.time()
     full, values = now, None
+    changed: set[int] = set()
+    flags_ok = False
     if raw:
         try:
             data = json.loads(raw)
-            values = _reuse(conn, data, info, now)
+            values = _reuse(conn, data, info, now, changed)
             if values is not None:
-                if data["mod"] == info["highestmodseq"]:
+                flags_ok = data.get("flags") is True
+                if data["mod"] == info["highestmodseq"] and flags_ok == bool(sync_flags):
                     return values
                 full = data["full"]
         except _FALLBACK as exc:
             _fallback(exc)
     if values is None:
-        values = conn.search_uids(info)
-    if len(set(values)) == info["exists"] and min(values) > 0 and max(values) < info["uidnext"]:
+        values = full_search(conn, folder, info)
+    # После пропущенного FETCH FLAGS перечитываем их целиком, даже при том же MODSEQ.
+    synced = bool(sync_flags and sync_flags(sorted(changed) if flags_ok else values))
+    if _cacheable(info):
         db.set_imap_cache(acc, key, json.dumps({
             "validity": info["uidvalidity"], "mod": info["highestmodseq"], "next": info["uidnext"],
-            "count": info["exists"], "full": full, "uids": uid_set(values),
+            "count": info["exists"], "full": full, "uids": uid_set(values), "flags": synced,
         }))
     return values
+
+
+def refresh_flags(db, conn, account, folder, validity, uids, check_cancel=None):
+    """Сверить метаданные известных UID, не запрашивая ни одного тела письма."""
+    changed, complete = 0, True
+    for start in range(0, len(uids), 500):
+        if check_cancel:
+            check_cancel()
+        part = uids[start:start + 500]
+        rows = db.query("SELECT id,uid,flags FROM messages WHERE account_id=? AND folder=? AND uidvalidity=? "
+                        f"AND uid IN ({','.join('?' * len(part))}) ORDER BY uid",
+                        (account.id, folder, validity, *part))
+        if not rows:  # Возможны вычищенные по сроку UID.
+            continue
+        try:
+            data = conn.client.fetch([row["uid"] for row in rows], [b"FLAGS"]) or {}
+        except Exception as exc:  # noqa: BLE001 — перевод ошибок транспорта
+            mapped = _map_exception(exc)
+            if isinstance(mapped, (ImapConnectionError, ImapTimeoutError)):
+                raise mapped from exc
+            return changed, False
+        updates = []
+        for row in rows:
+            flags = (data.get(row["uid"]) or {}).get(b"FLAGS")
+            if not isinstance(flags, (tuple, list, set)):
+                complete = False
+                continue
+            decoded = [f.decode("latin-1") if isinstance(f, bytes) else str(f) for f in flags]
+            values = [f for f in decoded if f and f != "\\Recent"]
+            old = row["flags"] or ""
+            if set(values) != set(filter(None, old.split(","))):
+                updates.append((",".join(values), row["id"], account.id, folder, validity, row["uid"], old))
+        if updates:
+            # Если пользователь изменил флаг из интерфейса во время FETCH, его правка новее.
+            with db._backup_write(account.id, account) as tx:
+                cur = tx.executemany("UPDATE messages SET flags=? WHERE id=? AND account_id=? AND folder=? "
+                                     "AND uidvalidity=? AND uid=? AND COALESCE(flags,'')=?", updates)
+                changed += max(cur.rowcount, 0)
+                complete = complete and cur.rowcount == len(updates)
+    return changed, complete
+
+
+def mark_present(db, account, folder, validity, server):
+    """Вновь найденные после сбоя поиска или перепривязки письма видны в интерфейсе."""
+    params = (account.id, folder, validity)
+    present = [r[0] for r in db.query("SELECT uid FROM messages WHERE account_id=? AND folder=? "
+                                     "AND uidvalidity=? AND gone=1", params) if r[0] in server]
+    if present:
+        with db._backup_write(account.id, account) as tx:
+            for start in range(0, len(present), 500):
+                part = present[start:start + 500]
+                tx.execute("UPDATE messages SET gone=0 WHERE account_id=? AND folder=? AND uidvalidity=? "
+                           f"AND uid IN ({','.join('?' * len(part))})", (*params, *part))

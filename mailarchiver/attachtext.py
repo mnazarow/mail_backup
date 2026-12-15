@@ -222,9 +222,12 @@ def _xml_text(xml: str) -> str:
 
 
 def _read_member(zf: zipfile.ZipFile, name: str, budget: List[int]) -> str:
+    _tick()
     info = zf.getinfo(name)
     if info.file_size > budget[0]:
-        return ""
+        # Если ранее прочитанные части оставить в выдаче, индекс посчитает
+        # документ полным. extract обработает ошибку для всего вложения.
+        raise ValueError("attachment exceeds the XML read budget")
     budget[0] -= info.file_size
     return zf.read(name).decode("utf-8", "replace")
 
@@ -365,6 +368,10 @@ class _Pdf:
         filters = re.findall(rb"/(FlateDecode|Fl|ASCIIHexDecode|AHx|ASCII85Decode|A85|DCTDecode|JPXDecode|"
                              rb"CCITTFaxDecode|JBIG2Decode|LZWDecode|RunLengthDecode)\b", head)
         for f in filters:
+            # Нулевой max_length отключает лимит zlib. Бюджет общий для всех
+            # потоков документа, включая шрифты и предыдущие страницы.
+            if self.unpacked >= MAX_UNPACKED:
+                return None
             if f in (b"FlateDecode", b"Fl"):
                 d = zlib.decompressobj()
                 try:

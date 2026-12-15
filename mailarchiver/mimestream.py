@@ -504,6 +504,7 @@ def summarize(fh, is_attachment: Callable, text_cap: int) -> Dict:
     idx = 0
     parts = 0
     parts_truncated = False
+    extra_text = False
     events = scan(fh)
     try:
         for kind, leaf, payload in events:
@@ -528,6 +529,8 @@ def summarize(fh, is_attachment: Callable, text_cap: int) -> Dict:
                     capture_leaf[leaf.ctype] = leaf
                     captured[leaf.ctype] = bytearray()
                     leaf.want = True
+                elif leaf.ctype in done_types:
+                    extra_text = True
                 continue
             if kind == "data":
                 buf = captured.get(leaf.ctype)
@@ -558,4 +561,4 @@ def summarize(fh, is_attachment: Callable, text_cap: int) -> Dict:
         events.close()
     return {"headers": top_headers, "attachments": attachments, "attachments_total": attachments_total,
             "captured": captured, "capture_leaf": capture_leaf, "cut": cut,
-            "parts_truncated": parts_truncated}
+            "parts_truncated": parts_truncated, "extra_text": extra_text}

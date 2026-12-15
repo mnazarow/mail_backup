@@ -254,7 +254,11 @@ class _CliHandler(socketserver.BaseRequestHandler):
                 self.send(f"<{self.prompt}> ")
                 continue
             if cmd.upper() in ("QUIT", "EXIT"):
-                self.send("+OK: have a nice day\n")
+                try:
+                    self.send("+OK: have a nice day\n")
+                except (BrokenPipeError, ConnectionResetError):
+                    # После QUIT клиент вправе закрыть соединение до конца ответа.
+                    return
                 return
             if self.state == "login":
                 self.login_cmd(cmd)

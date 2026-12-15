@@ -162,9 +162,9 @@ def _cipher(svc, kid=None):
 
 
 @contextmanager
-def _staged(path):
+def _staged(path, *, suffix=""):
     """Приватный временный файл на том же томе. Сбой до публикации не создаёт точки."""
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pending-", delete=False) as fh:
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pending-", suffix=suffix, delete=False) as fh:
         tmp = Path(fh.name)
         try:
             yield fh
@@ -614,7 +614,34 @@ def _same_live(record, live, aid):
                  or record["path_sha256"] == hashlib.sha256(os.fsencode(live["stored_path"])).hexdigest()))
 
 
-def _heal(svc, info, row, live, raw):
+def _revision(path):
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _save_damaged(svc, aid, mid, path, before):
+    """Не затирать последние имеющиеся байты, в том числе при нехватке места."""
+    if _revision(path) != before:
+        raise StorageError("Во время проверки изменился файл письма.")
+    if before is None:
+        return
+    parent = _folder(svc.cfg.data_dir, "damaged", f"account_{aid}", create=True)
+    dest = parent / f"{mid}-{uuid.uuid4().hex}.bin"
+    with _staged(dest) as copy:
+        with path.open("rb") as original:
+            shutil.copyfileobj(original, copy, 1024 * 1024)
+        copy.flush()
+        os.fsync(copy.fileno())
+        if copy.tell() != before[2] or _revision(path) != before:
+            raise StorageError("Во время сохранения повреждённых байтов изменился файл письма.")
+        os.replace(copy.name, dest)
+        _sync_dir(parent)
+
+
+def _heal(svc, info, row, live, raw, *, before, stored=None):
     """Заменить повреждённые байты только под прежней строкой того же источника."""
     aid = info["account_id"]
     rel = live["stored_path"]
@@ -627,16 +654,24 @@ def _heal(svc, info, row, live, raw):
     required = snapshots.snapshot_cipher(svc)
     if required and not encrypted:
         raise StorageError("Включено шифрование. Исправление открытым файлом запрещено.")
-    payload = gzip.compress(raw, compresslevel=6) if rel.removesuffix(".enc").endswith(".gz") else raw
-    if encrypted:
-        if not svc.store.cipher:
-            raise StorageError("Нет ключа рабочего архива.")
-        payload = svc.store.cipher.encrypt(payload, orig_size=len(raw))
+    suffix = (".gz" if rel.removesuffix(".enc").endswith(".gz") else "") + (".enc" if encrypted else "")
     # Отсутствие каталога может означать отключённый том, автоматически его не создаём.
-    with _staged(path) as out:
-        out.write(payload)
+    with _staged(path, suffix=suffix) as out:
+        if stored is None:
+            payload = gzip.compress(raw, compresslevel=6) if suffix.startswith(".gz") else raw
+            if encrypted:
+                if not svc.store.cipher:
+                    raise StorageError("Нет ключа рабочего архива.")
+                payload = svc.store.cipher.encrypt(payload, orig_size=len(raw))
+            out.write(payload)
+        else:
+            with open(stored, "rb") as source:
+                shutil.copyfileobj(source, out, 1024 * 1024)
         out.flush()
         os.fsync(out.fileno())
+        # Проверяем именно временный файл, включая расшифровку и распаковку.
+        svc.store.check_index(live, *svc.store._stream_digest(out.name))
+        _save_damaged(svc, aid, row["mid"], path, before)
         with svc.db.transaction() as conn:
             if _source(svc, aid, conn) != info["source"]:
                 raise StorageError("Источник ящика изменился.")
@@ -650,6 +685,8 @@ def _heal(svc, info, row, live, raw):
                 raise StorageError("Файл одновременно указан для нескольких писем. Проверьте индекс.")
             if snapshots.snapshot_cipher(svc) is not required:
                 raise StorageError("Во время исправления изменился режим шифрования.")
+            if _revision(path) != before or not path.resolve().is_relative_to(base.resolve()):
+                raise StorageError("Во время исправления изменился файл письма.")
             os.replace(out.name, path)
             _sync_dir(path.parent)
             svc.store.verify_message(aid, current)
@@ -697,13 +734,18 @@ def verify(svc, root, account_id, point, repair=False, *, peers=(), heal_live=Fa
             continue
         result["live_checked"] += 1
         try:
+            before = _revision(Path(svc.store.message_path(account_id, live["stored_path"])))
+        except _FAILURES as exc:
+            error(row, exc, "live_bad")
+            continue
+        try:
             svc.store.verify_message(account_id, live)
         except _FAILURES as exc:
             if not repair:
                 error(row, exc, "live_bad")
                 continue
             try:
-                _heal(svc, info, row, live, raw)
+                _heal(svc, info, row, live, raw, before=before)
                 result["live_repaired"] += 1
             except (MailArchiverError, OSError, EOFError, ValueError, zlib.error) as cause:
                 error(row, cause, "live_bad")

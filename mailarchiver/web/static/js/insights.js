@@ -140,7 +140,7 @@ async function renderInsights(c){
         <button class="btn sm" id="ixClient">${txt('Карточка клиента','Customer profile')}</button></div>
       ${d.messages.map((s,i)=>`<p><button class="btn sm" data-mail="${i}">${s.dir===1?'↙':'↗'} ${date(s.ts)}</button> ${uesc(s.peer)} · ${uesc(trunc(s.subject,120))}</p>`).join('')}
       ${x.state==='excluded'?'':`<details style="margin:14px 0"><summary>${txt('Похожие решённые обращения','Similar resolved requests')}</summary>
-        <p class="muted small">${txt('Сравниваем первые входящие в 300 последних решённых обращениях. Условия отбора применяются к найденным карточкам. Проверьте источник перед использованием ответа.','Compares opening messages of up to 300 recent resolutions. Filters apply to matching requests. Verify the source before using a response.')}</p>
+        <p class="muted small">${txt('Сравниваем первые входящие во всех подходящих решённых обращениях. Условия отбора применяются к найденным карточкам. Проверьте источник перед использованием ответа.','Compares opening messages across all matching resolutions. Filters apply to matching requests. Verify the source before using a response.')}</p>
         <form class="an-toolbar" id="ixSimilar">
           <label>${txt('Решены за','Resolved within')}<select name="days">${options([[0,txt('Всё время','All time')],...[30,90,365].map(n=>[n,n+txt(' дней',' days')])])}</select></label>
           <label>${txt('Ящик','Mailbox')}<select name="account_id">${options([['',txt('Все','All')],...meta.accounts.map(a=>[a.id,a.name])])}</select></label>
@@ -172,7 +172,7 @@ async function renderInsights(c){
             return `<div><button class="btn sm" data-match-source="${index}">${title} · ${date(item.ts)}</button>
               ${uesc(item.subject,'—')}${item.excerpt?`<p>${uesc(item.excerpt)}</p>`:''}</div>`;
           };
-          pane.innerHTML=`<p class="muted small">${esc(r.method)} · ${txt('Сравнили','Compared')} ${r.examined}
+          pane.innerHTML=`<p class="muted small">${r.method==='rules'?'':esc(r.method)+' · '}${txt('Сравнили','Compared')} ${r.examined}
             · ${txt('С текстом','With body')} ${r.with_body} · ${txt('Показано','Shown')} ${r.items.length} / ${r.matched}
             ${r.truncated?' · '+txt('Выборка ограничена','Sample limited'):''}</p>
             ${query.with_text&&!r.with_text?`<p class="rp-red small">${txt('Тела писем недоступны. Учтены темы.','Body text unavailable. Only subjects used.')}</p>`:''}
@@ -218,36 +218,56 @@ async function renderInsights(c){
     forgotten:txt('Без владельца от 3 дней','Unassigned for 3+ days'),
     complaint:txt('Жалобы','Complaints'),
     repeat_complaint:txt('Повторные жалобы','Repeated complaints'),
+    delay:txt('Просрочка ответа','Reply overdue'),
+    unresolved:txt('Нерешённые жалобы','Unresolved complaints'),
+    leaving:txt('Возможный отказ от услуг','Possible cancellation'),
+    evidence:txt('Есть письмо для сверки','Possible follow-up'),
     offer:txt('Предложения без ответа','Unanswered offers'),
     promise:txt('Обещания','Promises'),
     review:txt('Проверить срок','Review due date')
   };
+  const delayLabels={sla:txt('Превышен срок ответа','Reply SLA missed'),
+    deadline:txt('Прошла контрольная дата','Deadline passed'),owner:txt('Нет владельца','Unassigned'),
+    handoff:txt('Была передача','Transferred previously'),reopened:txt('Открывали повторно','Reopened previously')};
+  const evidenceLink=(p,i,j)=>p.evidence?`<button class="btn sm" data-followup="${i}" data-promise="${j}">${txt('Сверить с письмом от ','Check against message on ')}${date(p.evidence.ts)}</button>`:'';
+  const linkFollowUps=(parent,rows,box)=>$$('[data-followup]',parent).forEach(b=>b.onclick=()=>{
+    const m=rows[b.dataset.followup].promises[b.dataset.promise].evidence;
+    if(box)box.close();
+    openMailMessage(m.account_id,m.message_id,m.folder);
+  });
   const clientOptions=keys=>options([['',txt('Все','All')],...keys.map(k=>[k,clientLabels[k]])]);
   const dataTable=(head,rows)=>`<div class="table-wrap an-card"><table class="tbl"><thead><tr>${head.map(h=>`<th style="overflow-wrap:normal">${esc(h)}</th>`).join('')}</tr></thead>
     <tbody>${rows.map(cells=>`<tr>${cells.map(cell=>`<td>${cell}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
   const staffNote=d=>d.estimated_staff?`<p class="muted small">${txt('Часть писем старше истории назначений. Для них показано первое известное назначение ящика.','Some messages predate staff records. The earliest known mailbox assignment is shown for them.')}</p>`:'';
   const noData=()=>`<p class="muted small">${txt('Нет данных по выбранным условиям.','No matching results.')}</p>`;
   const incomplete=d=>d.complete?'':`<p class="rp-red small">⚠ ${txt('Данные неполные. Проверьте индекс ответов.','Incomplete data. Check the reply index.')}</p>`;
-  const clientSignals=x=>[
-    x.risks?.length?('⚑ '+x.risks.map(k=>clientLabels[k]).join(', ')):'',
-    x.dormant?clientLabels.dormant:'',x.repeat?clientLabels.repeat:'',
-    ...[['unanswered',x.unanswered],['forgotten',x.forgotten],['complaint',x.complaints],['open_complaint',x.open_complaints],['offer',x.offers],
-      ['promise',x.promises],['review',x.review]].filter(([,v])=>v).map(([k,v])=>clientLabels[k]+' · '+v)
-  ].filter(Boolean).map(esc).join(' / ')||'—';
+  const clientSignals=x=>{
+    const counts={unanswered:x.unanswered,forgotten:x.forgotten,complaint:x.complaints,
+      open_complaint:x.open_complaints,unresolved:x.unresolved,delay:x.delay,offer:x.offers,
+      promise:x.promises,review:x.review,evidence:x.evidence,leaving:x.leaving};
+    const risks=x.risks||[];
+    const keys=['dormant','repeat'].filter(k=>x[k]).concat(Object.keys(counts).filter(k=>counts[k]&&!risks.includes(k)));
+    const signal=k=>esc(clientLabels[k])+(counts[k]?' · '+counts[k]:'');
+    return [
+      risks.length?`<span style="font-weight:600">⚑ ${risks.map(signal).join(' / ')}</span>`:'',
+      keys.length?`<span class="muted small" style="display:flex;flex-wrap:wrap;gap:5px 14px;margin:5px 0">
+        ${keys.map(k=>`<span>${signal(k)}</span>`).join('')}</span>`:''
+    ].filter(Boolean).join('')||'—';
+  };
 
   async function clientsForm(){
     body.innerHTML=`<div class="card"><form id="ixClients" class="an-toolbar rp-frow">
       <label>${txt('Сводка','Group by')}<select name="view">${options([['contacts',txt('Адреса','Addresses')],['domains',txt('Компании по домену','Companies by domain')]])}</select></label>
       <label>${txt('Домен целиком','Exact domain')}<input name="domain" type="text" maxlength="256" autocomplete="off" placeholder="example.org"></label>
       <label>${txt('Часть адреса','Email contains')}<input name="query" type="text" maxlength="256" autocomplete="off"></label>
-      <label>${txt('Показать','Show')}<select name="focus">${clientOptions(['risk','lost','repeat','silent','unanswered','forgotten','dormant','repeat_complaint','open_complaint','offer','promise','review'])}</select></label>
+      <label>${txt('Показать','Show')}<select name="focus">${clientOptions(['risk','lost','repeat','silent','unanswered','forgotten','dormant','repeat_complaint','open_complaint','unresolved','delay','leaving','offer','promise','review','evidence'])}</select></label>
       <label>${txt('Пауза в днях','Inactive days')}<input type="number" name="idle_days" style="background:var(--bg-elev);color:var(--text);border:1px solid var(--border);border-radius:var(--radius-sm);width:6rem" min="1" max="3650" value="30" required></label>
       <label><input type="checkbox" name="with_text"> ${txt('Искать и в тексте','Include body text')}</label>
       <button class="btn primary">${txt('Найти','Search')}</button></form>
       <p class="muted small">${txt('Ящик и отдел отбирают клиентов. Показатели и история охватывают все ящики. Период влияет на сравнение активности. Отметки по темам и доступным текстам требуют проверки.','Mailbox and department select customers. Metrics and history cover all mailboxes. The period controls activity comparison. Review flags against original messages.')}</p>
       <details style="margin-bottom:12px"><summary>${txt('Как читать сводку','Reading the summary')}</summary>
         <p class="muted small">${txt('Домен объединяет отобранные адреса, в том числе на общедоступных почтовых сервисах. Один домен может принадлежать разным организациям.','A domain groups matching addresses. Shared email providers may cover many organisations.')}</p>
-        <p class="muted small">${txt('Флаг внимания появляется при ожидании от 7 дней, от 3 дней без владельца, двух непроверенных жалобах, истёкшем сроке обещания, предложении без ответа или паузе после входящих за предыдущий период. Причины указаны в профиле.','A flag indicates a wait of 7+ days or 3+ days without an owner, two unreviewed complaints, a promise due for review, an unanswered offer or no activity after a previous period with inbound mail. See the profile for reasons.')}</p>
+        <p class="muted small">${txt('Флаг внимания появляется при возможном отказе от услуг, просрочке ответа, ожидании от 7 дней, от 3 дней без владельца, двух непроверенных жалобах, истёкшем сроке обещания, предложении без ответа или паузе после входящих за предыдущий период. Причины указаны в профиле.','A flag indicates possible cancellation, a missed deadline, a wait of 7+ days or 3+ days without an owner, two unreviewed complaints, a promise due for review, an unanswered offer or no activity after a previous period with inbound mail. See the profile for reasons.')}</p>
       </details><div id="ixContacts"></div></div>`;
     const controls=$('#ixClients',body), pane=$('#ixContacts',body), cursors=[null];
     let generation=0;
@@ -302,7 +322,7 @@ async function renderInsights(c){
         <button class="btn sm">${txt('Сохранить','Save')}</button></form>`;
     }).join('');
     const box=modal(txt('Карточка клиента','Customer profile'),`<div id="ixProfile"></div>
-      <label>${txt('История за всё время','Full history')} <select id="ixKind">${clientOptions(['unanswered','complaint','offer','promise','review'])}</select></label>
+      <label>${txt('История за всё время','Full history')} <select id="ixKind">${clientOptions(['unanswered','complaint','unresolved','delay','leaving','offer','promise','review','evidence'])}</select></label>
       <div id="ixMailHistory"></div>`,{wide:true});
     const pane=$('#ixProfile',box.body), thread=$('#ixMailHistory',box.body), kind=$('#ixKind',box.body);
     let generation=0;
@@ -315,18 +335,23 @@ async function renderInsights(c){
       pane.innerHTML=`<h3 style="overflow-wrap:anywhere">${uesc(d.peer)}</h3>${incomplete(d)}
         <p>${uesc(d.accounts.join(' · '))} · ${date(d.last)}</p>
         <p>${clientSignals(d)}</p><p class="muted small">${txt('С текстом','With body')} ${d.with_body} / ${d.incoming+d.outgoing}</p>
+        ${Object.keys(d.repeat_topics).length?`<p>${txt('Повторные темы нерешённых жалоб','Recurring unresolved complaints')} · ${Object.entries(d.repeat_topics).map(([k,v])=>esc(k)+' × '+v).join(', ')}</p>`:''}
+        ${d.delay?`<p>${txt('Обстоятельства просрочки','Overdue reply context')} · ${Object.entries(d.delay_reasons).map(([k,v])=>esc(delayLabels[k])+' × '+v).join(', ')}</p>`:''}
+        ${d.evidence?`<p class="muted small">${txt('Похожие действия в последующих письмах требуют проверки. Итог подтверждаете вы.','Check related actions in later messages before recording the outcome.')}</p>`:''}
         <details style="margin-bottom:16px"><summary>${txt('Активность по месяцам','Monthly activity')}</summary>
           ${dataTable([txt('Месяц','Month'),txt('Входящие','Received'),txt('Исходящие','Sent')],months)}</details>`;
       thread.innerHTML=(d.messages.map((m,i)=>`<article style="border-top:1px solid var(--border);padding:12px 0;overflow-wrap:anywhere">
         <div class="btn-row"><button class="btn sm" data-original="${i}">${m.dir===1?'↙':'↗'} ${date(m.ts)}</button>
         ${m.card_id?`<button data-thread="${m.card_id}" class="btn sm">#${m.card_id}</button>`:''}
         <span class="muted small">${uesc(m.mailbox)}</span> <strong>${uesc(trunc(m.subject,140))}</strong></div>
-        <div class="small">${['complaint','offer','unanswered'].filter(k=>m[k]).map(k=>esc(clientLabels[k])).join(' · ')}</div>
-        ${m.promises.map(p=>`<p class="${p.check?'rp-red':''}">${p.check?'⚑ ':''}${clientLabels.promise} · ${uesc(p.text)}
-          ${p.due?' · '+txt('до ','before ')+date(p.due):''}</p>`).join('')}${decisions(m,i)}</article>`).join('')||noData())+
+        <div class="small">${['complaint','unresolved','leaving','offer','unanswered'].filter(k=>m[k]&&!(k==='complaint'&&m.unresolved)).map(k=>esc(clientLabels[k])).join(' · ')}</div>
+        ${m.delay.length?`<p class="small rp-red">${m.delay.map(k=>esc(delayLabels[k])).join(' · ')}</p>`:''}
+        ${m.promises.map((p,j)=>`<p class="${p.check?'rp-red':''}">${p.check?'⚑ ':''}${clientLabels.promise} · ${uesc(p.text)}
+          ${p.due?' · '+txt('до ','before ')+date(p.due):''} ${evidenceLink(p,i,j)}</p>`).join('')}${decisions(m,i)}</article>`).join('')||noData())+
         `<div class="btn-row">${offset?`<button id="ixEarlier" class="btn sm">← ${txt('Назад','Back')}</button>`:''}
         ${d.matched?`<span>${offset+1}–${offset+d.messages.length} / ${d.matched}</span>`:''}
         ${offset+50<d.matched?`<button id="ixLater" class="btn sm">${txt('Далее','Next')} →</button>`:''}</div>`;
+      linkFollowUps(thread,d.messages,box);
       $$('[data-review]',thread).forEach(f=>f.onsubmit=run(async e=>{
         e.preventDefault();
         const m=d.messages[f.dataset.review], signal=f.dataset.signal, review=m.reviews[signal];
@@ -387,29 +412,31 @@ async function renderInsights(c){
   function analysisForm(){
     body.innerHTML=`<div class="card"><form class="an-toolbar" id="ixText">
       <input name="query" type="text" style="flex:1" maxlength="500" placeholder="${txt('Поиск по смыслу или всем темам','Search by meaning or leave empty')}">
-      <select name="only">${options([['',txt('Все письма','All messages')],['urgent',txt('Срочные','Urgent')],['negative',txt('Недовольство','Negative feedback')],['lost',txt('Риск потери заявки','At risk')],['promise',txt('Обещания','Commitments')],['check',txt('Проверьте срок обещания','Check missed deadlines')]])}</select>
+      <select name="only">${options([['',txt('Все письма','All messages')],['urgent',txt('Срочные','Urgent')],['negative',txt('Недовольство','Negative feedback')],['lost',txt('Риск потери заявки','At risk')],['promise',txt('Обещания','Commitments')],['check',txt('Проверьте срок обещания','Check missed deadlines')],['unresolved',txt('Проблема осталась','Still unresolved')],['leaving',clientLabels.leaving],['evidence',clientLabels.evidence]])}</select>
+      <label><input type="checkbox" name="full_history"> ${txt('Весь выбранный период','Entire selected period')}</label>
       <button class="btn primary">${txt('Проанализировать','Analyze')}</button></form>
-      <p class="muted small">${esc(meta.model)} · ${txt('Локально, без отправки текстов наружу. До 300 последних писем. Выводы предварительные, проверьте цитаты в оригинале.','Processed locally, up to 300 recent messages. Check suggested labels and excerpts against the source.')}</p>
+      <p class="muted small">${esc(meta.model)} · ${txt('Локально, без отправки текстов наружу. Обычно берём 300 последних писем. Проверка всего периода может занять больше времени. Сверяйте подсказки с оригиналом.','Processed locally, by default on 300 recent messages. A full period scan may take longer. Check suggestions against the source.')}</p>
       <div id="ixResults" style="margin-top:16px"></div></div>`;
     $('#ixText',body).onsubmit=run(async e=>{
       e.preventDefault(); const control=e.currentTarget, result=$('#ixResults',body), button=$('button',control);
       const data=Object.fromEntries(new FormData(control)), fields=scope();
       button.disabled=true;
       try{
-        const r=await api('/insights/analysis',{method:'POST',body:{...data,department:fields.department,account_id:fields.account_id,days:fields.days}});
+        const r=await api('/insights/analysis',{method:'POST',body:{...data,full_history:control.elements.full_history.checked,department:fields.department,account_id:fields.account_id,days:fields.days}});
         const tone={mixed:txt('Смешанная','Mixed'),positive:txt('Положительная','Positive'),negative:txt('Негативная','Negative')};
         const confidence={unknown:'—',medium:txt('Средняя','Medium'),low:txt('Низкая','Low')};
         result.innerHTML=`<div class="muted small">${txt('Писем с текстом','With body text')} ${r.with_body} / ${r.examined}
-          · ${txt('Показано','Shown')} ${r.items.length} / ${r.matched} · ${esc(r.method)}
+          · ${txt('Показано','Shown')} ${r.items.length} / ${r.matched}${r.method==='rules'?'':' · '+esc(r.method)}
           ${r.truncated?' · '+txt('Выборка ограничена','Sample limited'):''}</div>
           <p>${Object.entries(r.topics).map(([topic,v])=>esc(topic)+' · '+v).join('  /  ')}</p>
           ${r.items.map((x,i)=>`<article style="padding:14px 0;border-top:1px solid var(--border)">
             <div class="btn-row"><button class="btn sm" data-source="${i}">↗ ${date(x.ts)}</button><button data-case="${x.card_id}" class="btn ghost sm">#${x.card_id}</button>
             <b>${uesc(trunc(x.subject,120))}</b></div>
-            <p class="small">${[x.topic||txt('Тема не определена','No topic'),txt('Уверенность','Confidence')+' · '+confidence[x.confidence],tone[x.tone],x.urgent?txt('Срочно','Urgent'):'',x.lost?txt('Нет владельца и ответа три дня','Unassigned for 3+ days'):'',x.similarity!=null?txt('Сходство','Similarity')+' '+x.similarity:''].filter(Boolean).map(esc).join(' · ')}</p>
+            <p class="small">${[x.topic||txt('Тема не определена','No topic'),txt('Уверенность','Confidence')+' · '+confidence[x.confidence],tone[x.tone],x.unresolved?txt('Проблема осталась','Still unresolved'):'',x.leaving?clientLabels.leaving:'',x.urgent?txt('Срочно','Urgent'):'',x.lost?txt('Нет владельца и ответа три дня','Unassigned for 3+ days'):'',x.similarity!=null?txt('Сходство','Similarity')+' '+x.similarity:''].filter(Boolean).map(esc).join(' · ')}</p>
             <p>${uesc(x.summary)}</p><div class="muted small">${uesc([...x.amounts,...x.dates,...x.details].join(' · '))}</div>
-            ${x.promises.map(p=>`<p class="${p.check?'rp-red':''}">${p.check?'⚑ '+txt('Проверить','Review'):txt('Обещание','Commitment')} · ${uesc(p.text)}</p>`).join('')}
+            ${x.promises.map((p,j)=>`<p class="${p.check?'rp-red':''}">${p.check?'⚑ '+txt('Проверить','Review'):txt('Обещание','Commitment')} · ${uesc(p.text)} ${evidenceLink(p,i,j)}</p>`).join('')}
           </article>`).join('')}`;
+        linkFollowUps(result,r.items);
         $$('[data-source]',result).forEach(b=>b.onclick=()=>{const s=r.items[b.dataset.source];openMailMessage(s.account_id,s.message_id,s.folder);});
         $$('[data-case]',result).forEach(b=>b.onclick=run(()=>openCard(b.dataset.case)));
       }finally{button.disabled=false;}

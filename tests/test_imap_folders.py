@@ -64,14 +64,16 @@ class FakeIMAP:
                 raise exc
         self.current = folder
         msgs = self.messages.get(folder, {})
-        return {b"UIDVALIDITY": self.uidvalidity, b"UIDNEXT": 9999, b"EXISTS": len(msgs)}
+        return {b"UIDVALIDITY": self.uidvalidity, b"UIDNEXT": max(9999, max(msgs, default=0) + 1),
+                b"EXISTS": len(msgs.keys() - getattr(self, "gone", set()))}
 
     def folder_status(self, folder, what):
         self.status_calls.append(folder)
         if folder not in self.status_messages:
             raise IMAPClientError("STATUS failed")
         return {b"MESSAGES": int(self.status_messages[folder]),
-                b"UIDNEXT": 9999, b"UIDVALIDITY": self.uidvalidity}
+                b"UIDNEXT": max(9999, max(self.messages.get(folder, {}), default=0) + 1),
+                b"UIDVALIDITY": self.uidvalidity}
 
     def search(self, criteria):
         uids = sorted(self.messages.get(self.current, {}))

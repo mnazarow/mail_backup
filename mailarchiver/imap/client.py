@@ -219,7 +219,10 @@ def _describe(meta: dict) -> str:
         pass
     size = meta.get(b"RFC822.SIZE")
     if size is not None:
-        parts.append(f"{int(size)} Б")
+        try:
+            parts.append(f"{int(size)} Б")
+        except (TypeError, ValueError, OverflowError):
+            pass
     env = meta.get(b"ENVELOPE")
     if env is not None:
         try:
@@ -835,6 +838,18 @@ class ImapConnection:
     def delimiter(self) -> str:
         return self._delimiter
 
+    @staticmethod
+    def _folder_numbers(info, count_key):
+        """Потерянный счётчик не подтверждает пустую папку."""
+        out = {}
+        for key in (count_key, b"UIDVALIDITY", b"UIDNEXT"):
+            value = (info or {}).get(key, None if key == count_key else 0)
+            digits = value.decode("ascii", "replace") if isinstance(value, bytes) else str(value)
+            if not re.fullmatch(r"[0-9]{1,10}", digits) or int(digits) > 0xffffffff:
+                raise ImapProtocolError(f"Сервер не сообщил корректное значение {key.decode()}.")
+            out[key.decode().lower()] = int(digits)
+        return out
+
     def select(self, folder: str, readonly: bool = True) -> Dict[str, int]:
         r"""
         Открыть папку: EXAMINE при readonly, иначе SELECT.
@@ -874,11 +889,7 @@ class ImapConnection:
                             folder, _server_reply(exc) or exc, attempt + 1, attempts, SELECT_RETRY_DELAY_S)
                 time.sleep(max(0.0, float(SELECT_RETRY_DELAY_S)))
                 continue
-            selected = {
-                "uidvalidity": int(info.get(b"UIDVALIDITY", 0) or 0),
-                "uidnext": int(info.get(b"UIDNEXT", 0) or 0),
-                "exists": int(info.get(b"EXISTS", 0) or 0),
-            }
+            selected = self._folder_numbers(info, b"EXISTS")
             mod = info.get(b"HIGHESTMODSEQ")
             if (getattr(self, "_resync_mode", "") and b"NOMODSEQ" not in info
                     and isinstance(mod, int) and 0 < mod < 2**64):
@@ -900,11 +911,7 @@ class ImapConnection:
             return None, reply
         log.warning("Папка «%s» не открылась по EXAMINE, но открылась обычным SELECT — "
                     "читаем её так (письма скачиваются через BODY.PEEK, флаги не меняются).", folder)
-        return {
-            "uidvalidity": int(info.get(b"UIDVALIDITY", 0) or 0),
-            "uidnext": int(info.get(b"UIDNEXT", 0) or 0),
-            "exists": int(info.get(b"EXISTS", 0) or 0),
-        }, None
+        return self._folder_numbers(info, b"EXISTS"), None
 
     def folder_status(self, folder: str) -> Optional[Dict[str, int]]:
         """Спросить о папке командой STATUS, не открывая её.
@@ -922,16 +929,11 @@ class ImapConnection:
         except Exception as exc:  # noqa: BLE001
             log.debug("STATUS по папке «%s» не прошёл: %s", folder, exc)
             return None
-        data = {_as_text(k).upper(): v for k, v in (raw or {}).items()}
-
-        def _int(key: str) -> int:
-            try:
-                return int(data.get(key) or 0)
-            except (TypeError, ValueError):
-                return 0
-
-        return {"messages": _int("MESSAGES"), "uidnext": _int("UIDNEXT"),
-                "uidvalidity": _int("UIDVALIDITY")}
+        data = {_as_text(k).upper().encode(): v for k, v in (raw or {}).items()}
+        try:
+            return self._folder_numbers(data, b"MESSAGES")
+        except ImapProtocolError:
+            return None
 
     # Символы, которые в имени папки почти всегда означают беду: их не видно
     # глазом, но сервер считает такое имя ДРУГИМ именем. Ради них и печатается
@@ -1018,11 +1020,10 @@ class ImapConnection:
                 # связь потеряна — дальше каждая папка «не открывалась» бы
                 raise mapped from exc
             return None, (_server_reply(exc) or str(exc))
-        return {
-            "uidvalidity": int(info.get(b"UIDVALIDITY", 0) or 0),
-            "uidnext": int(info.get(b"UIDNEXT", 0) or 0),
-            "exists": int(info.get(b"EXISTS", 0) or 0),
-        }, None
+        try:
+            return self._folder_numbers(info, b"EXISTS"), None
+        except ImapProtocolError as exc:
+            return None, exc.message
 
     def _folder_facts(self, folder: str) -> dict:
         """Собрать факты о папке, которую не удалось открыть.
@@ -1483,13 +1484,18 @@ class ImapConnection:
         except Exception as exc:  # noqa: BLE001
             raise _map_exception(exc) from exc
         found: Set[str] = set()
+        if len(data or {}) != info["exists"]:
+            raise ImapProtocolError("Сервер вернул неполный список заголовков для проверки дублей.")
         for item in (data or {}).values():
             for key, value in (item or {}).items():
-                if not isinstance(key, bytes) or b"HEADER.FIELDS" not in key:
+                if not isinstance(key, bytes) or b"HEADER.FIELDS" not in key or value is None:
                     continue
                 mid = _header_message_id(value)
                 if mid:
                     found.add(mid)
+                break
+            else:
+                raise ImapProtocolError("Сервер пропустил заголовок для проверки дублей.")
         return found
 
     def search_header_messageid(self, message_id: str) -> List[int]:

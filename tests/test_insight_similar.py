@@ -42,7 +42,7 @@ def test_similar_solutions_are_explainable_and_link_the_last_answer_before_closu
     assert not insight_text.similar(svc, until=T+200, **opts)["items"]
     assert not insight_text.similar(svc, department="Другое", **opts)["items"]
     monkeypatch.setattr(insight_text, "_LIMIT", 1)
-    assert insight_text.similar(svc, **opts)["truncated"]
+    assert insight_text.similar(svc, **opts) == hits  # оценка не зависит от размера страницы
     with pytest.raises(ValidationError):
         insight_text.similar(svc, card_id=excluded)
     with pytest.raises(ValidationError):
@@ -95,3 +95,39 @@ def test_similar_admin_route_and_bounded_arguments(client):
     assert client.post(url, json={"limit": 21}).status_code == 422
     assert client.post(url, json={"query": "secret"}).status_code == 422
     assert client.post("/api/insights/cards/999999/similar", json={}).status_code == 400
+
+
+def test_resolution_outside_last_300_competes_with_all_candidates(services, monkeypatch):
+    svc = services
+    monkeypatch.delenv("MAILARCHIVER_INSIGHTS_MODEL", raising=False)
+    a, _ = _accounts(svc)
+    first = add(svc, a, "earliest", subject="Срочная доставка")
+    for i in range(305):
+        add(svc, a, f"mail{i}", subject="Документы")
+    source = add(svc, a, "source", subject="Срочная доставка")
+    sync(svc)
+    svc.db.execute("UPDATE insight_cards SET state='resolved',closed_at=? WHERE id<>?", (T+60, source))
+    opts = dict(card_id=source, limit=1, now=T+H)
+    result = insight_text.similar(svc, **opts)
+    assert result["examined"] == 306 and result["matched"] == 1 and not result["truncated"]
+    assert result["items"][0]["card_id"] == first
+    monkeypatch.setattr(insight_text, "_LIMIT", 48)
+    assert insight_text.similar(svc, **opts) == result
+    monkeypatch.setenv("MAILARCHIVER_INSIGHTS_MODEL", "/synthetic")
+    monkeypatch.setattr(insight_text, "_semantic", lambda q, docs: ("onnx", [float(d == q) for d in docs]))
+    model_result = insight_text.similar(svc, **opts)
+    assert model_result["method"] == "onnx" and model_result["items"] == result["items"]
+
+
+def test_reject_if_search_data_changed_between_tfidf_passes(monkeypatch):
+    monkeypatch.delenv("MAILARCHIVER_INSIGHTS_MODEL", raising=False)
+    revision = 0
+
+    def pages():
+        nonlocal revision
+        revision += 1
+        for i in (1, 2):
+            yield [({"id": i, "revision": revision, "closed_at": 1}, {"body": ""}, "термин")]
+
+    with pytest.raises(ValidationError, match="изменились"):
+        insight_text._rank_pages("термин", pages, 5)

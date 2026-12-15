@@ -1,12 +1,15 @@
-"""Автономное учение с открытием и удалением восстановленной установки SQLite."""
+"""Учение на отдельном каталоге SQLite или в одноразовой базе PostgreSQL."""
 from __future__ import annotations
 
 import json
 import os
 import tempfile
 import time
+import uuid
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from . import disaster, key_backup
 from .config import load_config
@@ -16,10 +19,43 @@ from .service import Services
 from .util import utcnow_iso
 
 
-def _guard(cfg, destination, db=None):
-    if cfg.db_url or cfg.db_path != str(destination / "mailarchiver.db"):
-        raise StorageError("Учение допускает только локальную базу восстановленного экземпляра.")
+@contextmanager
+def _test_database():
+    """Только созданная этим запуском база. Не использовать подключение к архиву."""
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict
+    from .pgcompat import is_url
+
+    server = os.environ.get("MAILARCHIVER_DRILL_URL", "")
+    if not is_url(server) or urlsplit(server).query or urlsplit(server).fragment:
+        raise ValidationError("Укажите отдельный стенд MAILARCHIVER_DRILL_URL без параметров запроса.")
+    name = "ma_drill_" + uuid.uuid4().hex
+    target = urlunsplit(urlsplit(server)._replace(path="/" + name))
+    if conninfo_to_dict(target).get("dbname") != name:
+        raise ValidationError("Не удалось подтвердить временную базу.")
+    with psycopg.connect(server, autocommit=True, connect_timeout=5) as admin:
+        ident = sql.Identifier(name)
+        admin.execute(sql.SQL("CREATE DATABASE {} TEMPLATE template0").format(ident))
+        find = "SELECT oid FROM pg_database WHERE datname=%s"
+        oid = admin.execute(find, (name,)).fetchone()
+        try:
+            if not oid:
+                raise StorageError("Временная база не создана.")
+            yield target + "?schema=drill_archive"
+        finally:
+            if oid and admin.execute(find, (name,)).fetchone() == oid:
+                admin.execute(sql.SQL("DROP DATABASE {}").format(ident))
+            else:
+                raise StorageError("Изменилась идентичность временной базы.")
+
+
+def _guard(cfg, destination, db=None, postgres=""):
+    if cfg.db_url != postgres or cfg.db_path != str(destination / "mailarchiver.db"):
+        raise StorageError("Учение допускает только базу восстановленного экземпляра.")
     for key, expected in disaster._safe_settings(cfg.data, destination).items():
+        if key == "database.url":
+            expected = postgres
         section, option = key.split(".")
         value = cfg.get(section, option)
         if (type(value) is not type(expected) or value != expected
@@ -33,19 +69,25 @@ def _guard(cfg, destination, db=None):
             raise StorageError("Остались незавершённые задания или отправки.")
 
 
-def _reopen(destination, expected):
+def _reopen(destination, expected, postgres=""):
     cfg = load_config(str(destination / "config.yaml"), create_dirs=False)
-    _guard(cfg, destination)
-    if not Path(cfg.db_path).is_file() or not Path(cfg.secret_key_path).is_file():
+    _guard(cfg, destination, postgres=postgres)
+    if (not postgres and not Path(cfg.db_path).is_file()) or not Path(cfg.secret_key_path).is_file():
         raise StorageError("Не найдены файлы восстановленной установки.")
     svc = Services(cfg)
     try:
-        _guard(cfg, destination, svc.db)
+        _guard(cfg, destination, svc.db, postgres)
         # Открываем обычным путём без start(), HTTP, очереди и планировщика.
         svc.setup()
-        _guard(cfg, destination, svc.db)
+        _guard(cfg, destination, svc.db, postgres)
         svc._apply_encryption(strict=True)
-        if svc.db.scalar("PRAGMA quick_check") != "ok" or svc.db.query_one("PRAGMA foreign_key_check"):
+        if postgres:
+            if (svc.db.scalar("SELECT current_database()") != urlsplit(postgres).path[1:]
+                    or svc.db.scalar("SELECT current_schema()") != "drill_archive"
+                    or svc.db.scalar("SELECT COUNT(*) FROM pg_constraint WHERE NOT convalidated "
+                                     "AND connamespace = current_schema()::regnamespace")):
+                raise StorageError("Не пройдена проверка восстановленной базы PostgreSQL.")
+        elif svc.db.scalar("PRAGMA quick_check") != "ok" or svc.db.query_one("PRAGMA foreign_key_check"):
             raise StorageError("Ошибка проверки SQLite.")
         verified = disaster._verify(svc.db, svc.store, destination)
         if any(expected[key] != value for key, value in verified.items()):
@@ -75,14 +117,17 @@ def run(args):
             raise ValidationError("Проверьте переменные PostgreSQL и положительные значения порогов.")
         scratch = _scratch(args.scratch)
         status["stage"] = "restore"
-        with tempfile.TemporaryDirectory(dir=scratch, prefix="isolated-") as area:
+        use_pg = getattr(args, "postgres", False)
+        status["engine"] = "postgresql" if use_pg else "sqlite"
+        database = _test_database() if use_pg else nullcontext("")
+        with tempfile.TemporaryDirectory(dir=scratch, prefix="isolated-") as area, database as postgres:
             destination = Path(area) / "archive"
             result = disaster.recover(args.package, args.keys, key_backup._password(args.password_file),
-                                      destination, apply=True)
+                                      destination, apply=True, postgres=postgres)
             for key in ("package", "messages", "native_snapshots", "draft_attachments", "draft_references"):
                 status[key] = result[key]
             status["stage"] = "reopen"
-            _reopen(destination, result)
+            _reopen(destination, result, postgres)
             status["stage"] = "cleanup"
         status["stage"] = "targets"
         match = snapshots._NAME_RE.fullmatch(result["snapshot"])

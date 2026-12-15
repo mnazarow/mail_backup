@@ -174,6 +174,44 @@ _folder_matches = folder_matches
 _Session = ReconnectingSession
 
 
+def within_retention(db, conn: ImapConnection, account: Account, folder: str, uidvalidity: int,
+                     new_uids: List[int], days: int) -> List[int]:
+    """Не скачивать письма старше срока хранения ящика.
+
+    Ночная очистка всё равно удалила бы их из копии, а при первом копировании
+    ящика со сроком «3 дня» это вся его многолетняя история. Отбираем в два
+    шага: поиск по дате на сервере (``SEARCH SINCE``, с запасом в сутки)
+    быстро находит свежие письма; письма, которых в ответе нет, проверяем по
+    их собственной дате (``FETCH INTERNALDATE``) — и не скачиваем только те,
+    что действительно старше. Сбойный или неполный ответ поиска не должен
+    навсегда лишить копию новых писем. Если сервер не выполнил ни одну из
+    команд — качаем всё, как раньше. UID отсеянных писем запоминаются как
+    «вычищенные по сроку»: следующие прогоны их не перепроверяют, а при
+    увеличении срока хранения (или удержании архива) они скачаются.
+    """
+    from datetime import date, timedelta
+    if not days or not new_uids:
+        return new_uids
+    since = date.today() - timedelta(days=days + 1)
+    try:
+        recent = set(conn.search_since(since, new_uids))
+        maybe_old = [u for u in new_uids if u not in recent]
+        dates = conn.fetch_internaldates(maybe_old) if maybe_old else {}
+    except (ImapConnectionError, ImapTimeoutError):
+        raise
+    except MailArchiverError as exc:
+        log.info("Папка «%s»: отбор писем по дате не удался (%s) — скачиваем все.", folder, exc.message)
+        return new_uids
+    cutoff = time.time() - (days + 1) * 86400
+    old = [u for u in maybe_old if u in dates and dates[u] < cutoff]
+    if not old:
+        return new_uids
+    drop = set(old)
+    if hasattr(db, "retire_uids"):
+        db.retire_uids(account.id, folder, uidvalidity, old, source_account=account)
+    return [u for u in new_uids if u not in drop]
+
+
 class BackupEngine:
     def __init__(self, db, store: MaildirStore, options: ConnectOptions,
                  *, skip_larger_than_mb: int = 0, download_flags: bool = True,
@@ -531,6 +569,8 @@ class BackupEngine:
                      emit: EventCB, emit_msg: EventCB, check_cancel: Callable[[], None],
                      pending: List[tuple], flush_index: Callable[[], None],
                      progress_cb: Optional[ProgressCB], started: float) -> None:
+        if session.conn is None:
+            raise ImapConnectionError("Соединение IMAP не открыто.")
         folders = self._select_folders(session.conn, account, emit)
         result.folders_total = len(folders)
         emit("INFO", f"Найдено папок к копированию: {len(folders)}")
@@ -551,7 +591,7 @@ class BackupEngine:
             item = None
             for attempt in (1, 2):
                 try:
-                    item = self._plan_folder(session.conn, account, f, folders, result, emit)
+                    item = self._plan_folder(session.conn, account, f, folders, result, emit, check_cancel)
                     session.progressed()
                     break
                 except (ImapConnectionError, ImapTimeoutError) as exc:
@@ -656,7 +696,7 @@ class BackupEngine:
         return {"source_account": account} if hasattr(self.db, "sync_imap_source") else {}
 
     def _plan_folder(self, conn: ImapConnection, account: Account, f, folders: List,
-                     result: BackupResult, emit: EventCB) -> Optional[Dict]:
+                     result: BackupResult, emit: EventCB, check_cancel: Callable[[], None]) -> Optional[Dict]:
         """Открыть папку и выяснить, какие письма в ней новые.
 
         Ошибки соединения пробрасываются (их обрабатывает вызывающий:
@@ -698,14 +738,26 @@ class BackupEngine:
             else:
                 emit("WARNING", f"Папка «{f.name}»: сервер впервые сообщил UIDVALIDITY ({uidvalidity}) — "
                                 f"письма будут переписаны под ним; ранее скачанное сохранено.")
+        existing = self.db.existing_uids(account.id, f.name, uidvalidity)
+
+        def sync_flags(uids):
+            if not existing:
+                return True
+            _, complete = resync.refresh_flags(self.db, conn, account, f.name, uidvalidity,
+                                               [u for u in uids if u in existing], check_cancel)
+            if not complete:
+                emit("WARNING", f"Папка «{f.name}»: сервер не вернул все флаги. Сверка повторится при копировании.")
+            return complete
+
         try:
-            all_uids = resync.search(self.db, conn, account, f.name, info, state)
-        except (ImapConnectionError, ImapTimeoutError, ValidationError):
+            refresh = sync_flags if self.download_flags and hasattr(self.db, "_backup_write") else None
+            all_uids = resync.search(self.db, conn, account, f.name, info, state, sync_flags=refresh)
+        except (ImapConnectionError, ImapTimeoutError, ValidationError, JobCancelled):
             raise
         except MailArchiverError as exc:
             self._register_loss(account, f.name,
-                                f"открылась, но сервер отказал в поиске писем (SEARCH): {exc.message}",
-                                f"Сервер отказал в поиске писем (SEARCH): {exc.message}",
+                                f"открылась, но поиск писем (SEARCH) не завершён. {exc.message}",
+                                f"Ошибка поиска писем (SEARCH). {exc.message}",
                                 result, emit, error_text=exc.message, delimiter=f.delimiter)
             return None
         result.folders_read += 1
@@ -714,12 +766,17 @@ class BackupEngine:
         # окажется пустым и папка скачается целиком — это и требуется.
         # В набор входят и письма, вычищенные по сроку хранения: иначе
         # удалённое ретеншном каждую ночь скачивалось бы заново.
-        existing = self.db.existing_uids(account.id, f.name, uidvalidity)
         new_uids = sorted(u for u in all_uids if u not in existing)
         # Сначала — срок хранения: у ящика со сроком «3 дня» после переезда почты
         # сверять с архивом (и тем более скачивать) многолетнюю историю незачем.
         if new_uids and self.retention_days:
-            new_uids = self._drop_outside_retention(conn, account, f, uidvalidity, new_uids, result, emit)
+            before = len(new_uids)
+            new_uids = within_retention(self.db, conn, account, f.name, uidvalidity, new_uids, self.retention_days)
+            dropped = before - len(new_uids)
+            if dropped:
+                result.messages_outside_retention += dropped
+                emit("INFO", f"Папка «{f.name}»: писем старше срока хранения ящика ({self.retention_days} дн.): "
+                             f"{dropped} — не скачиваются.")
         if new_uids and uidvalidity_changed:
             relinked = self._relink(conn, account, f, uidvalidity, new_uids, result, emit)
             new_uids = [u for u in new_uids if u not in relinked]
@@ -728,6 +785,8 @@ class BackupEngine:
             # Письма архива, которых в папке на сервере больше нет (удалены, перенесены): копии остаются,
             # а почтовый клиент раздела «Почта» их не показывает (1.17.0).
             server = set(all_uids)
+            if hasattr(self.db, "_backup_write"):
+                resync.mark_present(self.db, account, f.name, uidvalidity, server)
             try:
                 mark_gone(account.id, f.name, uidvalidity, [u for u in existing if u not in server],
                           **self._source_args(account))
@@ -767,6 +826,8 @@ class BackupEngine:
         размером (сервер пересобрал письмо) — скачиваются, как и раньше.
         Возвращает UID, привязанные к архиву.
         """
+        if account.id is None:
+            raise ValidationError("Не указан ящик для сверки.")
         rekey_candidates = getattr(self.db, "rekey_candidates", None)
         if rekey_candidates is None or not wanted:
             return set()
@@ -816,6 +877,7 @@ class BackupEngine:
         by_id = {int(row["id"]): row for row in candidates}
         by_uid = {uid: by_id[mid] for mid, uid in pairs}
         confirmed = []
+        flags = {}
         for msg in conn.fetch_messages(list(by_uid), skip_larger_than=self.skip_larger_than):
             row = by_uid[msg["uid"]]
             if not msg.get("raw") or sha256_hex(msg["raw"]) != row["sha256"]:
@@ -825,7 +887,14 @@ class BackupEngine:
             except (MailArchiverError, OSError, EOFError):
                 continue
             confirmed.append((int(row["id"]), msg["uid"]))
+            if self.download_flags:
+                flags[msg["uid"]] = ",".join(msg["flags"])
         done = self.db.rekey_messages(uidvalidity, confirmed, source_account=account)
+        if done and flags:
+            with self.db._backup_write(account.id, account) as tx:
+                tx.executemany("UPDATE messages SET flags=? WHERE account_id=? AND id=? AND folder=? "
+                               "AND uidvalidity=? AND uid=?",
+                               [(flags[u], account.id, mid, f.name, uidvalidity, u) for mid, u in done])
         relinked = {uid for _id, uid in done}
         result.messages_relinked += len(relinked)
         text = (f"Папка «{f.name}»: писем, которые уже есть в архиве (подтверждены по SHA-256), — "
@@ -839,6 +908,8 @@ class BackupEngine:
 
     def _archived_date(self, account: Account, stored_path: str) -> Optional[str]:
         """Заголовок Date письма из файла архива (None — файл не прочитать)."""
+        if account.id is None:
+            return None
         try:
             fh = self.store.open_message(account.id, stored_path or "")
         except Exception:  # noqa: BLE001 — файла нет: такое письмо лучше скачать заново
@@ -861,45 +932,6 @@ class BackupEngine:
                 pass
         return " ".join(header_value(self._header_block(head), "Date").split())[:120]
 
-    def _drop_outside_retention(self, conn: ImapConnection, account: Account, f, uidvalidity: int,
-                                new_uids: List[int], result: BackupResult, emit: EventCB) -> List[int]:
-        """Не скачивать письма старше срока хранения ящика.
-
-        Ночная очистка всё равно удалила бы их из копии, а при первом копировании
-        ящика со сроком «3 дня» это вся его многолетняя история. Отбираем в два
-        шага: поиск по дате на сервере (``SEARCH SINCE``, с запасом в сутки)
-        быстро находит свежие письма; письма, которых в ответе нет, проверяем по
-        их собственной дате (``FETCH INTERNALDATE``) — и не скачиваем только те,
-        что действительно старше. Сбойный или неполный ответ поиска не должен
-        навсегда лишить копию новых писем. Если сервер не выполнил ни одну из
-        команд — качаем всё, как раньше. UID отсеянных писем запоминаются как
-        «вычищенные по сроку»: следующие прогоны их не перепроверяют, а при
-        увеличении срока хранения (или удержании архива) они скачаются.
-        """
-        from datetime import date, timedelta
-        since = date.today() - timedelta(days=self.retention_days + 1)
-        try:
-            recent = set(conn.search_since(since, new_uids))
-            maybe_old = [u for u in new_uids if u not in recent]
-            dates = conn.fetch_internaldates(maybe_old) if maybe_old else {}
-        except (ImapConnectionError, ImapTimeoutError):
-            raise
-        except MailArchiverError as exc:
-            log.info("Папка «%s»: отбор писем по дате не удался (%s) — скачиваем все.", f.name, exc.message)
-            return new_uids
-        cutoff = time.time() - (self.retention_days + 1) * 86400
-        old = [u for u in maybe_old if u in dates and dates[u] < cutoff]
-        if not old:
-            return new_uids
-        drop = set(old)
-        result.messages_outside_retention += len(old)
-        retire = getattr(self.db, "retire_uids", None)
-        if retire is not None:
-            retire(account.id, f.name, uidvalidity, old, **self._source_args(account))
-        emit("INFO", f"Папка «{f.name}»: писем старше срока хранения ящика ({self.retention_days} дн.): "
-                     f"{len(old)} — не скачиваются.")
-        return [u for u in new_uids if u not in drop]
-
     def _load_folder(self, session: _Session, account: Account, p: Dict, remaining: List[int],
                      handled: Set[int], result: BackupResult, emit_msg: EventCB,
                      check_cancel: Callable[[], None], pending: List[tuple],
@@ -908,6 +940,10 @@ class BackupEngine:
         """Скачать письма ``remaining`` одной папки. Обрыв связи пробрасывается."""
         f = p["folder"]
         conn = session.conn
+        if conn is None:
+            raise ImapConnectionError("Соединение IMAP не открыто.")
+        if account.id is None:
+            raise ValidationError("Не указан ящик для копирования.")
         sel = conn.select(f.name, readonly=True)
         cur_uidvalidity = sel["uidvalidity"]
         if cur_uidvalidity and cur_uidvalidity != p["uidvalidity"]:
@@ -1013,7 +1049,7 @@ class BackupEngine:
                 report_progress(f"«{f.name}»: {state['done']}/{total_new}")
 
         if missing:
-            self._report_missing(conn, f.name, missing, result, emit_msg, missing_info)
+            self._report_missing(conn, f.name, missing, result, emit_msg, missing_info, p["uidvalidity"])
             handled.update(missing)
             state["done"] += len(missing)
         # Индекс папки фиксируем ДО обновления её состояния: иначе при обрыве
@@ -1027,7 +1063,8 @@ class BackupEngine:
 
     @staticmethod
     def _report_missing(conn: ImapConnection, folder: str, missing: List[int],
-                        result: BackupResult, emit_msg: EventCB, info: Optional[Dict[int, dict]] = None) -> None:
+                        result: BackupResult, emit_msg: EventCB, info: Optional[Dict[int, dict]],
+                        uidvalidity: int) -> None:
         """Письма, которые FETCH не вернул: удалены во время копирования или потеряны?
 
         Раньше это попадало только в журнал службы, и письмо, повреждённое на
@@ -1036,6 +1073,14 @@ class BackupEngine:
         удалили, пока шло копирование.
         """
         present = conn.uids_present(missing)
+        if present is not None and len(present) < len(missing):
+            # Пустой SEARCH UID после неполного FETCH ещё не доказывает удаление.
+            # Признаём исчезновение только по согласованной описи той же папки.
+            fresh = conn.select(folder, readonly=True)
+            if not uidvalidity or fresh["uidvalidity"] != uidvalidity:
+                present = None
+            else:
+                present.update(set(missing).intersection(resync.full_search(conn, folder, fresh)))
         shown = ", ".join(str(u) for u in missing[:20]) + (f" и ещё {len(missing) - 20}"
                                                             if len(missing) > 20 else "")
         if present is None:

@@ -64,7 +64,9 @@ def _restore(services, aid, job, params, stop_after=None):
         finally:
             client_mod.IMAPClient.append = orig
         return None
-    return handle_restore(ctx)
+    result = handle_restore(ctx)
+    services.db.finish_job(job, result["final_status"], result)
+    return result
 
 
 @pytest.mark.parametrize("check_duplicates", [False, True])

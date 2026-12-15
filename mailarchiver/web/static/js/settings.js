@@ -459,6 +459,7 @@ async function searchCard(card){
     ${st.available?`<div class="small">Проиндексировано <b>${fmtNum(st.indexed)}</b> из ${fmtNum(st.total)} писем (${pct}%).${st.active_job?` Идёт индексация — задание #${st.active_job}.`:(st.pending?' Остальные проиндексируются в фоне (каждые 10 минут).':'')}</div>
       <div class="small muted" style="margin-top:4px">${st.bodies?(st.attachments?'Ищется и по тексту писем и вложений (PDF, Word, Excel, PowerPoint, OpenDocument, RTF).':'Ищется и по тексту писем.'):'Текст писем не индексируется — поиск по теме, адресам и вложениям.'}${st.bodies_blocked_by_encryption?' Текст не индексируется, потому что включено шифрование копии.':''}</div>
       ${st.attachments&&st.attach_messages?`<div class="small muted" style="margin-top:4px">Писем с вложениями: ${fmtNum(st.attach_messages)}; текста вложений в индексе — до ${fmtNum(st.attach_text_kb)} КБ на письмо, то есть база может вырасти до ≈ ${fmtBytes(st.attach_messages*st.attach_text_kb*1024*1.3)} (обычно в разы меньше: у большинства вложений текста немного). Сейчас база занимает ${fmtBytes(st.db_size||0)}.</div>`:''}
+      ${st.refreshing?'<div class="small muted">Идёт фоновая перестройка индекса</div>':''}
       ${st.ocr?`<div class="small muted" style="margin-top:4px">Распознавание сканов и картинок: ${st.ocr_tools&&st.ocr_tools.tesseract?('включено (tesseract'+(st.ocr_tools.pdftoppm?', pdftoppm':' — без pdftoppm сканы в PDF не читаются')+')'):'<b style="color:var(--warn-text)">включено, но на сервере нет программы tesseract</b> — установите пакеты tesseract-ocr и tesseract-ocr-rus'}.</div>`:''}
       ${st.attachments&&st.attach_backfill?`<div class="hint" style="margin-top:8px">У ${fmtNum(st.attach_backfill)} писем, проиндексированных раньше, текст вложений ещё не прочитан. ${st.attach_job?`Читается — задание #${st.attach_job}.`:'Его можно дочитать без перестройки индекса.'}</div>`:''}
       <div class="btn-row" style="margin-top:10px">${st.attachments&&st.attach_backfill&&!st.attach_job?'<button class="btn sm primary" data-att>📎 Дочитать вложения</button>':''}<button class="btn sm" data-re>Перестроить индекс</button></div>`
@@ -470,7 +471,7 @@ async function searchCard(card){
   };
   const re=box.querySelector('[data-re]');
   if(re) re.onclick=async()=>{
-    if(!await confirmDlg('Перестроить индекс поиска?', 'Индекс будет очищен и заполнен заново в фоне (для большого архива — часы). Нужно после смены настроек индексации текста.', {okText:'Перестроить', okClass:'primary'})) return;
+    if(!await confirmDlg('Перестроить индекс поиска?', 'Индекс будет обновляться в фоне. Во время перестройки поиск останется доступен.', {okText:'Перестроить', okClass:'primary'})) return;
     try{ const r=await api('/search/reindex',{method:'POST'}); toast('Запущено', `Задание #${r.job_id}.`); }catch(e){ toastErr(e); }
   };
 }

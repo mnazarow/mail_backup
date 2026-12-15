@@ -2396,17 +2396,25 @@ class Database:
             (current, total, message[:500], bytes_done, speed, utcnow_iso(), job_id),
         )
 
+    @staticmethod
+    def restore_checkpoint_key(job_id: int) -> str:
+        return f"restore_ckpt:{job_id}"
+
     def finish_job(self, job_id: int, status: str, result: Optional[Dict[str, Any]] = None, error: str = "") -> None:
         with self.transaction() as conn:
             conn.execute(
                 "UPDATE jobs SET status=?, finished_at=?, result=?, error=?, updated_at=? WHERE id=?",
                 (status, utcnow_iso(), json.dumps(result or {}, ensure_ascii=False), error[:2000], utcnow_iso(), job_id),
             )
-            row = conn.execute("SELECT params FROM jobs WHERE id=? AND type=?",
-                               (job_id, models.JobType.CASE_EXPORT)).fetchone()
-            if row is not None:
+            row = conn.execute("SELECT type,params FROM jobs WHERE id=? AND type IN (?,?)",
+                               (job_id, models.JobType.CASE_EXPORT, models.JobType.RESTORE)).fetchone()
+            if row is not None and row["type"] == models.JobType.CASE_EXPORT:
                 from .cases import finish_export_job
                 finish_export_job(conn, job_id, status, row["params"], error)
+            elif row is not None and result and result.get("append_uncertain") is False:
+                # При аварии до COMMIT задание вернётся в очередь вместе с отметкой.
+                # При незавершённом APPEND или исключении она нужна и для ручного повтора.
+                conn.execute("DELETE FROM meta WHERE key=?", (self.restore_checkpoint_key(job_id),))
 
     def requeue_job(self, job_id: int, *, run_after: Optional[str] = None, refund_attempt: bool = False,
                     reset_attempts: bool = False, clear_cancel: bool = False) -> None:

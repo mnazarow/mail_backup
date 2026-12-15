@@ -570,9 +570,24 @@ def _backup_account(ctx: JobContext, acc, *, rebuild: str = "",
                 retention_days=effective_retention_days(svc, acc),
             )
         res = engine.run(acc, progress_cb=progress, cancel_cb=ctx.is_cancelled, event_cb=emit)
+        status = res.status_label
+        check_detail = ""
+        if (res.complete and acc.auth_type != AuthType.AXIGEN_FTP and svc.cfg.get("history", "assurance_after")):
+            try:
+                check = assurance.run(svc, acc.id, cancelled=ctx.is_cancelled)
+                check_detail = " " + check["summary"]
+                if check["blocked"] or not check["complete"]:
+                    status = JobStatus.PARTIAL
+            except JobCancelled:
+                raise
+            except Exception as exc:
+                status = JobStatus.PARTIAL
+                check_detail = f" Сверка не завершена ({type(exc).__name__})."
+                emit("WARNING", check_detail.strip())
+        complete = res.complete and status == JobStatus.SUCCESS
         # Пока шёл последний FETCH, администратор мог назначить этой карточке другой ящик.
         # Подтверждение полноты и итог должны записаться одной транзакцией после проверки.
-        ctx.db.note_backup_result(acc.id, res.status_label, source_account=acc, complete=res.complete,
+        ctx.db.note_backup_result(acc.id, status, source_account=acc, complete=complete,
                                   login_status="ok")
     except JobCancelled:
         ctx.db.finish_run(run_id, JobStatus.CANCELLED, detail=ctx.stop_reason())
@@ -589,9 +604,9 @@ def _backup_account(ctx: JobContext, acc, *, rebuild: str = "",
             # Источник уже сменился. Ошибка относится к старому запуску, а не новому ящику.
             pass
         raise
-    ctx.db.finish_run(run_id, res.status_label, messages_new=res.messages_new, bytes_new=res.bytes_new,
+    ctx.db.finish_run(run_id, status, messages_new=res.messages_new, bytes_new=res.bytes_new,
                       messages_total=res.messages_total, errors=res.errors,
-                      detail="; ".join(res.error_details[:5]))
+                      detail=("; ".join(res.error_details[:5]) + check_detail).strip()[:500])
     ctx.db.bump_daily_stats(acc.id, messages=res.messages_new, bytes_=res.bytes_new, jobs=1, errors=res.errors)
     # Индекс изменился — готовая «Аналитика писем» устарела.
     invalidate_mail_analytics_cache()
@@ -659,21 +674,8 @@ def _backup_account(ctx: JobContext, acc, *, rebuild: str = "",
     keep_runs = int(svc.rt("retention", "keep_last_runs") or 30)
     if keep_runs:
         ctx.db.purge_old_runs(acc.id, keep_runs)
-    status = res.status_label
-    if (res.complete and status == JobStatus.SUCCESS and acc.auth_type != AuthType.AXIGEN_FTP
-            and svc.cfg.get("history", "assurance_after")):
-        try:
-            check = assurance.run(svc, acc.id, cancelled=ctx.is_cancelled)
-            summary += " " + check["summary"]
-            if check["blocked"]:
-                status = JobStatus.PARTIAL
-        except JobCancelled:
-            raise
-        except Exception as exc:
-            status = JobStatus.PARTIAL
-            summary += f" Сверка не завершена ({type(exc).__name__})."
-            emit("WARNING", summary)
-    return {"final_status": status, "summary": summary, "complete": res.complete,
+    summary += check_detail
+    return {"final_status": status, "summary": summary, "complete": complete,
             "messages_skipped": res.messages_skipped, "folders_read": res.folders_read,
             "messages_new": res.messages_new, "bytes_new": res.bytes_new, "errors": res.errors,
             "skipped_folders": res.skipped_folders,
@@ -707,10 +709,6 @@ def restore_via_ftp(acc, params: Dict) -> bool:
     return not acc.password
 
 
-#: meta-ключ отметки продолжения восстановления: + id задания
-_RESTORE_CKPT = "restore_ckpt:"
-
-
 def handle_restore(ctx: JobContext) -> Dict:
     """Восстановление писем из архива в ящик по IMAP (или через FTP Backup Axigen).
 
@@ -718,6 +716,8 @@ def handle_restore(ctx: JobContext) -> Dict:
     вернуть отдельные письма (``message_ids``) — в тот же ящик или, по решению администратора, в другой
     (``target_account_id``).
     """
+    from ..util import sha256_hex
+
     svc = ctx.services
     p = ctx.params
     source = svc.require_account(ctx.account_id)
@@ -733,24 +733,39 @@ def handle_restore(ctx: JobContext) -> Dict:
         ctx.event("INFO", f"Старт восстановления ящика «{acc.name}» (режим: {p.get('target_mode','original')}).")
     # Отметка продолжения: прерванное перезапуском службы (или упавшее и повторённое) восстановление по
     # IMAP идёт дальше со следующего письма, а не заливает уже залитое заново.
-    ckpt_key = f"{_RESTORE_CKPT}{ctx.job_id}"
+    ckpt_key = ctx.db.restore_checkpoint_key(ctx.job_id)
     resume = None
     via_ftp = restore_via_ftp(acc, p) and message_ids is None
-    if not via_ftp and not p.get("dry_run"):
+    expected = {a.id: ctx.db._imap_key(a.host, a.port, a.username, a.server_id) for a in (source, acc)}
+    route = sha256_hex(json.dumps([ctx.job_id, source.id, acc.id, expected, p], sort_keys=True).encode())
+    saved = ctx.db.get_meta(ckpt_key)
+    if saved is not None:
         try:
-            resume = json.loads(ctx.db.get_meta(ckpt_key) or "null")
-        except (TypeError, ValueError):
-            resume = None
-        if not isinstance(resume, dict):
-            resume = None
+            resume = json.loads(saved)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Повреждена отметка восстановления. Проверьте целевую папку.") from exc
+        if via_ftp or not isinstance(resume, dict) or resume.get("route") != route:
+            raise ValidationError("Нельзя подтвердить прежние параметры восстановления или адреса ящиков. "
+                                  "Проверьте уже записанные письма перед новым заданием.")
     restore_id = int(resume.get("restore_id") or 0) if resume else 0
     if restore_id:
         ctx.db.update_restore(restore_id, status="pending", error="")
     else:
         restore_id = ctx.db.create_restore(source.id, p, ctx.job_id)
 
+    in_flight = bool(resume and resume.get("append"))
+
     def save_checkpoint(state: dict) -> None:
-        ctx.db.set_meta(ckpt_key, json.dumps(dict(state, restore_id=restore_id)))
+        nonlocal in_flight
+        if state.get("append"):
+            rows = ctx.db.query("SELECT id,host,port,username,server_id FROM accounts WHERE id IN (?,?)",
+                                (source.id, acc.id))
+            current = {r["id"]: ctx.db._imap_key(r["host"], r["port"], r["username"], r["server_id"])
+                       for r in rows}
+            if current != expected:
+                raise ValidationError("Источник или назначение изменились. Восстановление остановлено до записи.")
+        ctx.db.set_meta(ckpt_key, json.dumps(dict(state, restore_id=restore_id, route=route)))
+        in_flight = bool(state.get("append"))
 
     if via_ftp:
         # Ящик Axigen без пароля: письма заливаются через службу FTP Backup.
@@ -792,7 +807,7 @@ def handle_restore(ctx: JobContext) -> Dict:
         )
     except JobCancelled:
         ctx.db.update_restore(restore_id, status=JobStatus.CANCELLED)
-        if ctx.db.is_cancel_requested(ctx.job_id):
+        if ctx.db.is_cancel_requested(ctx.job_id) and not in_flight:
             ctx.db.delete_meta(ckpt_key)        # отменил человек: «Повторить» начнёт заново
         raise
     except MailArchiverError as exc:
@@ -804,7 +819,6 @@ def handle_restore(ctx: JobContext) -> Dict:
         ctx.db.update_restore(restore_id, status=JobStatus.FAILED, error=str(exc)[:500])
         raise
 
-    ctx.db.delete_meta(ckpt_key)
     ctx.db.update_restore(restore_id, status=res.status_label, restored=res.restored, errors=res.errors,
                           error="; ".join(res.error_details[:5]))
     summary = f"Восстановлено {res.restored}, пропущено {res.skipped}, ошибок {res.errors}."
@@ -814,7 +828,9 @@ def handle_restore(ctx: JobContext) -> Dict:
         summary += f" Переподключений после обрыва связи: {res.reconnects}."
     if res.dup_check_unavailable:
         summary += f" Без проверки дублей залито писем: {res.dup_check_unavailable} (возможны повторы)."
+    # Отметку удаляет finish_job в той же транзакции, где записывается итог задания.
     return {"final_status": res.status_label, "summary": summary,
+            "append_uncertain": getattr(res, "append_uncertain", False),
             "restored": res.restored, "skipped": res.skipped, "errors": res.errors, "dry_run": res.dry_run}
 
 

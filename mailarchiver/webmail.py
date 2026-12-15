@@ -1112,7 +1112,11 @@ def backup_running(svc, account_id: int) -> bool:
 def sync_folder(svc, account: Account, folder: str, *, download: bool = True,
                 flags_recent: int = SYNC_FLAGS_RECENT) -> Dict:
     """Проверить папку на сервере и привести к ней архив (то, что копирование сделает при следующем прогоне)."""
-    from .imap.backup import BackupEngine
+    from .imap import resync
+    from .imap.backup import BackupEngine, within_retention
+    from .queue.jobs import effective_retention_days
+    if account.id is None:
+        raise ValidationError("Ящик не выбран.")
     acc_id = int(account.id)
     res = {"folder": folder, "new": 0, "pending": 0, "gone": 0, "flags": 0, "total": None, "unseen": None,
            "uidvalidity_changed": False, "backup_running": False}
@@ -1121,38 +1125,35 @@ def sync_folder(svc, account: Account, folder: str, *, download: bool = True,
         uidv = int(info.get("uidvalidity") or 0)
         state = svc.db.get_folder_state(acc_id, folder)
         old_uidv = int(state["uidvalidity"] or 0) if state else 0
-        if state is not None and uidv and old_uidv and uidv != old_uidv:
+        if state is not None and uidv and uidv != old_uidv:
             # папку пересоздали (или почту перевезли): сверку по Message-ID делает копирование
             res["uidvalidity_changed"] = True
             _enqueue_backup(svc, acc_id)
             return res
-        all_uids = conn.search_uids(info)
+        uidv = uidv or old_uidv
+        all_uids = resync.full_search(conn, folder, info)
         present = set(all_uids)
-        rows = svc.db.query("SELECT id, uid, flags, gone FROM messages WHERE account_id=? AND folder=? AND uidvalidity=?",
-                            (acc_id, folder, uidv))
-        by_uid = {int(r["uid"]): r for r in rows}
-        gone_ids = [int(r["id"]) for r in rows if int(r["uid"]) not in present and not r["gone"]]
-        back_ids = [int(r["id"]) for r in rows if int(r["uid"]) in present and r["gone"]]
-        _mark_gone_ids(svc, gone_ids)
-        _mark_gone_ids(svc, back_ids, gone=0)
-        if uidv:
-            svc.db.mark_messages_gone(acc_id, folder, uidv, [], other_uidvalidity=True)
-        res["gone"] = len(gone_ids)
         known = svc.db.existing_uids(acc_id, folder, uidv)
+        res["gone"] = svc.db.mark_messages_gone(acc_id, folder, uidv, known.difference(present),
+                                                 source_account=account)
+        resync.mark_present(svc.db, account, folder, uidv, present)
         new = sorted(u for u in all_uids if u not in known)
         res["pending"] = len(new)
         running = backup_running(svc, acc_id)
         res["backup_running"] = running
         if new and download and not running:
+            new = within_retention(svc.db, conn, account, folder, uidv, new, effective_retention_days(svc, account))
             take = new[-SYNC_DOWNLOAD_MAX:]
             delim = _delimiter_of(svc, acc_id, folder)
             skip = int(svc.rt("backup", "skip_larger_than_mb") or 0) * 1024 * 1024
             keep_flags = bool(svc.rt("backup", "download_flags"))
             batch = []
             for msg in conn.fetch_messages(take, skip_larger_than=skip):
-                if msg.get("error") is not None or msg.get("missing"):
+                if msg.get("error") is not None or not msg.get("raw"):
                     continue
                 raw = msg["raw"]
+                if skip and len(raw) > skip:
+                    continue
                 flags = [f for f in msg["flags"] if f != "\\Recent"] if keep_flags else []
                 rel, digest, size = svc.store.store_message(acc_id, folder, delim, msg["uid"], raw, flags=flags,
                                                             internaldate=msg["internaldate"])
@@ -1169,43 +1170,20 @@ def sync_folder(svc, account: Account, folder: str, *, download: bool = True,
             res["new"] = downloaded
             res["pending"] = max(0, len(new) - downloaded)
         # флаги свежих писем (прочитаны и помечены на телефоне)
-        recent = [u for u in sorted(present)[-max(0, int(flags_recent)):] if u in by_uid]
-        if recent:
-            res["flags"] = _sync_flags(svc, conn, by_uid, recent)
+        if flags_recent > 0:
+            recent = [u for u in sorted(present)[-int(flags_recent):] if u in known]
+            res["flags"], _ = resync.refresh_flags(svc.db, conn, account, folder, uidv, recent)
         try:
             unseen = len(conn.search(["UNSEEN"]))
         except MailArchiverError:
             unseen = None
         res["total"], res["unseen"] = len(all_uids), unseen
-        if all_uids:
-            svc.db.upsert_folder_state(acc_id, folder, uidv, max(all_uids), int(info.get("exists") or len(all_uids)))
-    svc.db.execute("UPDATE webmail_folders SET total=?, unseen=?, updated_at=updated_at WHERE account_id=? AND name=?",
+        svc.db.upsert_folder_state(acc_id, folder, uidv, max(all_uids, default=0), len(all_uids),
+                                   source_account=account)
+    with svc.db._backup_write(acc_id, account) as tx:
+        tx.execute("UPDATE webmail_folders SET total=?, unseen=? WHERE account_id=? AND name=?",
                    (res["total"], res["unseen"], acc_id, folder))
     return res
-
-
-def _sync_flags(svc, conn: ImapConnection, by_uid: Dict[int, object], uids: List[int]) -> int:
-    updates = []
-    for start in range(0, len(uids), 500):
-        part = uids[start:start + 500]
-        try:
-            data = conn.client.fetch(part, [b"FLAGS"])
-        except Exception as exc:  # noqa: BLE001
-            from .imap.client import _map_exception
-            mapped = _map_exception(exc)
-            if isinstance(mapped, (ImapConnectionError, ImapTimeoutError)):
-                raise mapped from exc
-            return 0
-        for uid, item in (data or {}).items():
-            row = by_uid.get(int(uid))
-            if row is None:
-                continue
-            server = [f.decode("latin-1") if isinstance(f, bytes) else str(f) for f in (item.get(b"FLAGS") or ())]
-            server = [f for f in server if f != "\\Recent"]
-            if set(server) != set(_flags_of(row)):
-                updates.append((int(row["id"]), server))
-    _set_local_flags(svc, updates)
-    return len(updates)
 
 
 def _enqueue_backup(svc, account_id: int) -> Optional[int]:

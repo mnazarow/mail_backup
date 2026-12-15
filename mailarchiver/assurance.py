@@ -21,6 +21,11 @@ CREATE TABLE IF NOT EXISTS assurance_gate (
     account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
     check_id INTEGER NOT NULL, pending TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS assurance_windows (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    hour INTEGER NOT NULL, checked INTEGER NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY(account_id,hour)
+);
 CREATE TABLE IF NOT EXISTS disk_history (
     volume TEXT NOT NULL, day INTEGER NOT NULL, free INTEGER NOT NULL,
     PRIMARY KEY(volume,day)
@@ -67,7 +72,7 @@ def trial(svc, aid, store, result):
 
 
 def _loss(report):
-    if not report["complete"]:
+    if not report["complete"] or report.get("cumulative") or report.get("needs_strong"):
         return True
     threshold = report["threshold_percent"]
     for row in [report["totals"], *report["folders"]]:
@@ -76,6 +81,83 @@ def _loss(report):
         if row["removed"] and row["removed"] * 100 >= threshold * max(1, row["before"]):
             return True
     return False
+
+
+def _overlap(old, new):
+    """Количество общих UID без раскрытия длинных диапазонов в памяти."""
+    from .imap.resync import _ranges
+
+    if not old or not new or old["uidvalidity"] != new["uidvalidity"]:
+        return 0
+    if old["uids"] == new["uids"] and "count" in old:
+        return old["count"]
+    if not old["uids"] or not new["uids"]:
+        return 0
+    a, b = _ranges(old["uids"]), _ranges(new["uids"])
+    left, right = next(a, None), next(b, None)
+    total = 0
+    while left and right:
+        total += max(0, min(left[1], right[1]) - max(left[0], right[0]) + 1)
+        if left[1] < right[1]:
+            left = next(a, None)
+        else:
+            right = next(b, None)
+    return total
+
+
+def _cumulative(svc, conn, aid, report, wrapper):
+    from .native.reconcile import _reference
+
+    source = report["source"]
+    current = _reference(svc, wrapper, source)["folders"]
+    now = int(datetime.fromisoformat(report["checked_at"]).timestamp())
+    # Достаточно почасовых точек. Более ранние описи могли предшествовать
+    # пополнению ящика. Читаем по одной, в том числе на PostgreSQL.
+    upper = now // 3600 + 1
+    while True:
+        row = conn.execute("SELECT payload,hour,checked FROM assurance_windows WHERE account_id=? AND checked>=? "
+                           "AND checked<=? AND hour<? ORDER BY hour DESC LIMIT 1",
+                           (aid, now - 7 * 86400, now, upper)).fetchone()
+        if not row:
+            break
+        upper = row[1]
+        hours = 24 if now - row[2] <= 86400 else 168
+        old = _reference(svc, svc.db.secret.decrypt(row[0]), source)
+        if not old:
+            continue
+        before = removed = 0
+        for name, prior in old["folders"].items():
+            count = prior["count"]
+            lost = count - _overlap(prior, current.get(name))
+            before += count
+            removed += lost
+            if lost and 100 * lost >= report["threshold_percent"] * count:
+                return dict(hours=hours, since=old["created_at"], folder=name, removed=lost, before=count)
+        if removed and 100 * removed >= report["threshold_percent"] * before:
+            return dict(hours=hours, since=old["created_at"], folder="", removed=removed, before=before)
+    return None
+
+
+def _remember(svc, conn, aid, report, wrapper, *, reset=False):
+    """По одной описи на час. Дополняем текущую только при сохранении всех прежних UID."""
+    from .native.reconcile import _reference
+
+    now = int(datetime.fromisoformat(report["checked_at"]).timestamp())
+    if reset or not report.get("baseline_at"):
+        conn.execute("DELETE FROM assurance_windows WHERE account_id=?", (aid,))
+    conn.execute("DELETE FROM assurance_windows WHERE account_id=? AND checked<?", (aid, now - 7 * 86400))
+    hour = now // 3600
+    row = conn.execute("SELECT payload FROM assurance_windows WHERE account_id=? AND hour=?", (aid, hour)).fetchone()
+    if row:
+        prior = _reference(svc, svc.db.secret.decrypt(row[0]), report["source"])
+        current = _reference(svc, wrapper, report["source"])["folders"]
+        previous = prior.get("folders", {})
+        if previous == current or any(
+                _overlap(group, current.get(name)) != group["count"] for name, group in previous.items()):
+            return
+    conn.execute("INSERT INTO assurance_windows(account_id,hour,checked,payload) VALUES(?,?,?,?) "
+                 "ON CONFLICT(account_id,hour) DO UPDATE SET checked=excluded.checked,payload=excluded.payload",
+                 (aid, hour, now, svc.db.secret.encrypt(wrapper)))
 
 
 def _accept(conn, key, saved, wrapper):
@@ -95,14 +177,21 @@ def _save(svc, aid, report, proposed):
                              "WHERE g.account_id=?", (aid,)).fetchone()
         if prior:
             previous = _open(svc, aid, prior)
-            if previous.get("needs_strong") and not report.get("verify_server"):
+            if previous.get("needs_strong") and not (report.get("verify_server") and report["complete"]):
                 report["needs_strong"] = True
                 proposed = []
         if report["totals"].get("different"):
             report["needs_strong"] = True
+        if proposed:
+            try:
+                report["cumulative"] = _cumulative(svc, conn, aid, report, proposed[2])
+            except (ValueError, TypeError, KeyError, MailArchiverError):
+                report.update(complete=False, error="InvalidInventory")
+                proposed = []
         hold = _loss(report) or bool(prior)
         if not hold and proposed:
             _accept(conn, *proposed)
+            _remember(svc, conn, aid, report, proposed[2])
             report["baseline_saved"] = True
         report["blocked"] = hold
         cid = _record(svc, conn, aid, "check", report)
@@ -134,7 +223,7 @@ def run(svc, aid, *, strong=False, cancelled=None):
         raise
     held = _save(svc, aid, report, proposed)
     totals = report["totals"]
-    return {"blocked": held, "totals": totals, "complete": report["complete"],
+    return {"blocked": held, "totals": totals, "complete": report["complete"], "cumulative": report.get("cumulative"),
             "summary": (HELD + " " if held else "") +
             f"На сервере {totals['server']}, в архиве {totals['indexed']}, пропущено {totals['missing']}, "
             f"повреждено {totals['corrupt']}, различается {totals['different']}."}
@@ -176,7 +265,8 @@ def release(svc, aid, cid, user):
         raise ValidationError("Нужна свежая полная сверка.")
     report = _open(svc, aid, row)
     box, current, (key, saved, wrapper) = json.loads(svc.db.secret.decrypt(row["pending"]))
-    if (box != aid or current != cid or not report["complete"] or not _fresh(svc, aid, report)
+    if (box != aid or current != cid or not report["complete"] or report.get("needs_strong")
+            or not _fresh(svc, aid, report)
             or not _reference(svc, wrapper, _source(svc, svc.require_account(aid)))):
         raise ValidationError("Сверка устарела. Повторите проверку.")
     control.approval(svc, user, "assurance_release", accounts=[aid], options={"job": cid})
@@ -184,6 +274,7 @@ def release(svc, aid, cid, user):
         if conn.execute("DELETE FROM assurance_gate WHERE account_id=? AND check_id=?", (aid, cid)).rowcount != 1:
             raise ValidationError("Состояние блокировки изменилось.")
         _accept(conn, key, saved, wrapper)
+        _remember(svc, conn, aid, report, wrapper, reset=True)
         _record(svc, conn, aid, "release", {"at": svc.now_iso(), "actor": user["username"], "check": cid})
     svc.db.add_audit(user["username"], "assurance_release", f"#{aid} check={cid}")
 

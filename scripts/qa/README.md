@@ -5,6 +5,28 @@
 Сценарии ниже работают с временными синтетическими данными. Доступ к рабочим ящикам
 им не нужен.
 
+## Регрессии резервного копирования и аналитики
+
+```sh
+python -m pytest -q tests/test_safety_regressions.py tests/test_pg_continuity.py \
+    tests/test_imap_reliability.py tests/test_imap_edge_cases.py \
+    tests/test_replica_integrity.py tests/test_replica_transport_safety.py \
+    tests/test_snapshot_edges.py tests/test_attachment_edges.py \
+    tests/test_insight_language.py tests/test_insight_similar.py
+python scripts/qa/insight_quality.py
+python scripts/qa/insight_quality.py scripts/qa/insight_holdout.json
+```
+
+Для проверок PostgreSQL используйте выделенный стенд версии 16 и совместимый
+`pg_dump`. Укажите его адрес в `MA_TEST_PG` без параметра схемы. Учение требует
+права создавать отдельные временные базы. Повторное открытие восстановленной установки, потеря блокировки и прерывание после смены YAML проверяются
+на изолированных данных. Не задавайте адрес рабочего экземпляра.
+
+Набор `insight_labels.json` проверяет правила на знакомых примерах.
+`insight_holdout.json` содержит отдельные контрольные фразы. Сопоставляйте
+точность и полноту каждой категории с результатами [главы 26](../../docs/ru/26-insights.md).
+Для оценки на новой почте потребуется отдельная размеченная выборка.
+
 ## Проверка в Chromium, Firefox и WebKit
 
 ```sh

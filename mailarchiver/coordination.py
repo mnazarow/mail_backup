@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 import hashlib
 import os
+import stat
 import threading
 import time
 from pathlib import Path
@@ -15,6 +16,43 @@ POLL_SECONDS = 2.0
 TIMEOUT_SECONDS = 10.0
 LOST_EXIT = 75
 _active: Coordinator | None = None
+
+
+class ArchiveLock:
+    """Второй барьер на общем томе. Имя блокировки не удаляем даже при остановке."""
+
+    def __init__(self, root):
+        self.path = Path(root) / ".mailarchiver-writer.lock"
+        self.fd = None
+
+    def acquire(self):
+        if self.fd is not None:
+            raise StorageError("Блокировка архива уже занята.")
+        try:
+            import fcntl
+            self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            if not self.check():
+                raise StorageError("Файл блокировки архива изменился.")
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.close()
+            return False
+        except (ImportError, OSError, AttributeError, StorageError) as exc:
+            self.close()
+            raise StorageError("Для координатора необходима общая файловая блокировка.") from exc
+        return True
+
+    def check(self):
+        if self.fd is None:
+            return False
+        descriptor = os.fstat(self.fd)
+        return (stat.S_ISREG(descriptor.st_mode) and descriptor.st_nlink == 1
+                and os.path.samestat(descriptor, self.path.lstat()))
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
 
 
 class SessionLock:
@@ -45,14 +83,16 @@ class SessionLock:
             self.pid = pid
         return acquired
 
-    def check(self):
+    def check(self, connection=None):
         if self.pid is None or self.conn is None or self.conn.closed:
             return False
         # Повторное pg_try_advisory_lock увеличивает счётчик захватов и может
         # скрыть потерю блокировки. Проверяем именно прежнюю сессию и оба ключа.
-        row = self.conn.execute(
+        row = (connection if connection is not None else self.conn).execute(
             "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks WHERE locktype='advisory' "
-            "AND pid=pg_backend_pid() AND pid=%s AND classid=%s::oid AND objid=%s::oid "
+            "AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) "
+            + ("AND pid=pg_backend_pid() " if connection is None else "") +
+            "AND pid=%s AND classid=%s::oid AND objid=%s::oid "
             "AND objsubid=2 AND mode='ExclusiveLock' AND granted)", (self.pid, *self.keys)).fetchone()
         return bool(row and row[0])
 
@@ -79,6 +119,7 @@ class Coordinator:
         self.url = cfg.db_url
         self.root = cfg.data_dir
         self.session = SessionLock(self.url)
+        self.archive = ArchiveLock(self.root)
         self.stopped = threading.Event()
         self._mutex = threading.Lock()
         self._deadline = 0.0
@@ -91,6 +132,10 @@ class Coordinator:
         while not self.session.acquire():
             if not standby:
                 raise StorageError("В этой схеме уже работает координатор. Для ожидания укажите --standby.")
+            time.sleep(POLL_SECONDS)
+        while not self.archive.acquire():
+            if not standby or not self.session.check():
+                raise StorageError("Архив на общем томе уже занят другим процессом.")
             time.sleep(POLL_SECONDS)
         if not self.session.check():
             raise StorageError("PostgreSQL не подтвердил блокировку координатора.")
@@ -125,7 +170,7 @@ class Coordinator:
         while not self.stopped.wait(POLL_SECONDS):
             started = time.monotonic()
             try:
-                if not self.session.check() or time.monotonic() >= self._deadline:
+                if not self.archive.check() or not self.session.check() or time.monotonic() >= self._deadline:
                     self._lost()
                     return
                 self._deadline = started + TIMEOUT_SECONDS
@@ -147,10 +192,24 @@ class Coordinator:
         for thread in self._threads:
             thread.join(timeout=1)
         if not any(thread.is_alive() for thread in self._threads):
-            self.session.close()
+            try:
+                self.session.close()
+            finally:
+                self.archive.close()
         if _active is self:
             _active = None
         atexit.unregister(self.close)
+
+
+def check_writer(connection, url):
+    """Проверка на соединении писателя, включая возобновление после паузы ОС."""
+    active = _active
+    if active is None or url != active.url:
+        return
+    active._require_live()
+    if not active.archive.check() or not active.session.check(connection):
+        raise StorageError("Утрачено право записи в общий архив.")
+    active._require_live()
 
 
 def check_service(cfg):

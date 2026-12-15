@@ -153,7 +153,10 @@ def test_retry_stops_across_restarts_and_manual_reindex_recovers(scan):
     read.side_effect = None
     assert search.reindex_accounts(svc, [aid])["indexed"] == 1
     assert search.status(svc)["errors"] == 0
-    assert not search.incomplete_ids(svc, [mid], "zebra")
+    assert not svc.db.scalar("SELECT COUNT(*) FROM search_ocr_retry WHERE message_id=?", (mid,))
+    assert search.match_ids(svc.db, "zebra") == {mid}
+    # OCR пригоден для поиска, но пропуск слова в скане не разрешает очистку.
+    assert search.incomplete_ids(svc, [mid], "attach:absent") == {mid}
     assert semantic.index(svc) == 1
     assert semantic.find(svc, "zebra")["items"]
 
