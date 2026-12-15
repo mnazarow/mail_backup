@@ -46,6 +46,8 @@ _META_BODIES = "search_body_policy"
 # Значение stage у письма: -2 ещё не читали, -1 ошибка (повтор в следующем проходе),
 # 0 заголовки, 1 текст письма, 2 также вложения, 3 вложения с OCR.
 _NEW, _FAILED, _HEADERS, _BODY, _ATTACH, _OCR = range(-2, 4)
+# Одна попытка за проход очереди. После двух повторов остаётся ручная переиндексация.
+_OCR_ATTEMPTS = 3
 #: Сколько писем индексировать за один проход (одна транзакция).
 BATCH = 200
 #: Сколько закодированного тела письма читать ради текста (дальше — не нужно).
@@ -91,10 +93,15 @@ def ensure_schema(conn) -> bool:
     """Создать таблицу FTS5 и триггер удаления. False — FTS5 в этой сборке SQLite нет."""
     # Состояние относится к конкретному письму. Порядок фиксации транзакций в
     # PostgreSQL может отличаться от порядка id, а чтение файла может не удаться.
+    conn.execute("CREATE TABLE IF NOT EXISTS semantic_vectors (message_id INTEGER PRIMARY KEY "
+                 "REFERENCES messages(id) ON DELETE CASCADE, model TEXT NOT NULL, payload TEXT NOT NULL)")
     conn.execute("CREATE TABLE IF NOT EXISTS search_state (message_id INTEGER PRIMARY KEY "
                  "REFERENCES messages(id) ON DELETE CASCADE, stage INTEGER NOT NULL DEFAULT -2, "
                  "sender TEXT NOT NULL DEFAULT '', recipients TEXT NOT NULL DEFAULT '')")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_search_pending ON search_state(message_id) WHERE stage < 0")
+    # Только письма с таймаутом. По-прежнему можно искать по уже прочитанным частям письма.
+    conn.execute("CREATE TABLE IF NOT EXISTS search_ocr_retry (message_id INTEGER PRIMARY KEY "
+                 "REFERENCES messages(id) ON DELETE CASCADE, attempts INTEGER NOT NULL)")
     conn.execute("CREATE TRIGGER IF NOT EXISTS messages_search_ai AFTER INSERT ON messages BEGIN "
                  "INSERT INTO search_state(message_id) VALUES (new.id); END")
     if not conn.execute("SELECT 1 FROM meta WHERE key='search_state_version'").fetchone():
@@ -221,7 +228,8 @@ def bodies_enabled(svc) -> bool:
 
 
 def pending_count(db) -> int:
-    return int(db.scalar("SELECT COUNT(*) FROM search_state WHERE stage < 0") or 0)
+    return int(db.scalar("SELECT (SELECT COUNT(*) FROM search_state WHERE stage < 0) + "
+                         "(SELECT COUNT(*) FROM search_ocr_retry WHERE attempts<?)", (_OCR_ATTEMPTS,)) or 0)
 
 
 def incomplete_ids(svc, ids: Iterable[int], query: str) -> set:
@@ -242,9 +250,13 @@ def incomplete_ids(svc, ids: Iterable[int], query: str) -> set:
     if need_attach and not attachments_enabled(svc):
         attachment_stage = _OCR + 1
     marks = ",".join("?" * len(wanted))
+    # Даже после последней попытки отсутствие совпадения в скане не доказано.
+    complete = (" AND NOT EXISTS (SELECT 1 FROM search_ocr_retry r WHERE r.message_id=m.id)"
+                if need_attach and attachment_stage == _OCR else "")
     rows = db.query(f"SELECT m.id FROM messages m JOIN search_state s ON s.message_id=m.id "
                     f"JOIN {FTS_TABLE} f ON f.rowid=m.id WHERE m.id IN ({marks}) AND s.stage>=? "
-                    "AND (m.has_attach=0 OR s.stage>=?)", (*wanted, stage, attachment_stage if need_attach else stage))
+                    "AND (m.has_attach=0 OR s.stage>=?)" + complete,
+                    (*wanted, stage, attachment_stage if need_attach else stage))
     return wanted.difference(int(r[0]) for r in rows)
 
 
@@ -253,14 +265,26 @@ def apply_policy(svc) -> None:
     db = svc.db
     if not fts_available(db):
         return
+    from .semantic import synchronize
+    synchronize(svc)
     enabled = bodies_enabled(svc)
     previous = db.get_meta(_META_BODIES)
+    attachments = str(int(attachments_enabled(svc)))
+    previous_attachments = db.get_meta("search_attachments")
+    ocr = str(int(bool(svc.rt("search", "ocr"))))
+    previous_ocr = db.get_meta("search_ocr")
     if not enabled and previous != "0":
         reset_index(db)
+    elif enabled and ((attachments == "0" and previous_attachments != "0")
+                      or (ocr == "0" and previous_ocr == "1")):
+        # В FTS текст OCR хранится вместе с текстом остальных вложений.
+        # Перечитываем только письма с вложениями. Остальные по-прежнему доступны.
+        reset_index(db, attachments_only=True)
     if previous != str(int(enabled)):
         db.set_meta(_META_BODIES, str(int(enabled)))
-    ocr = str(int(bool(svc.rt("search", "ocr"))))
-    if db.get_meta("search_ocr") != ocr:
+    if previous_attachments != attachments:
+        db.set_meta("search_attachments", attachments)
+    if previous_ocr != ocr:
         db.set_meta("search_ocr", ocr)
 
 
@@ -272,7 +296,8 @@ def status(svc) -> Dict:
     pending = pending_count(db) if available else 0
     return {"enabled": bool(svc.rt("search", "enabled")), "available": available,
             "indexed": max(0, total - pending), "total": total, "pending": pending, "last_id": last,
-            "errors": int(db.scalar("SELECT COUNT(*) FROM search_state WHERE stage=-1") or 0),
+            "errors": int(db.scalar("SELECT (SELECT COUNT(*) FROM search_state WHERE stage=-1) + "
+                                    "(SELECT COUNT(*) FROM search_ocr_retry)") or 0),
             "bodies": bodies_enabled(svc), "attachments": attachments_enabled(svc),
             "attach_backfill": attach_backfill_pending(db) if available else 0,
             "ocr": bool(svc.rt("search", "ocr")), "ocr_tools": _ocr_tools(),
@@ -297,15 +322,22 @@ def _db_size(db) -> int:
         return 0
 
 
-def reset_index(db) -> None:
+def reset_index(db, *, attachments_only=False) -> None:
     """Очистить индекс — следующий проход проиндексирует архив заново."""
     with db.transaction() as conn:
-        conn.execute(f"DELETE FROM {FTS_TABLE}")
-        conn.execute("INSERT INTO meta(key, value) VALUES(?, '0') ON CONFLICT(key) DO UPDATE SET value='0'",
-                     (_META_WATERMARK,))
-        conn.execute("UPDATE search_state SET stage=-2, sender='', recipients=''")
         conn.execute("INSERT INTO meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO UPDATE SET "
                      "value=CAST(COALESCE(value, '0') AS INTEGER) + 1", (_META_GEN,))
+        conn.execute("DELETE FROM semantic_vectors")
+        conn.execute("DELETE FROM search_ocr_retry")
+        if attachments_only:
+            affected = "SELECT id FROM messages WHERE has_attach=1"
+            conn.execute(f"DELETE FROM {FTS_TABLE} WHERE rowid IN ({affected})")
+            conn.execute(f"UPDATE search_state SET stage=-2, sender='', recipients='' WHERE message_id IN ({affected})")
+        else:
+            conn.execute(f"DELETE FROM {FTS_TABLE}")
+            conn.execute("INSERT INTO meta(key, value) VALUES(?, '0') ON CONFLICT(key) DO UPDATE SET value='0'",
+                         (_META_WATERMARK,))
+            conn.execute("UPDATE search_state SET stage=-2, sender='', recipients=''")
 
 
 def _body_cap(svc) -> int:
@@ -350,7 +382,7 @@ def ocr_settings(svc) -> Optional[Dict]:
         return {"lang": "rus+eng", "max_pages": 5, "time_s": 60.0}
 
 
-def attachments_text(svc, open_fn, cap_chars: int) -> str:
+def attachments_text(svc, open_fn, cap_chars: int, on_ocr_timeout=None) -> str:
     """Текст поддерживаемых вложений письма (PDF, Word, Excel…), не больше ``cap_chars``."""
     from email import message_from_binary_file
     from email.policy import compat32
@@ -394,7 +426,7 @@ def attachments_text(svc, open_fn, cap_chars: int) -> str:
             payload = _decoded_payload(part) or b""
         if not payload or len(payload) > max_one:
             continue
-        text = attachtext.extract(filename, ctype, payload, left, time_s, ocr=ocr)
+        text = attachtext.extract(filename, ctype, payload, left, time_s, ocr=ocr, on_ocr_timeout=on_ocr_timeout)
         if text:
             out.append(text)
             left -= len(text)
@@ -421,7 +453,7 @@ def _row_fields(svc, row, with_body: bool, body_cap: int, attach_cap: int = 0) -
     if attach_cap and _row_has(row, "has_attach") and int(_row_has(row, "size") or 0) <= ATTACH_MESSAGE_MAX:
         try:
             text = attachments_text(svc, lambda r=row: svc.store.open_message(r["account_id"], r["stored_path"]),
-                                    attach_cap)
+                                    attach_cap, lambda: full.update(ocr_timeout="1"))
         except Exception as exc:  # noqa: BLE001 - вложения не прочитались — письмо остаётся в индексе
             log.debug("Текст вложений письма #%s не извлечён: %s", row["id"], exc)
             return full, str(exc) or "ошибка чтения вложений"
@@ -483,6 +515,21 @@ def _store_batch(conn, batch, stage: int, gen: str) -> Optional[int]:
     ids = [int(r["id"]) for r, _, _ in batch]
     marks = ",".join("?" * len(ids))
     live = {int(r[0]) for r in conn.execute(f"SELECT id FROM messages WHERE id IN ({marks})" + lock, tuple(ids))}
+    timeouts = {int(r["id"]) for r, fields, error in batch
+                if not error and fields.get("ocr_timeout") and r["id"] in live}
+    previous = {}
+    if timeouts:
+        conn.executemany("INSERT INTO search_ocr_retry(message_id, attempts) VALUES(?, 1) "
+                         "ON CONFLICT(message_id) DO UPDATE SET attempts=search_ocr_retry.attempts+1",
+                         [(mid,) for mid in timeouts])
+        # При повторной обработке скана не затираем текст, доступный при той же политике.
+        if stage == _OCR:
+            previous = {r[0]: r[1] for r in conn.execute(
+                f"SELECT s.message_id,f.attach FROM search_state s JOIN {FTS_TABLE} f ON f.rowid=s.message_id "
+                f"WHERE s.stage=? AND s.message_id IN ({','.join('?' * len(timeouts))})", (_OCR, *timeouts))}
+    clear = live - timeouts
+    if clear:
+        conn.execute(f"DELETE FROM search_ocr_retry WHERE message_id IN ({','.join('?' * len(clear))})", tuple(clear))
     failed = [r["id"] for r, _, error in batch if error]
     keep = set()
     if failed:
@@ -494,6 +541,9 @@ def _store_batch(conn, batch, stage: int, gen: str) -> Optional[int]:
         mid = int(r["id"])
         if mid not in live:
             continue
+        if previous.get(mid) and not fields["attach"].startswith(previous[mid] + "\n"):
+            # Оставляем и действующие векторы. Успешный проход заменит их вместе с текстом.
+            continue
         if mid in keep:
             # Не затираем прежний текст при временном сбое, но больше ему не доверяем.
             conn.execute("UPDATE search_state SET stage=-1 WHERE message_id=?", (mid,))
@@ -504,6 +554,9 @@ def _store_batch(conn, batch, stage: int, gen: str) -> Optional[int]:
         data.append((mid, *(fields[k] for k in _FIELDS)))
         states.append((actual, _address_words(fields.get("sender", fields["addrs"])),
                        _address_words(fields.get("recipients", "")), mid))
+    changed = keep | {row[0] for row in data}
+    if changed:
+        conn.execute(f"DELETE FROM semantic_vectors WHERE message_id IN ({','.join('?' * len(changed))})", tuple(changed))
     _write_rows(conn, data)
     conn.executemany("UPDATE search_state SET stage=?, sender=?, recipients=? WHERE message_id=?", states)
     return len(data)
@@ -529,7 +582,8 @@ def index_pending(svc, *, progress=None, cancelled=None, event=None, max_seconds
             break
         rows = db.query("SELECT id, account_id, stored_path, subject, from_addr, size, has_attach FROM messages "
                         "WHERE id IN (SELECT message_id FROM search_state WHERE stage < 0 AND message_id > ? "
-                        "ORDER BY message_id LIMIT ?) ORDER BY id", (last, BATCH))
+                        "UNION ALL SELECT message_id FROM search_ocr_retry WHERE attempts<? AND message_id>? "
+                        "ORDER BY message_id LIMIT ?) ORDER BY id", (last, _OCR_ATTEMPTS, last, BATCH))
         if not rows:
             break
         batch = []
@@ -637,7 +691,9 @@ def attach_backfill_pending(db) -> int:
     if not fts_available(db):
         return 0
     return int(db.scalar("SELECT COUNT(*) FROM messages m JOIN search_state s ON m.id=s.message_id "
-                         "WHERE m.has_attach=1 AND s.stage>=-1 AND s.stage<?", (_attachment_stage(db),)) or 0)
+                         "WHERE m.has_attach=1 AND s.stage>=-1 AND (s.stage<? OR s.message_id IN "
+                         "(SELECT message_id FROM search_ocr_retry WHERE attempts<?))",
+                         (_attachment_stage(db), _OCR_ATTEMPTS)) or 0)
 
 
 def backfill_attachments(svc, *, progress=None, cancelled=None, event=None,
@@ -670,7 +726,8 @@ def backfill_attachments(svc, *, progress=None, cancelled=None, event=None,
             break
         rows = db.query("SELECT id, account_id, stored_path, subject, from_addr, size, has_attach FROM messages "
                         "JOIN search_state s ON s.message_id=id WHERE has_attach=1 AND id>? AND s.stage>=-1 "
-                        "AND s.stage<? ORDER BY id LIMIT ?", (last, _attachment_stage(db), BATCH))
+                        "AND (s.stage<? OR s.message_id IN (SELECT message_id FROM search_ocr_retry WHERE attempts<?)) "
+                        "ORDER BY id LIMIT ?", (last, _attachment_stage(db), _OCR_ATTEMPTS, BATCH))
         if not rows:
             break
         batch: List[Tuple] = []

@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from .. import bulk, roles
+from .. import bulk, control, roles
 from ..errors import ValidationError
 from . import auth as auth_mod
 
@@ -75,6 +75,9 @@ def bulk_run(request: Request, body: BulkBody, user: dict = Depends(auth_mod.req
     """Проверить (``preview``) или выполнить групповое действие над ящиками."""
     if not _operator_action(user, body.action):
         raise HTTPException(403, _OPERATOR_REFUSAL)
+    if not body.preview and body.action in {"export", "purge", "delete", "retention_run", "quarantine_delete",
+                                            "rebuild_full", "hold_clear"}:
+        control.approval(_svc(request), user, "bulk_" + body.action, accounts=body.ids, options=body.model_dump())
     return bulk.run(_svc(request), user, body.action, body.ids, body.params,
                     preview=body.preview, confirm=body.confirm)
 

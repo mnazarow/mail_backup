@@ -61,6 +61,8 @@ def create(svc, actor: dict, *, name: str, role: str, days: int, user_id: Option
     owner = svc.db.get_user_by_id(owner_id)
     if owner is None or owner["disabled"]:
         raise ValidationError("Владелец токена не найден или отключён.")
+    if owner["role"] not in (ROLE_ADMIN, ROLE_OPERATOR):
+        raise ValidationError("Для ограниченного доступа API-токены недоступны.")
     if owner["role"] == ROLE_OPERATOR and role == ROLE_ADMIN:
         raise ValidationError("Роль токена не может быть выше роли владельца.")
     days = int(days or 0)

@@ -1693,11 +1693,16 @@ SEARCH_INDEX_SLICE_S = 600
 
 def handle_search_index(ctx: JobContext) -> Dict:
     from ..search import index_pending
+    from .. import semantic
+    started = time.monotonic()
     res = index_pending(ctx.services, progress=ctx.progress, cancelled=ctx.is_cancelled, event=ctx.event,
                         max_seconds=float(ctx.params.get("max_seconds") or SEARCH_INDEX_SLICE_S))
     if not res.get("available"):
         return {"final_status": JobStatus.SUCCESS,
                 "summary": "Полнотекстовый поиск недоступен: SQLite собран без FTS5."}
+    budget = float(ctx.params.get("max_seconds") or SEARCH_INDEX_SLICE_S) - (time.monotonic()-started)
+    if budget > 0 and semantic.enabled(ctx.services):
+        res["semantic"] = semantic.index(ctx.services, cancelled=ctx.is_cancelled, max_seconds=budget)
     summary = (f"Проиндексировано писем: {res['indexed']}"
                + (f", осталось {res['pending']} (продолжится автоматически)" if res["pending"] else "")
                + (f"; только по заголовкам (файл не прочитан): {res['errors']}" if res["errors"] else "")

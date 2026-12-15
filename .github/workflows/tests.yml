@@ -38,24 +38,34 @@ jobs:
           cache: pip
       - run: python -m pip install -e '.[test,insights]' "playwright>=1.50,<2" "mypy>=1.14,<3" "onnx>=1.16,<2"
       - name: Проверка локального поиска на тестовой модели
-        run: python scripts/qa/local_model.py
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr-eng tesseract-ocr poppler-utils
+          python scripts/qa/local_model.py --ocr
       - name: Проверка типов новых модулей
         run: >-
           python -m mypy --ignore-missing-imports --follow-imports=silent --check-untyped-defs
           mailarchiver/reports.py mailarchiver/recovery.py mailarchiver/web/recovery_api.py
           mailarchiver/insights.py mailarchiver/insight_text.py mailarchiver/web/insights_api.py
           mailarchiver/replica/history.py mailarchiver/key_backup.py mailarchiver/imap/resync.py
-          mailarchiver/native mailarchiver/replica/cold.py
+          mailarchiver/native mailarchiver/replica/cold.py mailarchiver/replica/s3.py
+          mailarchiver/replica/history_restore.py mailarchiver/replica/history_gfs.py
+          mailarchiver/control.py mailarchiver/web/control_api.py mailarchiver/disaster.py
+          mailarchiver/semantic.py mailarchiver/insight_clients.py mailarchiver/insight_workload.py
       - name: Проверка документов и локализации
         run: |
           python -m pytest -q tests/test_docs_generated.py tests/test_i18n.py
           for file in mailarchiver/web/static/js/*.js; do node --check "$file"; done
       - name: Проверка отката транзакции после аварии
-        run: python scripts/qa/archive_load.py --rows 100000
+        run: |
+          python scripts/qa/archive_load.py --rows 100000
+          python scripts/qa/history_restore.py --rows 500 --disk-full
       - name: Проверка интерфейса администратора
         run: |
-          python -m playwright install --with-deps chromium
-          python scripts/qa/browser.py --screenshots "$RUNNER_TEMP/qa"
+          python -m playwright install --with-deps chromium firefox webkit
+          for engine in chromium firefox webkit; do
+            python scripts/qa/browser.py --engine "$engine" --screenshots "$RUNNER_TEMP/qa/$engine"
+          done
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

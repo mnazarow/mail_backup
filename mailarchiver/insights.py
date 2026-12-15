@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import csv
+import hmac
 import io
 import json
 import math
@@ -14,6 +15,7 @@ import time
 from array import array
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from typing import Any
 
 from . import replies as rp
@@ -23,11 +25,11 @@ STATES = {"new": "Новые", "working": "В работе", "forwarded": "Пе�
           "reopened": "Повторно открыты", "resolved": "Решены", "excluded": "Исключены"}
 PRIORITIES = {"urgent": "Срочный", "high": "Высокий", "normal": "Обычный", "low": "Низкий"}
 CLOSED = {"resolved", "excluded"}
-FILTERS = {"backlog", "unassigned", "repeat", "answered_open", "escalated", "overdue", "soon",
+FILTERS = {"backlog", "unassigned", "repeat", "answered_open", "escalated", "overdue", "soon", "forgotten",
            "day1", "day3", "day7", "flag", "fcr", "forwarded", "reopened"}
 DAY = 86400
 BATCH = 150
-RULES_VERSION = 1
+RULES_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS insight_pending (link INTEGER PRIMARY KEY);
@@ -37,6 +39,7 @@ CREATE TABLE IF NOT EXISTS insight_future (
 );
 CREATE INDEX IF NOT EXISTS idx_insight_future ON insight_future(ready_at);
 CREATE INDEX IF NOT EXISTS idx_reply_root ON reply_msgs(root);
+CREATE INDEX IF NOT EXISTS idx_insight_peer_ts ON reply_msgs(peer,ts,id);
 CREATE TABLE IF NOT EXISTS insight_cards (
     id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     active INTEGER NOT NULL DEFAULT 1, revision INTEGER NOT NULL DEFAULT 1,
@@ -46,7 +49,8 @@ CREATE TABLE IF NOT EXISTS insight_cards (
     waited INTEGER NOT NULL, state TEXT NOT NULL, owner TEXT NOT NULL DEFAULT '',
     priority TEXT NOT NULL DEFAULT 'normal', due_at INTEGER, sla_seconds INTEGER NOT NULL,
     business INTEGER NOT NULL, calendar TEXT NOT NULL, closed_at INTEGER, reopens INTEGER NOT NULL DEFAULT 0,
-    transfers INTEGER NOT NULL DEFAULT 0, escalated INTEGER, updated INTEGER NOT NULL
+    transfers INTEGER NOT NULL DEFAULT 0, escalated INTEGER, updated INTEGER NOT NULL,
+    initial_sla INTEGER, first_closed INTEGER, first_cycle_out INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_insight_date ON insight_cards(active,opened);
 CREATE INDEX IF NOT EXISTS idx_insight_wait ON insight_cards(active,waiting_since);
@@ -68,6 +72,15 @@ CREATE TABLE IF NOT EXISTS insight_briefs (
 
 def ensure_schema(conn):
     conn.executescript(_SCHEMA)
+    fields = {r[1] for r in conn.execute("PRAGMA table_info(insight_cards)").fetchall()}
+    for name, decl in (("initial_sla", "INTEGER"), ("first_closed", "INTEGER"),
+                       ("first_cycle_out", "INTEGER NOT NULL DEFAULT 0")):
+        if name not in fields:
+            conn.execute(f"ALTER TABLE insight_cards ADD COLUMN {name} {decl}")
+    if "initial_sla" not in fields:
+        conn.execute("UPDATE insight_cards SET initial_sla=sla_seconds, first_cycle_out=outgoing")
+        conn.execute("INSERT INTO insight_pending(link) SELECT DISTINCT mid FROM reply_msgs WHERE 1=1 "
+                     "ON CONFLICT(link) DO NOTHING")
     for action, ref in (("INSERT", "new"), ("DELETE", "old")):
         conn.execute(f"CREATE TRIGGER IF NOT EXISTS insight_reply_{action.lower()} AFTER {action} ON reply_msgs "
                      f"BEGIN INSERT OR IGNORE INTO insight_pending(link) VALUES({ref}.mid); "
@@ -160,53 +173,103 @@ def _conversations(rows, internal, excluded, now):
     return [g for g in groups.values() if g]
 
 
-def _sequence(group):
-    first, last = group[0], group[-1]
-    data = dict(opened=first["ts"], last_at=last["ts"], first_reply=None, answered_by=None,
-                waiting_since=None, incoming=0, outgoing=0, turns=0, flag=0, waited=0)
+def _edits(e):
+    if e["action"] == "escalated" and e["detail"] == "deadline":
+        return {"escalated": e["at_ts"]}
+    if e["action"] in ("edited", "escalated") and e["detail"]:
+        return json.loads(e["detail"])
+    return {}
+
+
+def _timeline(group, events, initial_sla):
+    """Восстановить состояние по датам писем и действий, включая решения без ответа.
+
+    При одинаковой секунде письмо учитывается перед ручной отметкой о решении.
+    Вычисленная пометка reopened отдельно не воспроизводится, её источник — входящее.
+    """
+    first = group[0]
+    data: dict[str, Any] = dict(opened=first["ts"], last_at=group[-1]["ts"], first_reply=None, answered_by=None,
+        waiting_since=None, incoming=0, outgoing=0, turns=0, flag=0, waited=0,
+        first_cycle_out=0, first_closed=None, closed_at=None, state="new", owner="", priority="normal",
+        sla_seconds=initial_sla, reopens=0, transfers=0, due_at=None, escalated=None)
+    notes = iter(events)
+    note = next(notes, None)
+
+    def close_interval(ts):
+        if data["waiting_since"] is not None:
+            data["waited"] += max(0, ts - data["waiting_since"])
+            data["waiting_since"] = None
+            data["escalated"] = None
+
+    def manual(e):
+        change = _edits(e)
+        if change.get("state") in CLOSED:
+            close_interval(e["at_ts"])
+            if change["state"] == "resolved" and data["first_closed"] is None:
+                data["first_closed"] = e["at_ts"]
+        if change.get("state") == "reopened" and data["waiting_since"] is None:
+            data["waiting_since"] = e["at_ts"]
+        for k in ("owner", "priority", "sla_seconds", "state", "reopens", "transfers", "closed_at",
+                  "due_at", "escalated"):
+            if k in change:
+                data[k] = change[k]
+
     for r in group:
+        ts = r["ts"]
+        while note is not None and note["at_ts"] < ts:
+            manual(note)
+            note = next(notes, None)
         if r["dir"] == rp.IN:
             data["incoming"] += 1
+            if data["state"] == "excluded":
+                continue
+            if data["state"] == "resolved":
+                data.update(state="reopened", closed_at=None, reopens=data["reopens"] + 1, due_at=None)
+            elif data["state"] == "waiting":
+                data["state"] = "working"
             if data["waiting_since"] is None:
-                data["waiting_since"] = r["ts"]
-                data["turns"] += 1
-            data["flag"] |= int(r["flag_ans"])
+                data.update(waiting_since=ts, turns=data["turns"]+1, escalated=None)
+            if data["first_closed"] is None:
+                data["flag"] |= int(r["flag_ans"])
         else:
             data["outgoing"] += 1
-            if data["first_reply"] is None:
-                data.update(first_reply=r["ts"], answered_by=r["account_id"])
-            if data["waiting_since"] is not None:
-                data["waited"] += r["ts"] - data["waiting_since"]
-                data["waiting_since"] = None
+            if data["state"] in CLOSED:
+                continue
+            if data["first_closed"] is None:
+                data["first_cycle_out"] += 1
+                if data["first_reply"] is None:
+                    data.update(first_reply=ts, answered_by=r["account_id"])
+            close_interval(ts)
+            data["state"] = "waiting"
+    while note is not None:
+        manual(note)
+        note = next(notes, None)
     return data
+
+
+def _events(conn, cid):
+    return conn.execute("SELECT at_ts,action,detail FROM insight_events WHERE card_id=? "
+                        "AND action IN ('edited','escalated') ORDER BY at_ts,id", (cid,)).fetchall()
 
 
 def _sync_group(conn, group, old, departments, opts, calendar, now):
     first = group[0]
-    data = _sequence(group)
-    state = "new" if not data["outgoing"] else ("working" if data["waiting_since"] is not None else "waiting")
     if old is None:
         card_id = first["id"]
+        initial = int(opts["sla_hours"] * 3600)
         values = dict(id=card_id, account_id=first["account_id"], department=departments[first["account_id"]],
-                      state=state, updated=now, sla_seconds=int(opts["sla_hours"] * 3600),
-                      business=int(opts["sla_business"]), calendar=calendar, **data)
+                      updated=now, initial_sla=initial, business=int(opts["sla_business"]), calendar=calendar,
+                      **_timeline(group, (), initial))
         conn.execute(f"INSERT INTO insight_cards({','.join(values)}) VALUES({','.join('?' * len(values))})",
                      tuple(values.values()))
         _activity(conn, card_id, now, "system", "created")
     else:
         card_id = old["id"]
+        events = _events(conn, card_id) if old["revision"] > 1 else ()
+        data = _timeline(group, events, old["initial_sla"] or old["sla_seconds"])
         changed = {k: v for k, v in data.items() if old[k] != v}
-        if old["state"] == "resolved" and any(r["dir"] == rp.IN and r["ts"] > old["closed_at"] for r in group):
-            changed.update(state="reopened", closed_at=None, reopens=old["reopens"] + 1, due_at=None)
+        if data["reopens"] > old["reopens"]:
             _activity(conn, card_id, now, "system", "reopened")
-        elif old["state"] not in CLOSED and changed:
-            if data["waiting_since"] is None and (
-                    data["last_at"] > old["last_at"] or old["waiting_since"] is not None):
-                changed["state"] = "waiting"
-            elif old["state"] == "waiting" and data["waiting_since"] is not None:
-                changed["state"] = "working"
-        if data["waiting_since"] != old["waiting_since"]:
-            changed["escalated"] = None
         if changed or not old["active"]:
             changed.update(active=1, updated=now, revision=old["revision"] + 1)
             conn.execute(f"UPDATE insight_cards SET {','.join(k + '=?' for k in changed)} WHERE id=?",
@@ -259,13 +322,14 @@ def _measure(row, now, cache):
     opened, reply, closed, waiting = (c[k] for k in ("opened", "first_reply", "closed_at", "waiting_since"))
     live = c["state"] not in CLOSED
     until = closed if closed is not None else now
-    elapsed = max(0, (reply or until) - opened)
-    business = _seconds(c["calendar"], opened, reply or until, cache) if reply or c["business"] else None
+    first_end = reply or c["first_closed"] or until
+    elapsed = max(0, first_end - opened)
+    business = _seconds(c["calendar"], opened, first_end, cache) if reply or c["business"] else None
     balance = c["sla_seconds"] - (business if c["business"] else elapsed)
     sla = ("on_time" if balance >= 0 else "late") if reply else ("expired" if balance < 0 else "pending")
     if not reply and c["flag"]:
         sla = "unverified"
-    if not reply and closed is not None and balance >= 0:
+    if not reply and c["first_closed"] is not None and balance >= 0:
         sla = "unverified"
     left = None
     if live and waiting is not None:
@@ -280,10 +344,11 @@ def _measure(row, now, cache):
         resolution_s=max(0, closed - opened) if closed is not None else None,
         cycle_s=max(0, until - opened), customer_wait_s=c["waited"] + (
             max(0, until - waiting) if waiting is not None else 0),
-        fcr=bool(closed and c["turns"] == 1 and c["outgoing"] == 1 and not c["reopens"] and not c["transfers"]
+        fcr=bool(closed and c["turns"] == 1 and c["first_cycle_out"] == 1 and not c["reopens"] and not c["transfers"]
                  and reply and reply <= closed),
         overdue=left is not None and left < 0, soon=left is not None and 0 <= left <= 3600,
         unassigned=live and not c["owner"], repeat=c["incoming"] > 1,
+        forgotten=live and waiting is not None and not c["owner"] and now - waiting >= 3 * DAY,
         answered_open=live and reply is not None, forwarded=bool(c["transfers"]), reopened=bool(c["reopens"]))
     for days in (1, 3, 7):
         c[f"day{days}"] = age is not None and age >= days * DAY
@@ -405,6 +470,12 @@ def edit(svc, card_id, actor, changes, *, revision, now=None):
             return
         _activity(conn, card_id, now, actor, "escalated" if changes.get("escalate") else "edited",
                   json.dumps(updates, ensure_ascii=False))
+        if "state" in updates:
+            group = conn.execute("SELECT r.* FROM insight_members i JOIN reply_msgs r ON r.id=i.message_id "
+                                 "WHERE i.card_id=? ORDER BY r.ts,r.dir,r.id", (card_id,)).fetchall()
+            if not group:
+                raise ValidationError("Переписка недоступна. Обновите индекс.")
+            updates.update(_timeline(group, _events(conn, card_id), row["initial_sla"] or row["sla_seconds"]))
         updates.update(updated=now, revision=revision + 1)
         conn.execute(f"UPDATE insight_cards SET {','.join(k+'=?' for k in updates)} WHERE id=?",
                      (*updates.values(), card_id))
@@ -422,19 +493,49 @@ def _pages(db, sql, args=()):
         last = batch[-1]["id"]
 
 
+def _as_of(db, rows, cutoff):
+    """Восстановить карточки на один момент. Читаем события ограниченными пакетами."""
+    while batch := list(islice(rows, 100)):
+        changed = [r["id"] for r in batch if r["last_at"] > cutoff or r["updated"] > cutoff
+                   or (r["escalated"] or 0) > cutoff or r["revision"] > 1]
+        messages: defaultdict[int, list] = defaultdict(list)
+        events: defaultdict[int, list] = defaultdict(list)
+        if changed:
+            marks = ",".join("?" * len(changed))
+            for r in db.query("SELECT i.card_id,r.dir,r.account_id,r.ts,r.flag_ans FROM insight_members i "
+                              "JOIN reply_msgs r ON r.id=i.message_id "
+                              f"WHERE i.card_id IN ({marks}) AND r.ts<=? ORDER BY i.card_id,r.ts,r.dir,r.id",
+                              (*changed, cutoff)):
+                messages[r["card_id"]].append(r)
+            for r in db.query("SELECT card_id,at_ts,action,detail FROM insight_events "
+                              f"WHERE card_id IN ({marks}) AND at_ts<=? AND action IN ('edited','escalated') "
+                              "ORDER BY card_id,at_ts,id", (*changed, cutoff)):
+                events[r["card_id"]].append(r)
+        for row in batch:
+            cid = row["id"]
+            if cid not in changed:
+                yield row
+            elif messages[cid]:
+                yield {**dict(row), **_timeline(messages[cid], events[cid], row["initial_sla"] or row["sla_seconds"])}
+
+
 def _rows(svc, *, since=None, until=None, account_id=None, department="", owner="", priority="", state="",
-          focus="", now=None):
+          focus="", now=None, historical=False):
     if ((state and state not in STATES) or (priority and priority not in PRIORITIES)
             or (focus and focus not in FILTERS)):
         raise ValidationError("Неизвестный фильтр обращений.")
+    now = int(time.time() if now is None else now)
     where = ["c.active=1"]
     args = []
     for col, value in (("account_id", account_id), ("department", department), ("owner", owner),
                        ("priority", priority), ("state", state)):
-        if value:
+        if value and (not historical or col in ("account_id", "department")):
             where.append("c." + col + "=?")
             args.append(value)
-    if state != "excluded":
+    if historical:
+        where.append("c.opened<=?")
+        args.append(now)
+    elif state != "excluded":
         where.append("c.state<>'excluded'")
     if since is not None:
         where.append("c.opened>=?")
@@ -446,8 +547,12 @@ def _rows(svc, *, since=None, until=None, account_id=None, department="", owner=
            "JOIN messages m ON m.id=c.id JOIN reply_msgs r ON r.id=c.id "
            "JOIN accounts a ON a.id=c.account_id WHERE " + " AND ".join(where))
     calendars: dict[str, rp.Schedule] = {}
-    now = int(time.time() if now is None else now)
-    for row in _pages(svc.db, sql, args):
+    rows = _pages(svc.db, sql, args)
+    for row in (_as_of(svc.db, rows, now) if historical else rows):
+        if historical and ((state and row["state"] != state) or (owner and row["owner"] != owner)
+                           or (priority and row["priority"] != priority)
+                           or (state != "excluded" and row["state"] == "excluded")):
+            continue
         c = _measure(row, now, calendars)
         if not focus or c[focus]:
             yield c
@@ -501,6 +606,8 @@ def detail(svc, card_id, now=None):
 
 
 GROUPS = {"department": "Отдел", "owner": "Ответственный", "mailbox": "Ящик", "state": "Статус",
+          "responder": "Сотрудник первого ответа", "reply_department": "Отдел первого ответа",
+          "peer": "Клиент",
           "priority": "Приоритет", "day": "День", "month": "Месяц"}
 METRICS = {
     "total": "Обращения", "incoming": "Входящие", "outgoing": "Ответы", "backlog": "Открытые",
@@ -513,6 +620,9 @@ METRICS = {
     "fcr": "Решены с первого ответа", "fcr_pct": "С первого ответа, %", "reopened": "Открывали повторно",
     "reopen_pct": "Повторно открыты, %", "on_time": "В срок", "sla_total": "Проверено по SLA",
     "sla_pct": "В срок, %", "flag_only": "Только отметка", "workload": "Всего писем",
+    "mean_response_s": "Среднее до ответа, с", "max_response_s": "Максимум до ответа, с",
+    "forgotten": "Ждут 3 дня без владельца", "transfers": "Число передач",
+    "overdue_pct": "Просрочено среди открытых, %", "unanswered": "Без ответа команды",
 }
 DEFAULT_METRICS = ["total", "backlog", "overdue", "unassigned", "first_response_s", "resolution_s",
                    "sla_pct", "fcr_pct", "reopen_pct", "customer_wait_s", "workload"]
@@ -532,6 +642,8 @@ class _Aggregate:
         counts["total"] += 1
         counts["incoming"] += c["incoming"]
         counts["outgoing"] += c["outgoing"]
+        counts["transfers"] += c["transfers"]
+        counts["unanswered"] += c["waiting_for"] == "team"
         counts["answered"] += c["first_reply"] is not None
         counts["flag_only"] += bool(c["flag"] and not c["first_reply"])
         counts["sla_total"] += c["sla"] in ("on_time", "late", "expired")
@@ -550,7 +662,10 @@ class _Aggregate:
             data[k] = rp.pct(ordered, 0.5)
             if k == "first_response_s":
                 data["p90_s"] = rp.pct(ordered, 0.9)
+                data["mean_response_s"] = round(sum(ordered) / len(ordered), 1) if ordered else None
+                data["max_response_s"] = ordered[-1] if ordered else None
         data.update(sla_pct=rp._rate(c["on_time"], c["sla_total"]),
+                    overdue_pct=rp._rate(c["overdue"], c["backlog"]),
                     fcr_pct=rp._rate(c["fcr"], c["resolved"]),
                     reopen_pct=rp._rate(c["reopened"], c["ever_resolved"]),
                     workload=c["incoming"] + c["outgoing"])
@@ -558,39 +673,68 @@ class _Aggregate:
 
 
 def report(svc, *, since, until, account_id=None, department="", group_by="department", metrics=None,
-           state="", owner="", priority="", now=None):
-    """Сравнение двух когорт по началу обращения на один и тот же момент расчёта."""
+           state="", owner="", priority="", now=None, as_of=None, period_end=False, mask=False, watermark=""):
+    """Показатели по дате открытия. Срез возможен на общую дату либо на конец каждого периода."""
     if since is None or until <= since or until - since > 3660 * DAY:
         raise ValidationError("Для отчёта выберите период до десяти лет.")
     metrics = list(dict.fromkeys(metrics or DEFAULT_METRICS))
     if group_by not in GROUPS or not set(metrics).issubset(METRICS):
         raise ValidationError("Неверная группировка или метрика отчёта.")
     now = int(time.time() if now is None else now)
+    if (as_of is not None and (period_end or as_of > now or as_of < 1)) or (period_end and until <= 0):
+        raise ValidationError("Проверьте дату среза. Можно выбрать один режим расчёта до текущего момента.")
+    if len(watermark) > 80 or not watermark.isprintable():
+        raise ValidationError("Водяной знак должен занимать одну строку до 80 знаков.")
+    watermark = watermark.strip()
     tz = svc.local_tz()
+    # При переходе на летнее время сравниваем календарные дни в часовом поясе службы.
+    try:
+        start_local = datetime.fromtimestamp(since, tz)
+        previous_since = int((start_local - (datetime.fromtimestamp(until, tz) - start_local)).timestamp())
+        datetime.fromtimestamp(previous_since, timezone.utc)
+    except (OverflowError, ValueError, OSError):
+        raise ValidationError("Предыдущий период за пределами календаря.") from None
+    staff = {}
+    if group_by in ("responder", "reply_department"):
+        for r in svc.db.query("SELECT a.id,a.name,e.id AS employee,e.full_name,e.department "
+                              "FROM accounts a LEFT JOIN employees e ON e.id=a.employee_id"):
+            name = (f"{r['full_name']} · #{r['employee']}" if r['employee'] else f"{r['name']} · ящик #{r['id']}")
+            staff[r["id"]] = name if group_by == "responder" else (r["department"] or "Без отдела")
+    mask_key = svc.db.secret.derive("insights-groups-v1") if mask else None
 
-    def calculate(start, end):
+    def calculate(start, end, cutoff):
         groups: defaultdict[str, _Aggregate] = defaultdict(_Aggregate)
         overall = _Aggregate()
         for c in _rows(svc, since=start, until=end, account_id=account_id, department=department, owner=owner,
-                       state=state, priority=priority, now=now):
+                       state=state, priority=priority, now=cutoff, historical=period_end or as_of is not None):
             if group_by in ("day", "month"):
                 key = datetime.fromtimestamp(c["opened"], tz).strftime("%Y-%m" if group_by == "month" else "%Y-%m-%d")
+            elif group_by in ("responder", "reply_department"):
+                key = staff.get(c["answered_by"], "Без первого ответа")
             else:
                 key = c[group_by] or "Без ответственного"
                 if group_by in ("state", "priority"):
                     key = (STATES if group_by == "state" else PRIORITIES)[key]
+            if mask_key and group_by not in ("day", "month", "state", "priority"):
+                key = "Группа " + hmac.new(mask_key, (group_by + "\x00" + key).encode(), "sha256").hexdigest()[:12]
             groups[key].add(c)
             overall.add(c)
         return [{"group": name, **group.result()} for name, group in sorted(groups.items())], overall.result()
 
-    rows, summary = calculate(since, until)
-    previous_rows, previous = calculate(2 * since - until, since)
+    selected_at = min(now, until - 1) if period_end else (as_of or now)
+    previous_at = min(now, since - 1) if period_end else (as_of or now)
+    rows, summary = calculate(since, until, selected_at)
+    previous_rows, previous = calculate(previous_since, since, previous_at)
     ids = [account_id] if account_id else None
-    coverage = rp.period_coverage(svc.db, ids, 2 * since - until, until)
+    coverage = rp.period_coverage(svc.db, ids, previous_since, until)
+    if mask:
+        coverage.pop("by_account", None)
     return {"columns": [{"key": "group", "title": GROUPS[group_by]}] +
                        [{"key": k, "title": METRICS[k]} for k in metrics],
             "rows": rows, "summary": summary, "previous_rows": previous_rows, "previous": previous,
-            "since": since, "until": until, "as_of": now, "coverage": coverage,
+            "since": since, "until": until, "as_of": selected_at, "previous_as_of": previous_at,
+            "previous_since": previous_since, "previous_until": since, "period_end": period_end, "generated_at": now,
+            "mask": bool(mask), "watermark": watermark, "coverage": coverage,
             "complete": _complete(svc.db, coverage, svc.db.scalar("SELECT 1 FROM insight_pending LIMIT 1"), now)}
 
 
@@ -607,6 +751,8 @@ def csv_bytes(result):
     stream = io.StringIO(newline="")
     w = csv.writer(stream, delimiter=";")
     for row in _export_rows(result):
+        if result.get("watermark"):
+            row.append("Метка" if stream.tell() == 0 else result["watermark"])
         w.writerow([rp._csv_safe(v.strip()) if isinstance(v, str) else v for v in row])
     return stream.getvalue().encode("utf-8-sig")
 
@@ -634,9 +780,18 @@ def excel(result):
         for cell in ws[ws.max_row]:
             cell.font = Font(bold=True)
     info = wb.create_sheet("Расчёт")
-    for k in ("since", "until", "as_of"):
+    for k in ("since", "until", "as_of", "previous_since", "previous_until", "previous_as_of", "generated_at"):
+        if k not in result:
+            continue
         info.append([k, datetime.fromtimestamp(result[k], timezone.utc).isoformat()])
     info.append(["Полные данные", result["complete"]])
+    info.append(["Маскировка", bool(result.get("mask"))])
+    if result.get("watermark"):
+        mark = result["watermark"]
+        for ws in wb.worksheets:
+            ws.oddHeader.center.text = mark.replace("&", "&&")
+            ws.append(["Метка", mark])
+            ws.cell(ws.max_row, 2).data_type = "s"
     stream = io.BytesIO()
     wb.save(stream)
     return stream.getvalue()

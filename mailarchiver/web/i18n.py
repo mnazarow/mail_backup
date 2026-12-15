@@ -18,6 +18,36 @@ from __future__ import annotations
 from typing import Dict, List
 
 PARAM_HELP: Dict[str, dict] = {
+    "history.s3_lock_days": {
+        "restart": True, "title": "Срок блокировки версий S3",
+        "help": "Срок в днях для внешних копий версий и снимков дополнительных источников. Ноль отключает запрос блокировки.",
+        "recommend": "Сначала проверьте поддержку Object Lock в тестовом бакете. Задаётся в config.yaml.",
+        "example": "30", "default": "0",
+    },
+    "history.s3_lock_mode": {
+        "restart": True, "title": "Режим блокировки версий S3",
+        "help": "При ненулевом сроке используется GOVERNANCE или COMPLIANCE. В COMPLIANCE нельзя сократить срок.",
+        "recommend": "Согласуйте срок хранения до записи первой версии. Задаётся в config.yaml.",
+        "example": "GOVERNANCE", "default": "GOVERNANCE",
+    },
+    "security.dual_control": {
+        "restart": True, "title": "Согласование вторым администратором",
+        "help": "Выгрузка архива и опасные действия требуют согласования через раздел «Доступ» в течение 30 минут.",
+        "recommend": "До включения в config.yaml создайте две действующие учётные записи администраторов.",
+        "example": "true", "default": "false",
+    },
+    "security.downloads_per_minute": {
+        "restart": True, "title": "Скачивания за минуту",
+        "help": "Общий лимит выдачи исходных писем, вложений, выгрузок и чтения по временному разрешению на пользователя.",
+        "recommend": "Задаётся в config.yaml. Ноль отключает ограничение.",
+        "example": "60", "default": "0",
+    },
+    "search.semantic": {
+        "restart": True, "title": "Локальный индекс поиска по смыслу",
+        "help": "Обрабатывает разрешённые поля полнотекстового поиска. Цитаты ведут к оригиналу письма.",
+        "recommend": "Задайте в config.yaml и запустите дополнение индекса в разделе «Поиск по смыслу».",
+        "example": "true", "default": "false",
+    },
     "history.roots": {
         "restart": True, "title": "Каталоги версий",
         "help": "Существующие отдельные каталоги вне рабочих данных. Задаются только в config.yaml.",
@@ -2128,7 +2158,7 @@ SETTINGS_SECTIONS: List[dict] = [
     {"section": "server", "title": "Сервер и сеть", "icon": "🌐",
      "keys": ["host", "port", "public_url", "behind_proxy", "trusted_proxies", "worker_process", "ui_language"]},
     {"section": "security", "title": "Безопасность", "icon": "🔒",
-     "keys": ["auth_enabled", "session_ttl_hours", "session_idle_minutes", "min_password_length",
+     "keys": ["auth_enabled", "dual_control", "downloads_per_minute", "session_ttl_hours", "session_idle_minutes", "min_password_length",
               "max_login_attempts", "lockout_minutes", "secure_cookie", "require_2fa", "mailbox_login",
               "imap_ssl_verify", "sso_inactive_days"]},
     {"section": "storage", "title": "Хранилище", "icon": "💾",
@@ -2143,7 +2173,7 @@ SETTINGS_SECTIONS: List[dict] = [
      "keys": ["enabled", "keep_days", "cron", "keep_last_runs"]},
     {"section": "history", "title": "Версии и восстановление", "icon": "🛟",
      "keys": ["roots", "cron", "cold_cron", "native", "compression", "verify_after", "trial_after",
-              "heal_live", "rpo_hours", "rto_minutes"]},
+              "heal_live", "rpo_hours", "rto_minutes", "s3_lock_days", "s3_lock_mode"]},
     {"section": "replica", "title": "Копия вне сервера и снимки базы", "icon": "🛰️",
      "keys": ["enabled", "target", "cron", "include_db", "db_snapshot_keep", "mirror_deletions",
               "max_delete_percent", "parallel", "verify_every_days", "timeout_s",
@@ -2177,7 +2207,7 @@ SETTINGS_SECTIONS: List[dict] = [
               "account_use_master", "account_use_axigen_ftp",
               "dismiss_from_file", "dismiss_missing_days", "dismissed_action", "dismissed_keep_years"]},
     {"section": "search", "title": "Поиск по письмам", "icon": "🔎",
-     "keys": ["enabled", "index_bodies", "index_bodies_encrypted", "body_max_kb", "index_attachments",
+     "keys": ["enabled", "semantic", "index_bodies", "index_bodies_encrypted", "body_max_kb", "index_attachments",
               "attachment_max_kb", "attachment_text_kb", "attachment_time_s",
               "ocr", "ocr_lang", "ocr_max_pages", "ocr_time_s"]},
     {"section": "replies", "title": "Ответы на письма", "icon": "↩️",

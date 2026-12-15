@@ -355,7 +355,8 @@ class Database:
             # индекс ответов на письма — раздел «Ответы на письма» (1.16.0)
             from .replies import ensure_schema as _ensure_replies
             _ensure_replies(conn)
-            from . import insights, reports
+            from . import control, insights, reports
+            control.ensure_schema(conn)
             insights.ensure_schema(conn)
             reports.ensure_schema(conn)
             # почтовый клиент раздела «Почта»: папки сервера, отправители, черновики (1.17.0)
@@ -872,11 +873,13 @@ class Database:
 
     def set_user_role(self, user_id: int, role: str) -> bool:
         """Сменить роль. False — это последний включённый администратор (не меняем)."""
-        if role == "admin":
-            cur = self.execute("UPDATE users SET role=? WHERE id=?", (role, user_id))
-        else:
-            cur = self.execute(f"UPDATE users SET role=? WHERE id=? AND {self._KEEPS_ADMIN}", (role, user_id))
-        return bool(cur.rowcount)
+        from .control import invalidate
+        with self.transaction() as conn:
+            guard = "" if role == "admin" else f" AND {self._KEEPS_ADMIN}"
+            cur = conn.execute(f"UPDATE users SET role=? WHERE id=?{guard}", (role, user_id))
+            if cur.rowcount:
+                invalidate(conn, user_id)
+            return bool(cur.rowcount)
 
     def set_user_disabled(self, user_id: int, disabled: bool, by: str = "admin") -> bool:
         """Отключить или включить. False — отключался последний включённый администратор.
@@ -885,10 +888,13 @@ class Database:
         каталог обратно не включает (1.21.0).
         """
         if disabled:
-            cur = self.execute(f"UPDATE users SET disabled=1, disabled_by=? WHERE id=? AND {self._KEEPS_ADMIN}",
-                               (by, user_id))
-            if not cur.rowcount:
-                return False
+            from .control import invalidate
+            with self.transaction() as conn:
+                cur = conn.execute(f"UPDATE users SET disabled=1, disabled_by=? WHERE id=? AND {self._KEEPS_ADMIN}",
+                                   (by, user_id))
+                if not cur.rowcount:
+                    return False
+                invalidate(conn, user_id)
             self.delete_user_sessions(user_id)
             self.drop_user_otp_challenges(user_id)
             return True

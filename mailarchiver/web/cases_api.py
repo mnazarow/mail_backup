@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 
+from .. import control
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -119,6 +120,7 @@ def export(request: Request, case_id: int, body: Optional[ExportBody] = None,
     svc = _svc(request)
     _get(svc, case_id)
     body = body or ExportBody()
+    control.approval(svc, user, "case_export", case_id=case_id, options=body.model_dump())
     return {"ok": True, **cs.start_export(svc, user["username"], case_id, fmt=body.format, password=body.password)}
 
 
@@ -130,6 +132,7 @@ def download(request: Request, case_id: int, export_id: int, user: dict = Depend
         path, name = cs.export_path(svc, case_id, export_id)
     except ValidationError as exc:
         raise HTTPException(404, exc.message) from None
+    control.download(svc, user)
     svc.db.add_audit(user["username"], "case_download", f"case={int(case_id)} «{row['name']}»: {name}")
     return FileResponse(path, filename=name, media_type="application/zip")
 

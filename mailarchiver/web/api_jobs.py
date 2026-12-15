@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse
 from ..errors import ValidationError
 from ..accountops import validate_cron, validate_restore_options as _validate_restore_options
 from ..models import AuthType, JobStatus, JobType, ScheduleKind
-from .. import roles
+from .. import control, roles
 from ..util import human_size
 from . import auth as auth_mod
 from ..export import list_engines
@@ -237,6 +237,11 @@ def retry_job(request: Request, job_id: int, user: dict = Depends(auth_mod.requi
                                     "необработанные ящики — с проверкой перед запуском."
                                     if row["type"] == JobType.SERVER_ACTION else
                                     "История операций раздела → «Подробнее» покажет, что уже сделано."))
+    if (row["type"] in (JobType.EXPORT, JobType.CLEANUP, JobType.RETENTION)
+            or row["type"] == JobType.BACKUP and roles.job_params(row).get("rebuild") == "full"):
+        ids = [row["account_id"]] if row["account_id"] else []
+        control.approval(svc, user, "retry_" + row["type"], accounts=ids,
+                         options={"job": job_id, "params": row["params"]})
     _operator_job_guard(svc, user, row["type"], row["account_id"], need_enabled=row["type"] == JobType.BACKUP,
                         rebuild=str(roles.job_params(row).get("rebuild") or ""))
     if user.get("role") == "mailbox":
@@ -304,6 +309,7 @@ def download_export(request: Request, export_id: int, user: dict = Depends(auth_
     _ensure_full_access(user, r["account_id"])
     if not r["path"] or not os.path.exists(r["path"]):
         raise HTTPException(404, "Файл экспорта не найден")
+    control.download(svc, user)
     return FileResponse(r["path"], filename=os.path.basename(r["path"]), media_type="application/octet-stream")
 
 

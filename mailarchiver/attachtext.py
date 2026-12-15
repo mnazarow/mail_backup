@@ -21,7 +21,8 @@ import threading
 import time
 import zipfile
 import zlib
-from typing import Dict, List, Optional, Tuple
+from subprocess import TimeoutExpired
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .logging_setup import get_logger
 
@@ -126,7 +127,7 @@ def ocr_pdf(data: bytes, lang: str = "rus+eng", max_pages: int = 5) -> str:
 
 
 def extract(filename: str, ctype: str, data: bytes, cap_chars: int = 65536, time_s: float = DEFAULT_TIME_S,
-            ocr: Optional[Dict] = None) -> str:
+            ocr: Optional[Dict] = None, *, on_ocr_timeout: Optional[Callable[[], None]] = None) -> str:
     """Текст вложения (обрезанный до ``cap_chars``) или ''. Дольше ``time_s`` секунд — что успели прочитать.
 
     ``ocr`` — ``{"lang": "rus+eng", "max_pages": 5}``: распознавать картинки и PDF без текста (сканы).
@@ -137,20 +138,18 @@ def extract(filename: str, ctype: str, data: bytes, cap_chars: int = 65536, time
     started = time.monotonic()
     _deadline.at = started + max(0.1, float(time_s or DEFAULT_TIME_S))
     try:
-        if ocr and kind in IMAGE_EXT:
+        image = kind in IMAGE_EXT
+        text = "" if image else _extract(filename, kind, data, cap_chars)
+        if ocr and (image or (kind == ".pdf" and len(text.strip()) < 20)):
             try:
-                text = ocr_image(data, ocr.get("lang") or "rus+eng")
-            except Exception as exc:  # noqa: BLE001 - распознавание — дополнение
-                log.debug("OCR %s: %s", filename, exc)
-                text = ""
-            return _tidy(text, cap_chars)
-        text = _extract(filename, kind, data, cap_chars)
-        if ocr and kind == ".pdf" and len(text.strip()) < 20:
-            try:
-                text = _tidy(ocr_pdf(data, ocr.get("lang") or "rus+eng", int(ocr.get("max_pages") or 5)), cap_chars)
-            except _Timeout:
+                lang = ocr.get("lang") or "rus+eng"
+                recognized = ocr_image(data, lang) if image else ocr_pdf(data, lang, int(ocr.get("max_pages") or 5))
+                text = _tidy(recognized, cap_chars) or text
+            except (_Timeout, TimeoutExpired, TimeoutError):
+                if on_ocr_timeout:
+                    on_ocr_timeout()
                 log.warning("Распознавание скана «%s» не уложилось в отведённое время", filename)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - распознавание — дополнение
                 log.debug("OCR %s: %s", filename, exc)
         return text
     finally:

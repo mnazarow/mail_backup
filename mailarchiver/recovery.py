@@ -64,13 +64,12 @@ def _plan(svc, aid, options):
 def preview(svc, aid, store, point, *, mid=None, folder=None, target_id=None, prefix=""):
     root, peers = select(svc, store)
     opts = dict(mid=mid, folder=folder, target_id=target_id or aid, prefix=prefix)
-    start = int(time.time())
     svc.require_account(opts["target_id"])
     before = _source(svc, opts["target_id"])
     result = history.restore(svc, root, aid, point, peers=peers, dry_run=True, **opts)
     if before != _source(svc, opts["target_id"]):
         raise ValidationError("Целевой ящик изменился. Повторите расчёт.")
-    opts.update(point=result["point"], store=store, start=start, planned=result["planned"],
+    opts.update(point=result["point"], store=store, start=int(time.time()), planned=result["planned"],
                 plan_hash=result["plan_hash"])
     return {**result, "selection": opts, "token": _plan(svc, aid, opts)}
 
@@ -122,11 +121,16 @@ def _cold_dest(svc):
 
 
 def schedule_cold(svc):
+    from .replica import cold
+
     if not svc.rt("replica", "enabled") or not svc.cfg.get("history", "cold_cron", ""):
         return
     if any(j["type"] == JobType.COLD for j in svc.db.active_jobs()):
         return
     stores = list(roots(svc))
+    # Исчезновение каталога после успешной выгрузки не должно тихо отключить контроль.
+    if cold.native_present(svc) or svc.cfg.get("history", "native", []) or svc.db.get_meta("history_cold_native"):
+        stores.append("native")
     if stores:
         # Запускать после уже ожидающих заданий создания локальных версий.
         jid = svc.queue.enqueue(JobType.COLD, None, {"stores": stores, "target": _cold_dest(svc)},
@@ -144,7 +148,8 @@ def run_cold(ctx):
             raise JobCancelled("Копирование версий отменено.")
         if ctx.params["target"] != _cold_dest(svc):
             raise ValidationError("Изменилось назначение внешней копии.")
-        select(svc, key)
+        if key != "native":
+            select(svc, key)
         ctx.progress(i, len(stores), f"Хранилище {i+1} из {len(stores)}")
         try:
             result = cold.push(svc, key, apply=True, cancelled=ctx.is_cancelled, expected_target=ctx.params["target"])
@@ -197,7 +202,47 @@ def _trial(svc, aid, root, point, cancelled):
         finally:
             db.close_all()
     return {"verified": count, "bytes": info["bytes"], "point": info["point"],
+            "source": info["source"], "index_sha256": info["index_sha256"],
             "created_at": info["created_at"], "at": svc.now_iso(), "seconds": round(time.monotonic()-started, 3)}
+
+
+def _trial_signature(svc, store, aid, data):
+    return hmac.new(svc.db.secret.derive("history-trial-v1"), history._json([store, aid, data]),
+                    hashlib.sha256).hexdigest()
+
+
+def _record_trial(svc, store, aid, result):
+    stamp = json.dumps({"test": result, "signature": _trial_signature(svc, store, aid, result)})
+    svc.db.set_meta(f"history_proof:{store}:{aid}:{result['point']}", stamp)
+    svc.db.set_meta(f"history_trial_{store}_{aid}", stamp)
+
+
+def _proof(svc, store, aid, value, source, point=None):
+    try:
+        saved = json.loads(value)
+        test = saved["test"]
+        if (isinstance(test, dict) and source and test.get("source") == source
+                and hmac.compare_digest(saved["signature"], _trial_signature(svc, store, aid, test))
+                and (not point or (point["point"] == test["point"]
+                                   and point["index_sha256"] == test["index_sha256"]))):
+            return test
+    except (KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
+def catalog(svc, root, aid, store):
+    entries = history.list_points(svc, root, aid)
+    source = _source(svc, aid)
+    prefix = f"history_proof:{store}:{aid}:"
+    proofs = {r["key"]: r["value"] for r in svc.db.query(
+        "SELECT key,value FROM meta WHERE key LIKE ?", (prefix + "%",))}
+    items = []
+    for p in entries:
+        if not p.get("damaged"):
+            test = _proof(svc, store, aid, proofs.get(prefix + p["point"]), source, p)
+            items.append({**p, "current_source": p["source"] == source, "trial": test})
+    return {"items": items, "damaged": [p["point"] for p in entries if p.get("damaged")]}
 
 
 def _capture(ctx, aid, keys):
@@ -214,7 +259,10 @@ def _capture(ctx, aid, keys):
             root, peers = select(svc, key)
             if cfg["heal_live"]:
                 previous = history.list_points(svc, root, aid)
-                if previous and previous[0]["source"] == _source(svc, aid):
+                if previous and previous[0].get("damaged"):
+                    errors.append(key)
+                    ctx.event("WARNING", "Предыдущая версия повреждена. Автоматическое исправление пропущено.")
+                elif previous and previous[0]["source"] == _source(svc, aid):
                     check = history.verify(svc, root, aid, previous[0]["point"], repair=True, heal_live=True,
                                            peers=peers, cancelled=ctx.is_cancelled)
                     if check["live_repaired"] or check["repaired"]:
@@ -229,13 +277,14 @@ def _capture(ctx, aid, keys):
                     raise StorageError("Новая версия не прошла проверку.")
             if cfg["trial_after"]:
                 trial = _trial(svc, aid, root, entry["point"], ctx.is_cancelled)
-                svc.db.set_meta(f"history_trial_{key}_{aid}", json.dumps(trial))
+                _record_trial(svc, key, aid, trial)
                 if trial["seconds"] > cfg["rto_minutes"] * 60:
                     errors.append(key)
                     ctx.event("WARNING", "Время пробного восстановления превысило заданное RTO.")
             done.append({k: entry[k] for k in ("point", "messages", "bytes", "reused", "stored_bytes",
                                                 "compression", "new_blocks", "reused_blocks")})
-            svc.db.set_meta(f"history_capture_{key}_{aid}", entry["created_at"])
+            stamp = {k: entry[k] for k in ("point", "source", "created_at", "index_sha256")}
+            svc.db.set_meta(f"history_capture_{key}_{aid}", json.dumps(stamp))
         except JobCancelled:
             raise
         except (OSError, MailArchiverError, ValueError) as exc:
@@ -250,6 +299,15 @@ def _capture(ctx, aid, keys):
 def run_job(ctx):
     svc, args = ctx.services, ctx.params
     op, aid = args["operation"], args["origin"]
+    if "grant_id" in args:
+        from . import control
+        user = svc.db.get_user_by_id(args["grantee"])
+        if not user or user["disabled"]:
+            raise ValidationError("Пользователь недоступен.")
+        grant = control.require(svc, dict(user), args["grant_id"], ("recovery",))
+        if (int(grant["scope"]) != aid or ctx.account_id != aid or op not in ("trial", "restore")
+                or (op == "restore" and args["selection"]["prefix"] != f"Recovered-{args['grant_id']}")):
+            raise ValidationError("Параметры задания выходят за пределы разрешения.")
     if _source(svc, aid) != args["identity"]:
         raise ValidationError("Источник ящика изменился. Создайте задание заново.")
     if ctx.is_cancelled():
@@ -280,7 +338,7 @@ def run_job(ctx):
     root, peers = select(svc, args["store"])
     if op == "trial":
         result = _trial(svc, aid, root, args["point"], ctx.is_cancelled)
-        svc.db.set_meta(f"history_trial_{args['store']}_{aid}", json.dumps(result))
+        _record_trial(svc, args["store"], aid, result)
         return {**result, "summary": f"Восстановлено и проверено во временном ящике: {result['verified']}."}
     if op not in ("verify", "heal"):
         raise ValidationError("Неизвестный вид проверки.")
@@ -349,6 +407,8 @@ def health(svc):
     target = cfg['rpo_hours'] * 3600
     mapping = roots(svc)
     coverage = _coverage(svc, mapping)
+    sources = {r["id"]: svc.db._imap_key(r["host"], r["port"], r["username"], r["server_id"])
+               for r in svc.db.query("SELECT id,host,port,username,server_id FROM accounts")}
     evidence = {r['key']: r['value'] for r in svc.db.query(
         "SELECT key,value FROM meta WHERE key LIKE 'history_capture_%' OR key LIKE 'history_trial_%'")}
     protected = 0
@@ -356,12 +416,16 @@ def health(svc):
         aid = item["id"]
         item["versions"] = {}
         for key in mapping:
-            when = evidence.get(f"history_capture_{key}_{aid}")
             try:
-                test = json.loads(evidence.get(f"history_trial_{key}_{aid}") or "null")
+                latest = json.loads(evidence.get(f"history_capture_{key}_{aid}") or "null")
             except ValueError:
-                test = None
-            item["versions"][key] = {"last_capture": when, "trial": test, "cold": coverage.get((key, aid))}
+                latest = None
+            if (not isinstance(latest, dict) or not latest.get("source") or latest["source"] != sources.get(aid)
+                    or not latest.get("index_sha256") or not latest.get("point")):
+                latest = {}
+            test = _proof(svc, key, aid, evidence.get(f"history_trial_{key}_{aid}"), sources.get(aid), latest)
+            item["versions"][key] = {"last_capture": latest.get("created_at"), "point": latest.get("point"),
+                                     "trial": test, "cold": coverage.get((key, aid))}
         last = monitoring._parse_iso(item["complete_at"])
         item["age"] = int((now-last).total_seconds()) if last and last <= now else None
         item["in_time"] = item["age"] is not None and item["age"] <= target

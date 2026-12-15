@@ -23,7 +23,7 @@ ROLE_OPERATOR = "operator"
 ROLE_MAILBOX = "mailbox"
 #: Роли учётных записей архива (вход по имени и паролю, а не по ящику).
 STAFF_ROLES = (ROLE_ADMIN, ROLE_OPERATOR)
-ROLE_LABELS = {ROLE_ADMIN: "администратор", ROLE_OPERATOR: "оператор", ROLE_MAILBOX: "вход по ящику"}
+ROLE_LABELS = {"limited": "ограниченный доступ", ROLE_ADMIN: "администратор", ROLE_OPERATOR: "оператор", ROLE_MAILBOX: "вход по ящику"}
 
 #: Задания, которые оператор видит целиком (итоги, параметры, ход), отменяет и
 #: повторяет. Остальные (выгрузки, восстановление, анализ писем, сравнение

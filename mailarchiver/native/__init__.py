@@ -55,10 +55,17 @@ def backup(svc, account_id, provider, *, full=False, cancelled=None):
     return result
 
 
-def restore(svc, account_id, provider, *, snapshot=None, apply=False, activate=False):
+def restore(svc, account_id, provider, *, snapshot=None, apply=False, activate=False,
+            confirm="", item_id="", retry_uncertain=False):
     """Сверить с источником. Записывать только отсутствующие объекты и только с apply."""
-    if provider not in ("caldav", "carddav", "sieve") or (activate and provider != "sieve"):
-        raise ValidationError("Восстанавливаются коллекции DAV и Sieve. Для писем используйте export.")
+    if provider in ("gmail", "graph"):
+        from .mail_restore import restore_mail
+        require(not activate, "Активация применима только к Sieve.")
+        return restore_mail(svc, Archive(svc, account_id, provider), snapshot, apply=apply,
+                            confirm=confirm, item_id=item_id, retry_uncertain=retry_uncertain)
+    if (provider not in ("caldav", "carddav", "sieve") or (activate and provider != "sieve")
+            or confirm or item_id or retry_uncertain):
+        raise ValidationError("Проверьте источник и параметры восстановления.")
     archive = Archive(svc, account_id, provider)
     doc = archive.load(snapshot)
     acc = svc.require_account(archive.account, need_secret=True)

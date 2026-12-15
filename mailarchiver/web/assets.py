@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 
 JS_FILES = ("i18n-en.js", "i18n.js", "app.js", "admin.js", "bulk.js", "ops.js", "settings.js", "docs.js", "mail.js", "mail-settings.js",
-            "analytics.js", "insights.js", "recovery.js", "axigen.js", "mailservers.js")
+            "analytics.js", "insights.js", "recovery.js", "control.js", "axigen.js", "mailservers.js")
 CSS_FILES = ("app.css",)
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")

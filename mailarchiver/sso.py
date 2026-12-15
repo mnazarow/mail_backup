@@ -98,8 +98,11 @@ def ensure_user(svc, info: Dict, source: str, error=SsoError) -> Optional[Dict]:
     if existing["disabled"] and _row_get(existing, "disabled_by", "") not in ("", *SSO_SOURCES):
         raise error(f"{username} отключён администратором")
     if existing["role"] != role or existing["disabled"] or _row_get(existing, "auth_source", "") != source:
-        svc.db.execute("UPDATE users SET role=?, disabled=0, disabled_by='', auth_source=? WHERE id=?",
-                       (role, source, existing["id"]))
+        from .control import invalidate
+        with svc.db.transaction() as conn:
+            conn.execute("UPDATE users SET role=?, disabled=0, disabled_by='', auth_source=? WHERE id=?",
+                         (role, source, existing["id"]))
+            invalidate(conn, existing["id"])
         if existing["role"] != role or existing["disabled"]:
             svc.db.add_audit("system", "user_role", f"{username}: роль из единого входа ({label}) — {role}")
     svc.db.execute("UPDATE users SET last_sso_at=?, sso_subject=CASE WHEN sso_subject='' THEN ? ELSE sso_subject END "

@@ -108,10 +108,10 @@ _LAST_ADMIN_REFUSAL = ("Нельзя: в системе не останется 
 
 def _staff_role(raw: str) -> str:
     role = (raw or "").strip().lower()
-    if role not in roles.STAFF_ROLES:
+    if role not in (*roles.STAFF_ROLES, "limited"):
         # вход по ящику (role=mailbox) выполняется по email и паролю ящика,
         # отдельная запись пользователя для этого не создаётся и не работает
-        raise ValidationError("Роль пользователя — «admin» (администратор) или «operator» (оператор).",
+        raise ValidationError("Разрешённые роли — «admin», «operator» и «limited».",
                               hint="Для доступа к своему ящику сотрудник входит по email и паролю ящика.")
     return role
 
@@ -119,7 +119,7 @@ def _staff_role(raw: str) -> str:
 @router.post("/users/{user_id}/role")
 def set_user_role(request: Request, user_id: int, body: UserRoleBody,
                   user: dict = Depends(auth_mod.require_admin)):
-    """Сменить роль пользователя (администратор ↔ оператор). Сеансы завершаются."""
+    """Сменить роль пользователя. Сеансы завершаются."""
     svc = svc_dep(request)
     role = _staff_role(body.role)
     if user_id == user["id"]:

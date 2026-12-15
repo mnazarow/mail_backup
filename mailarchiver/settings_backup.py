@@ -950,6 +950,8 @@ class _Restorer:
     def _after_update(self, spec: Spec, form, old, where, changed) -> None:
         if spec.table == "users" and set(changed) & {"password_hash", "role", "disabled", "totp_enabled",
                                                      "totp_secret_enc", "auth_source"}:
+            from .control import invalidate
+            invalidate(self.conn, int(where["id"]))
             self.sessions_users.add(int(where["id"]))
             if "totp_secret_enc" in changed:
                 self.conn.execute("UPDATE users SET totp_last_step=0, totp_pending_enc='' WHERE id=?",

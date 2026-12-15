@@ -37,9 +37,11 @@ def test_graph_shared_mailbox_pages_delta_and_delete(services, monkeypatch, tmp_
     root = owner + "/mailFolders"
     mode = "first"
     calls = []
+    expired = False
     monkeypatch.setattr(m365.M365Driver, "token", lambda self: "FAKE")
 
     def request(self, method, path, *, params=None, headers, **kw):
+        nonlocal expired
         assert self.host == "graph.microsoft.com" and headers["Authorization"] == "Bearer FAKE"
         assert not kw["log_body"] and method == "GET"
         calls.append(path)
@@ -61,14 +63,21 @@ def test_graph_shared_mailbox_pages_delta_and_delete(services, monkeypatch, tmp_
         if path == graph + "/p2":
             return response({"value": [{"id": "two"}], "@odata.deltaLink": graph + "/sub-cursor"})
         if path == graph + "/sub-cursor":
-            if mode == "expired":
+            if mode == "expired" and not expired:
+                expired = True
                 return response({}, 410)
             if mode == "bad-link":
                 return response({"value": [], "@odata.nextLink": "https://untrusted.test/collect"})
             if mode == "loop":
                 return response({"value": [], "@odata.nextLink": path})
+            if mode != "new":
+                return response({"value": [], "@odata.deltaLink": path})
             return response({"value": [{"id": "one", "@removed": {"reason": "deleted"}}],
                              "@odata.deltaLink": graph + "/next"})
+        if path == graph + "/next":
+            return response({"value": [], "@odata.deltaLink": path})
+        if path == owner + "/messages/one":
+            return response({}, 404)
         if path == owner + "/messages/one/$value":
             return response(_raw(1))
         assert path == owner + "/messages/two/$value"
@@ -84,7 +93,7 @@ def test_graph_shared_mailbox_pages_delta_and_delete(services, monkeypatch, tmp_
             backup(svc, account.id, "graph")
         assert archive.snapshots() == [first["snapshot"]]
     mode = "expired"
-    assert backup(svc, account.id, "graph")["fetched"] == 2
+    assert backup(svc, account.id, "graph")["fetched"] == 2 and expired
     mode = "new"
     second = backup(svc, account.id, "graph")
     assert second["items"] == 1 and second["fetched"] == 0

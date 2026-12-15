@@ -383,6 +383,27 @@ def _private_snapshot_copy(cfg, path: str) -> str:
     return work
 
 
+def _snapshot_key_path(cfg, explicit):
+    """После rekey путь из БД имеет тот же приоритет, что и при запуске службы."""
+    if explicit:
+        return explicit
+    import json
+    import sqlite3
+    raw = cfg.get("storage", "encryption_key_file")
+    if _db_exists(cfg):
+        try:
+            rows = _ro_rows(cfg, "SELECT value FROM settings WHERE key=?", ("storage.encryption_key_file",))
+            if rows:
+                override = json.loads(rows[0][0])
+                if isinstance(override, str):
+                    raw = override
+        except (sqlite3.Error, TypeError, ValueError):
+            # При потере БД остаются файл конфигурации и явный --key.
+            pass
+    path = str(raw or "").strip()
+    return os.path.abspath(path) if path else os.path.join(cfg.data_dir, "storage.key")
+
+
 def _restore_snapshot_file(cfg, args, path: str, work: str) -> int:
     """Проверить подпись и развернуть снимок ``work`` (``path`` — исходный файл: рядом с ним подпись)."""
     import time as _time
@@ -391,11 +412,8 @@ def _restore_snapshot_file(cfg, args, path: str, work: str) -> int:
     _check_snapshot_signature(cfg, args, work, sig_path=path + snapshots.SIG_SUFFIX)
     cipher = None
     if work.endswith(".enc"):
-        key_path = args.key
-        if not key_path:
-            raw = str(cfg.get("storage", "encryption_key_file") or "").strip()
-            key_path = os.path.abspath(raw) if raw else os.path.join(cfg.data_dir, "storage.key")
-        cipher = crypto.StorageCipher(crypto.load_key_file(key_path))
+        key_path = _snapshot_key_path(cfg, args.key)
+        cipher = crypto.load_cipher(key_path)
         print(f"Снимок зашифрован; ключ: {key_path} (отпечаток {cipher.key_id_hex}).")
     is_sql = ".sql.gz" in os.path.basename(work)
     if cfg.db_url or is_sql:

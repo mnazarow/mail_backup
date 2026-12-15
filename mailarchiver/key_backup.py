@@ -25,7 +25,7 @@ from .config import load_config
 from .errors import MailArchiverError, StorageError, ValidationError
 from .replica import snapshots
 from .security import SecretBox
-from .storage.crypto import key_id_of
+from .storage.crypto import key_id_of, decode_keys, next_generation, MAX_KEY_FILE
 
 _MAGIC = b"MailArchiver-keys\x01"
 _MAX = 64 * 1024
@@ -53,7 +53,7 @@ def _info(keys):
     result = {"ok": True, "secret_id": snapshots._sig_kid(snapshots._sig_key(box)), "storage_id": None}
     if _STORAGE in keys:
         try:
-            raw = bytes.fromhex("".join(keys[_STORAGE].decode("utf-8-sig").split()))
+            raw = decode_keys(keys[_STORAGE])[0]
         except ValueError as exc:
             raise StorageError("Ключ шифрования писем не читается.") from exc
         if len(raw) != 32:
@@ -88,7 +88,7 @@ def _active(cfg):
         storage = Path(name).absolute() if name else Path(cfg.data_dir) / _STORAGE
         if ((recorded and recorded[0]) or setting("storage", "encrypt") or os.path.lexists(storage)
                 or conn.execute("SELECT 1 FROM messages WHERE stored_path LIKE '%.enc' LIMIT 1").fetchone()):
-            keys[_STORAGE] = _read(storage, 4096)
+            keys[_STORAGE] = _read(storage, MAX_KEY_FILE)
         info = _info(keys)
         if recorded and recorded[0] and info["storage_id"] != recorded[0]:
             raise StorageError("Отпечаток storage.key отличается от сохранённого в базе.")
@@ -235,6 +235,48 @@ def _password(path, *, confirm=False):
     return password
 
 
+def rekey(cfg, destination, output, password=None, expected=None):
+    """Меняет указатель в базе после проверки новой копии. Прежний файл остаётся нетронутым."""
+    from .database import Database
+    keys, blocked = _active(cfg)
+    current = _info(keys)["storage_id"]
+    if not current:
+        raise StorageError("Нет действующего ключа шифрования архива.")
+    destination, output = Path(destination).absolute(), Path(output).absolute()
+    if (destination.resolve() == output.resolve() or os.path.lexists(destination) or os.path.lexists(output)
+            or any(p.resolve().is_relative_to(Path(b).resolve()) for b in blocked for p in (destination, output))):
+        raise ValidationError("Укажите два новых файла вне каталога данных и его реплик.")
+    if expected is None:
+        return {"current": current, "apply": False, "previous": len(decode_keys(keys[_STORAGE])) - 1}
+    if expected != current or not password:
+        raise ValidationError("Проверьте отпечаток рабочего ключа и пароль копии.")
+    original = keys[_STORAGE]
+    keys[_STORAGE] = next_generation(original)
+    db = Database(cfg.db_target, SecretBox(keys[_SECRET].strip()))
+    try:
+        if db.active_jobs():
+            raise StorageError("Перед сменой ключа дождитесь завершения заданий и остановите службу.")
+        info = _write(keys, output, password)
+        with os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
+            fh.write(keys[_STORAGE])
+            fh.flush()
+            os.fsync(fh.fileno())
+        _sync(destination.parent)
+        _match(_open(output, password), {_SECRET: keys[_SECRET], _STORAGE: _read(destination)})
+        with db.transaction() as conn:
+            if db.active_jobs() or not conn.execute(
+                    "UPDATE meta SET value=? WHERE key='storage_key_id' AND value=?",
+                    (info["storage_id"], current)).rowcount:
+                raise StorageError("Состояние архива изменилось. Переключение ключа отменено.")
+            conn.execute("INSERT INTO settings(key,value) VALUES(?,?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         ("storage.encryption_key_file", json.dumps(str(destination))))
+        db.add_audit("cli", "storage_rekey", f"{current} -> {info['storage_id']}")
+        return dict(info, apply=True, previous=len(decode_keys(original)))
+    finally:
+        db.close_all()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m mailarchiver.key_backup",
                                      description="Отдельная зашифрованная копия ключей MailArchiver")
@@ -253,8 +295,17 @@ def main(argv=None):
             command.add_argument("--new-password-file", help="файл нового пароля (права 0600)")
         if name == "restore":
             command.add_argument("--to", required=True, help="новый каталог для ключей")
+    change = sub.add_parser("rekey", help="план смены рабочего ключа при остановленной службе")
+    change.add_argument("--password-file")
+    change.add_argument("--to", required=True, help="новый путь рабочего ключа")
+    change.add_argument("-o", "--output", required=True, help="отдельный файл новой зашифрованной копии")
+    change.add_argument("--apply", metavar="CURRENT_ID", help="отпечаток из плана")
     args = parser.parse_args(argv)
     try:
+        if args.action == "rekey":
+            password = _password(args.password_file, confirm=True) if args.apply else None
+            print(json.dumps(rekey(load_config(args.config), args.to, args.output, password, args.apply)))
+            return 0
         password = _password(args.password_file, confirm=args.action == "export")
         if args.action == "export":
             result = export(load_config(args.config), args.output, password)

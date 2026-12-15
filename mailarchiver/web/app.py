@@ -191,6 +191,8 @@ def create_app() -> FastAPI:
                        enabled=bool(_cfg.server.get("behind_proxy", False)))
 
     # групповые действия — раньше общих путей /accounts/{id}: «bulk» не номер ящика
+    from .control_api import router as control_router
+    app.include_router(control_router)
     app.include_router(bulk_router)
     app.include_router(axigen_router)
     app.include_router(server_router)

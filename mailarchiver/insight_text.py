@@ -70,8 +70,13 @@ def _tfidf(query, docs):
     return [sum(v * q.get(k, 0) for k, v in normalized(c).items()) for c in terms[1:]]
 
 
+def _model_version(folder):
+    files = ((Path(folder) / name).stat() for name in ("model.onnx", "tokenizer.json"))
+    return tuple((s.st_size, s.st_mtime_ns, s.st_ino) for s in files)
+
+
 @lru_cache(maxsize=1)
-def _model(folder):
+def _model(folder, version):
     import onnxruntime as ort
     from tokenizers import Tokenizer
 
@@ -88,14 +93,10 @@ def _model(folder):
     return tokenizer, model
 
 
-def _semantic(query, docs):
-    folder = os.getenv("MAILARCHIVER_INSIGHTS_MODEL", "")
-    if not folder:
-        return "tfidf", _tfidf(query, docs)
+def _vectors(folder, texts):
     try:
         import numpy as np
-        tokenizer, model = _model(folder)
-        texts = [query, *docs]
+        tokenizer, model = _model(folder, _model_version(folder))
         vectors = []
         for i in range(0, len(texts), 12):
             batch = tokenizer.encode_batch(texts[i:i + 12])
@@ -109,9 +110,17 @@ def _semantic(query, docs):
             if y.ndim != 2 or y.shape[0] != len(batch) or not np.isfinite(y).all():
                 raise ValueError("invalid model output")
             vectors.extend(y / np.maximum(np.linalg.norm(y, axis=1, keepdims=True), 1e-9))
-        return "onnx", [float(np.dot(v, vectors[0])) for v in vectors[1:]]
+        return vectors
     except Exception as exc:  # не отдавать клиенту путь или тексты
         raise ValidationError("Локальная модель недоступна. Проверьте каталог, формат ONNX и зависимости.") from exc
+
+
+def _semantic(query, docs):
+    folder = os.getenv("MAILARCHIVER_INSIGHTS_MODEL", "")
+    if not folder:
+        return "tfidf", _tfidf(query, docs)
+    vectors = _vectors(folder, [query, *docs])
+    return "onnx", [float(v @ vectors[0]) for v in vectors[1:]]
 
 
 def _deadline(date, sent, tz):

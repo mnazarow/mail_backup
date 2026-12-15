@@ -28,6 +28,9 @@ class Filters(Input):
     state: str = Field("", max_length=30)
     priority: str = Field("", max_length=30)
     owner: str = Field("", max_length=150)
+    mask: bool = False
+    watermark: str = Field("", max_length=80)
+    period_end: bool = False
 
 
 class Subscription(Input):
@@ -80,7 +83,7 @@ def points(request: Request, aid: int, store: str):
     svc = svc_dep(request)
     svc.require_account(_bounded_id(aid))
     root, _ = recovery.select(svc, store)
-    return {"items": history.list_points(svc, root, aid)}
+    return recovery.catalog(svc, root, aid, store)
 
 
 @router.get("/recovery/{aid}/browse")

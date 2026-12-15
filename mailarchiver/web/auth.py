@@ -239,7 +239,7 @@ _ENROLL_PATHS = ("/api/me", "/api/logout", "/api/help", "/api/needs-setup")
 
 def two_factor_required(services, user: dict) -> bool:
     """Обязан ли этот пользователь включить 2FA прежде чем работать."""
-    if not user or user.get("role") not in STAFF_ROLES or user.get("anonymous_auth_disabled"):
+    if not user or user.get("role") not in (*STAFF_ROLES, "limited") or user.get("anonymous_auth_disabled"):
         return False
     if user.get("totp_enabled"):
         return False
@@ -270,7 +270,7 @@ def _authenticated(request: Request) -> dict:
 
 #: Чего нельзя делать с API-токеном: свой пароль и двухфакторный вход, выпуск и отзыв токенов, пользователи,
 #: копия настроек (в ней хеши паролей и токенов; восстановление меняет пользователей, 1.26.0).
-TOKEN_FORBIDDEN_PREFIXES = ("/api/me", "/api/tokens", "/api/users", "/api/logout", "/api/settings-backup")
+TOKEN_FORBIDDEN_PREFIXES = ("/api/me", "/api/tokens", "/api/users", "/api/logout", "/api/settings-backup", "/api/control")
 
 
 def _token_forbidden(path: str) -> bool:
@@ -793,7 +793,10 @@ def _try_ldap(services, request: Request, response: Response, username: str, pas
             services.db.add_audit(username, "login_disabled", f"{ip} (LDAP): учётная запись отключена администратором")
             return None
         elif existing["role"] != role or existing["disabled"]:
-            services.db.execute("UPDATE users SET role=?, disabled=0, disabled_by='' WHERE id=?", (role, existing["id"]))
+            from ..control import invalidate
+            with services.db.transaction() as conn:
+                conn.execute("UPDATE users SET role=?, disabled=0, disabled_by='' WHERE id=?", (role, existing["id"]))
+                invalidate(conn, existing["id"])
             services.db.add_audit("system", "user_role", f"{username}: роль из каталога LDAP — {role}")
             existing = services.db.get_user_by_id(existing["id"])
         if _row_get(existing, "totp_enabled", 0):

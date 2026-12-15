@@ -125,7 +125,7 @@ class Services:
         cipher = None
         if os.path.exists(path):
             try:
-                cipher = crypto.StorageCipher(crypto.load_key_file(path))
+                cipher = crypto.load_cipher(path)
                 state["key_id"] = cipher.key_id_hex
                 state["warnings"] = crypto.key_file_warnings(path)
             except (OSError, StorageError) as exc:

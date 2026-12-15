@@ -413,7 +413,7 @@ function showRecoveryCodes(codes, reloadAfter){
 // ===================================================================
 //  Оболочка приложения
 // ===================================================================
-// Кто видит раздел: a — администратор, o — оператор, m — сотрудник (вход по ящику).
+// Кто видит раздел: a — администратор, o — оператор, m — сотрудник (вход по ящику), l — временные разрешения.
 // Оператор следит за копированием и запускает его, но не читает письма, не
 // меняет настроек и ничего не удаляет — это же проверяет и сервер.
 const NAV = [
@@ -422,6 +422,8 @@ const NAV = [
   {id:'analytics', icon:'📈', title:'Аналитика', roles:'ao'},
   {id:'mailanalytics', icon:'🔎', title:'Аналитика писем', roles:'a'},
   {id:'replies', icon:'↩️', title:'Ответы на письма', roles:'am'},
+  {id:'semantic', icon:'🔍', title:'Поиск по смыслу', roles:'a'},
+  {id:'control', icon:'🔐', title:'Доступ', roles:'al'},
   {id:'insights', icon:'🗂️', title:'Обращения', roles:'a'},
   {id:'cases', icon:'⚖️', title:'Дела', roles:'a'},
   {id:'mail', icon:'📧', title:'Почта', roles:'am'},
@@ -441,13 +443,13 @@ const NAV = [
   {id:'audit', icon:'🛡️', title:'Аудит', roles:'a'},
   {id:'docs', icon:'📖', title:'Документация', roles:'aom'},
 ];
-const ROLE_LABELS = {admin:'администратор', operator:'оператор', mailbox:'вход по ящику'};
+const ROLE_LABELS = {limited:'ограниченный доступ', admin:'администратор', operator:'оператор', mailbox:'вход по ящику'};
 function isMailbox(){ return !!State.user && State.user.role === 'mailbox'; }
 function isAdmin(){ return !!State.user && State.user.role === 'admin'; }
 function isOperator(){ return !!State.user && State.user.role === 'operator'; }
 /** Администратор или оператор — учётная запись архива, а не вход по ящику. */
 function isStaff(){ return isAdmin() || isOperator(); }
-function roleCode(){ return isAdmin()?'a':(isMailbox()?'m':'o'); }
+function roleCode(){ return State.user?.role==='limited'?'l':isAdmin()?'a':(isMailbox()?'m':'o'); }
 function navAllowed(item){ return !item.sep && item.roles.includes(roleCode()) && (!item.feature || !!((State.user&&State.user.features)||{})[item.feature]); }
 /** Сотрудник (вход по ящику) может отменять и повторять только свои задания:
  *  копирование по расписанию запускает не он, и снимать его ему нельзя.
@@ -537,7 +539,7 @@ async function startApp(){
   // рисовался бы дважды наперегонки.
   if(State.started) return;
   State.started=true;
-  try{ State.help = await api('/help'); }catch(e){ State.help={params:{},account:{},export:{},restore:{},schedule:{}}; }
+  try{ State.help = roleCode()==='l'?{}:await api('/help'); }catch(e){ State.help={params:{},account:{},export:{},restore:{},schedule:{}}; }
   root().innerHTML='';
   const shell=h(`<div class="app-shell">
     <aside class="sidebar">
@@ -575,6 +577,7 @@ async function startApp(){
   window.addEventListener('hashchange', ()=>setNav(false));
   $('#themeBtn').onclick=toggleTheme;
   // «📖 Справка» открывает в разделе «Документация» главу про тот раздел, где сейчас человек
+  if(roleCode()==='l') $('#docsBtn').hidden=true;
   $('#docsBtn').onclick=(e)=>{ e.preventDefault(); if(State.view!=='docs') location.hash=docsHref(DOC_ANCHORS[State.view]||''); };
   $('#logout').onclick=async(e)=>{ e.preventDefault(); if(isMailbox()) await mailPushOff().catch(()=>{}); try{await api('/logout',{method:'POST'});}catch(_){} location.reload(); };
   $('#profileLink').onclick=(e)=>{ e.preventDefault(); if(isMailbox()) return toast('Вход по ящику','Защита такого входа — пароль самого почтового ящика.','warn'); twoFactorModal({}); };
@@ -584,7 +587,7 @@ async function startApp(){
   if(State.user.must_enroll_2fa){ twoFactorModal({mandatory:true}); return; }
   let rzT=null;
   window.addEventListener('resize', ()=>{ if(!State.redraw) return; clearTimeout(rzT); rzT=setTimeout(()=>{ try{State.redraw();}catch(e){} }, 220); });
-  startLive();
+  if(roleCode()!=='l') startLive();
   route();
 }
 
@@ -593,7 +596,7 @@ function renderNav(){
   const nav=$('#nav'); if(!nav) return;
   nav.innerHTML='';
   NAV.forEach(item=>{
-    if(item.sep){ if(!isMailbox()) nav.appendChild(h('<div class="sep"></div>')); return; }
+    if(item.sep){ if(!isMailbox()&&roleCode()!=='l') nav.appendChild(h('<div class="sep"></div>')); return; }
     if(!navAllowed(item)) return;
     const a=h(`<a href="#/${item.id}" data-view="${item.id}"><span class="ic">${item.icon}</span><span>${esc(item.title)}</span></a>`);
     a.onclick=(e)=>{ e.preventDefault(); location.hash='#/'+item.id; };
@@ -612,7 +615,7 @@ function route(){
   let view=(location.hash.replace('#/','').split('?')[0]||(isMailbox()?'mail':'dashboard'));
   // сотруднику и оператору доступны только их разделы
   const allowed = NAV.filter(navAllowed).map(n=>n.id);
-  if(!allowed.includes(view)) view = isMailbox()?'mail':'dashboard';
+  if(!allowed.includes(view)) view = roleCode()==='l'?'control':isMailbox()?'mail':'dashboard';
   // Уход из раздела с несохранёнными изменениями (настройки) — только после подтверждения: раньше они
   // молча пропадали. Отказ возвращает адрес прежнего раздела, не перерисовывая его.
   if(State.leaveGuard && State.view && State.view!==view){
@@ -638,7 +641,7 @@ function route(){
   content.appendChild(c);
   State.routeSeq=(State.routeSeq||0)+1;
   const seq=State.routeSeq;
-  const map={dashboard:viewDashboard,recovery:viewRecovery,analytics:viewAnalytics,mailanalytics:viewMailAnalytics,replies:viewReplies,insights:renderInsights,cases:viewCases,mail:viewMail,accounts:viewAccounts,employees:viewEmployees,jobs:viewJobs,exports:viewExports,schedules:viewSchedules,axigen:viewAxigen,mailservers:viewMailservers,server:viewServer,logs:viewLogs,settings:viewSettings,users:viewUsers,security:viewSecurity,audit:viewAudit,docs:viewDocs};
+  const map={control:viewControl,semantic:viewSemantic,dashboard:viewDashboard,recovery:viewRecovery,analytics:viewAnalytics,mailanalytics:viewMailAnalytics,replies:viewReplies,insights:renderInsights,cases:viewCases,mail:viewMail,accounts:viewAccounts,employees:viewEmployees,jobs:viewJobs,exports:viewExports,schedules:viewSchedules,axigen:viewAxigen,mailservers:viewMailservers,server:viewServer,logs:viewLogs,settings:viewSettings,users:viewUsers,security:viewSecurity,audit:viewAudit,docs:viewDocs};
   const fn=map[view]||viewDashboard;
   Promise.resolve().then(()=>fn(c)).catch(e=>viewFailed(c, seq, e));
 }

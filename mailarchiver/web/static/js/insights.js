@@ -15,14 +15,18 @@ async function renderInsights(c){
     first_response_s:'Median first reply, s',first_business_s:'First reply, working s',p90_s:'First reply p90, s',
     customer_wait_s:'Median customer wait, s',resolution_s:'Median resolution, s',fcr:'Resolved on first reply',
     fcr_pct:'First contact resolution, %',reopen_pct:'Reopened, %',on_time:'On time',sla_total:'Assessed for SLA',
-    sla_pct:'On time, %',flag_only:'Answered flag only',workload:'Messages',created:'Created',edited:'Updated'
+    sla_pct:'On time, %',flag_only:'Answered flag only',workload:'Messages',created:'Created',edited:'Updated',
+    forgotten:'No owner for 3+ days',peer:'Customer',responder:'First responder',reply_department:'Responding department',
+    overdue_pct:'Open and overdue, %',transfers:'Number of transfers',unanswered:'Waiting on team',
+    mean_response_s:'Mean time to first reply, s',max_response_s:'Longest time to first reply, s'
   }[k]||ru):ru;
   const options=(pairs,selected='')=>pairs.map(([k,l])=>`<option value="${esc(k)}" ${String(k)===String(selected)?'selected':''}>${esc(l)}</option>`).join('');
   const named=(map,sel='')=>options(Object.entries(map).map(([k,v])=>[k,label(k,v)]),sel);
   const date=ts=>ts?fmtDate(new Date(ts*1000).toISOString()):'—';
   const stamp=ts=>ts==null?'':new Date(ts*1000-new Date(ts*1000).getTimezoneOffset()*60000).toISOString().slice(0,16);
   const run=fn=>async e=>{try{await fn(e);}catch(err){toastErr(err);}};
-  const tabs={board:txt('Доска','Board'),report:txt('Отчёты','Reports'),analysis:txt('Анализ текста','Text analysis')};
+  const tabs={board:txt('Доска','Board'),clients:txt('Клиенты','Customers'),workload:txt('Нагрузка','Workload'),
+    report:txt('Отчёты','Reports'),analysis:txt('Анализ текста','Text analysis')};
   c.innerHTML=`<div class="card rp-filters"><div class="rp-frow">
     <div class="tabs">${Object.entries(tabs).map(([k,v])=>`<a href="#" data-tab="${k}">${v}</a>`).join('')}</div>
     <span style="flex:1"></span><button class="btn sm" id="ixRefresh">↻ ${txt('Пересчитать','Refresh')}</button></div>
@@ -41,11 +45,16 @@ async function renderInsights(c){
   const load=async()=>{
     const request=++seq;
     $$('[data-tab]',c).forEach(a=>a.classList.toggle('active',a.dataset.tab===tab));
-    for(const name of ['owner','priority','state']) form.elements[name].parentElement.hidden=tab==='analysis';
-    if(tab==='report' && form.elements.days.value==='0') form.elements.days.value='30';
-    form.elements.days.options[0].disabled=tab==='report';
+    for(const name of ['owner','priority','state']){
+      const field=form.elements[name];
+      field.disabled=field.parentElement.hidden=!['report','board'].includes(tab);
+    }
+    if(['report','workload','clients'].includes(tab) && form.elements.days.value==='0') form.elements.days.value='30';
+    form.elements.days.options[0].disabled=['report','workload','clients'].includes(tab);
     body.innerHTML='<div class="empty"><div class="spinner"></div></div>';
     if(tab==='report') return buildReport();
+    if(tab==='clients') return clientsForm();
+    if(tab==='workload') return workloadForm();
     if(tab==='analysis') return analysisForm();
     const result=await api('/insights/board?'+new URLSearchParams({...scope(),focus,offset:page*100}));
     if(seq===request&&c.isConnected) drawBoard(result);
@@ -69,7 +78,7 @@ async function renderInsights(c){
   });
 
   function drawBoard(d){
-    const keys=['backlog','unassigned','overdue','soon','escalated','day1','day3','day7','repeat','answered_open','forwarded','reopened'];
+    const keys=['backlog','unassigned','overdue','soon','escalated','forgotten','day1','day3','day7','repeat','answered_open','forwarded','reopened'];
     const stages=scope().state?[scope().state]:['new','working','forwarded','waiting','reopened','resolved'];
     const counts=d.counts;
     const card=x=>`<button draggable="true" data-card="${x.id}" class="card" style="width:100%;text-align:left;color:var(--text);cursor:pointer;padding:12px;margin-bottom:10px;border-left:4px solid ${x.overdue?'var(--danger)':x.soon?'#d98a00':'var(--primary)'};overflow-wrap:anywhere">
@@ -127,7 +136,8 @@ async function renderInsights(c){
         <label>${txt('Контрольная дата в вашем часовом поясе','Follow-up in your time zone')}<input type="datetime-local" id="ixDue" value="${stamp(x.due_at)}"></label>
         <label>${x.business?txt('SLA, рабочие часы','SLA, working hours'):txt('SLA, часы','SLA, hours')}<input type="number" min="0.25" max="8760" step="any" id="ixSla" value="${x.sla_seconds/3600}"></label>
       </div><div class="small muted">${txt('Первый ответ','First reply')} · ${fmtDur(x.first_response_s)} · ${txt('Решение','Resolution')} · ${fmtDur(x.resolution_s)} · ${txt('Клиент ждал','Customer wait')} · ${fmtDur(x.customer_wait_s)}</div>
-      <h3 style="margin-top:16px">${txt('Переписка','Conversation')}</h3>
+      <div class="btn-row" style="margin:16px 0"><h3>${txt('Переписка','Conversation')}</h3>
+        <button class="btn sm" id="ixClient">${txt('Карточка клиента','Customer profile')}</button></div>
       ${d.messages.map((s,i)=>`<p><button class="btn sm" data-mail="${i}">${s.dir===1?'↙':'↗'} ${date(s.ts)}</button> ${uesc(s.peer)} · ${uesc(trunc(s.subject,120))}</p>`).join('')}
       <details><summary>${txt('История','History')}</summary>${d.events.map(v=>`<p class="small">${date(v.at_ts)} · ${uesc(v.actor)} · ${esc(label(v.action,v.action))} ${uesc(v.detail)}</p>`).join('')}</details>`,
       {wide:true,footer:`<button id="ixEscalate" class="btn">⚑ ${txt('Эскалация','Escalate')}</button><button class="btn primary" id="ixSave">${txt('Сохранить','Save')}</button>`});
@@ -141,9 +151,141 @@ async function renderInsights(c){
       await api('/insights/cards/'+id,{method:'PATCH',body:changes});box.close();await load();
     };
     $('#ixSave',box.foot).onclick=run(()=>save(false));
+    $('#ixClient',box.body).onclick=run(()=>{box.close();return openProfile(id);});
     $('#ixEscalate',box.foot).onclick=run(()=>save(true));
   }
 
+
+  const clientLabels={
+    dormant:txt('Давно не пишут','Inactive'),
+    unanswered:txt('Ждут ответа','Waiting for reply'),
+    forgotten:txt('Без владельца от 3 дней','Unassigned for 3+ days'),
+    complaint:txt('Жалобы','Complaints'),
+    repeat_complaint:txt('Повторные жалобы','Repeated complaints'),
+    offer:txt('Предложения без ответа','Unanswered offers'),
+    promise:txt('Обещания','Promises'),
+    review:txt('Проверить срок','Review due date')
+  };
+  const clientOptions=keys=>options([['',txt('Все','All')],...keys.map(k=>[k,clientLabels[k]])]);
+  const dataTable=(head,rows)=>`<div class="table-wrap an-card"><table class="tbl"><thead><tr>${head.map(h=>`<th style="overflow-wrap:normal">${esc(h)}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(cells=>`<tr>${cells.map(cell=>`<td>${cell}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+  const noData=()=>`<p class="muted small">${txt('Нет данных по выбранным условиям.','No matching results.')}</p>`;
+  const incomplete=d=>d.complete?'':`<p class="rp-red small">⚠ ${txt('Данные неполные. Проверьте индекс ответов.','Incomplete data. Check the reply index.')}</p>`;
+  const clientSignals=x=>[
+    x.dormant?clientLabels.dormant:'',
+    ...[['unanswered',x.unanswered],['forgotten',x.forgotten],['complaint',x.complaints],['offer',x.offers],
+      ['promise',x.promises],['review',x.review]].filter(([,v])=>v).map(([k,v])=>clientLabels[k]+' · '+v)
+  ].filter(Boolean).map(esc).join(' / ')||'—';
+
+  async function clientsForm(){
+    body.innerHTML=`<div class="card"><form id="ixClients" class="an-toolbar rp-frow">
+      <label>${txt('Часть адреса','Email contains')}<input name="query" type="text" maxlength="256" autocomplete="off"></label>
+      <label>${txt('Показать','Show')}<select name="focus">${clientOptions(['unanswered','forgotten','dormant','repeat_complaint','offer','promise','review'])}</select></label>
+      <label>${txt('Пауза в днях','Inactive days')}<input type="number" name="idle_days" style="background:var(--bg-elev);color:var(--text);border:1px solid var(--border);border-radius:var(--radius-sm);width:6rem" min="1" max="3650" value="30" required></label>
+      <label><input type="checkbox" name="with_text"> ${txt('Искать и в тексте','Include body text')}</label>
+      <button class="btn primary">${txt('Найти','Search')}</button></form>
+      <p class="muted small">${txt('Ящик и отдел отбирают клиентов. Показатели и история охватывают все ящики. Период влияет на сравнение активности. Отметки по темам и доступным текстам требуют проверки.','Mailbox and department select customers. Metrics and history cover all mailboxes. The period controls activity comparison. Review flags against original messages.')}</p>
+      <div id="ixContacts"></div></div>`;
+    const controls=$('#ixClients',body), pane=$('#ixContacts',body), cursors=[null];
+    let generation=0;
+    const search=async()=>{
+      const rev=++generation;
+      const query={...scope(),...Object.fromEntries(new FormData(controls)),after:cursors[cursors.length-1],with_text:controls.elements.with_text.checked};
+      pane.innerHTML='<div class="empty"><div class="spinner"></div></div>';
+      let d;
+      try{ d=await api('/insights/clients',{method:'POST',body:query}); }
+      catch(e){ if(rev===generation)pane.innerHTML=noData(); throw e; }
+      if(rev!==generation||!pane.isConnected)return;
+      const cols=[txt('Адрес','Customer'),txt('Последнее письмо','Last activity'),txt('Текущий период','Selected period'),
+        txt('Предыдущий период','Previous period'),txt('Изменение','Change'),txt('Обращения','Requests'),txt('Сигналы','Indicators')];
+      const rows=d.items.map(x=>[`<button class="btn sm" data-client="${x.anchor}">${uesc(x.peer)}</button>`,date(x.last),
+        x.current,x.previous,((x.current>x.previous)?'+':'')+(x.current-x.previous),x.cards,clientSignals(x)]);
+      pane.innerHTML=incomplete(d)+(query.with_text&&!d.with_text?`<p class="rp-red small">${txt('Тела писем недоступны. Учтены темы.','Body text unavailable. Only subjects used.')}</p>`:'')+
+        (rows.length?dataTable(cols,rows):noData())+
+        `<div class="btn-row" style="margin-top:12px">
+          ${cursors.length>1?`<button class="btn sm" id="ixBack">← ${txt('Назад','Back')}</button>`:''}
+          ${d.next?`<button class="btn sm" id="ixMore">${txt('Следующие адреса','More addresses')} →</button>`:''}
+        </div>`;
+      if(d.next)$('#ixMore',pane).onclick=run(()=>{cursors.push(d.next);return search();});
+      if(cursors.length>1)$('#ixBack',pane).onclick=run(()=>{cursors.pop();return search();});
+      $$('[data-client]',pane).forEach(btn=>btn.onclick=run(()=>openProfile(btn.dataset.client,query)));
+    };
+    controls.onsubmit=run(e=>{e.preventDefault();cursors.splice(1);return search();});
+    controls.oninput=()=>{generation++;pane.innerHTML='';cursors.splice(1);};
+    await search();
+  }
+
+  async function openProfile(anchor,options={}){
+    const params={days:options.days||30,with_text:options.with_text||false,idle_days:options.idle_days||30};
+    const box=modal(txt('Карточка клиента','Customer profile'),`<div id="ixProfile"></div>
+      <label>${txt('История за всё время','Full history')} <select id="ixKind">${clientOptions(['unanswered','complaint','offer','promise','review'])}</select></label>
+      <div id="ixMailHistory"></div>`,{wide:true});
+    const pane=$('#ixProfile',box.body), thread=$('#ixMailHistory',box.body), kind=$('#ixKind',box.body);
+    let generation=0;
+    const loadPage=async(offset=0)=>{
+      const rev=++generation;
+      thread.innerHTML='<div class="empty"><div class="spinner"></div></div>';
+      const d=await api('/insights/clients/'+anchor+'?'+new URLSearchParams({...params,kind:kind.value,offset}));
+      if(!pane.isConnected||rev!==generation)return;
+      const months=d.activity.map(x=>[esc(x.month),x.incoming,x.outgoing]);
+      pane.innerHTML=`<h3 style="overflow-wrap:anywhere">${uesc(d.peer)}</h3>${incomplete(d)}
+        <p>${uesc(d.accounts.join(' · '))} · ${date(d.last)}</p>
+        <p>${clientSignals(d)}</p><p class="muted small">${txt('С текстом','With body')} ${d.with_body} / ${d.incoming+d.outgoing}</p>
+        <details style="margin-bottom:16px"><summary>${txt('Активность по месяцам','Monthly activity')}</summary>
+          ${dataTable([txt('Месяц','Month'),txt('Входящие','Received'),txt('Исходящие','Sent')],months)}</details>`;
+      thread.innerHTML=(d.messages.map((m,i)=>`<article style="border-top:1px solid var(--border);padding:12px 0;overflow-wrap:anywhere">
+        <div class="btn-row"><button class="btn sm" data-original="${i}">${m.dir===1?'↙':'↗'} ${date(m.ts)}</button>
+        ${m.card_id?`<button data-thread="${m.card_id}" class="btn sm">#${m.card_id}</button>`:''}
+        <span class="muted small">${uesc(m.mailbox)}</span> <strong>${uesc(trunc(m.subject,140))}</strong></div>
+        <div class="small">${['complaint','offer','unanswered'].filter(k=>m[k]).map(k=>esc(clientLabels[k])).join(' · ')}</div>
+        ${m.promises.map(p=>`<p class="${p.check?'rp-red':''}">${p.check?'⚑ ':''}${clientLabels.promise} · ${uesc(p.text)}
+          ${p.due?' · '+txt('до ','before ')+date(p.due):''}</p>`).join('')}</article>`).join('')||noData())+
+        `<div class="btn-row">${offset?`<button id="ixEarlier" class="btn sm">← ${txt('Назад','Back')}</button>`:''}
+        ${d.matched?`<span>${offset+1}–${offset+d.messages.length} / ${d.matched}</span>`:''}
+        ${offset+50<d.matched?`<button id="ixLater" class="btn sm">${txt('Далее','Next')} →</button>`:''}</div>`;
+      $$('[data-original]',thread).forEach(b=>b.onclick=()=>{const m=d.messages[b.dataset.original];box.close();openMailMessage(m.account_id,m.id,m.folder);});
+      $$('[data-thread]',thread).forEach(b=>b.onclick=run(()=>{box.close();return openCard(b.dataset.thread);}));
+      if(offset)$('#ixEarlier',thread).onclick=run(()=>loadPage(offset-50));
+      if(offset+50<d.matched)$('#ixLater',thread).onclick=run(()=>loadPage(offset+50));
+      box.body.scrollTop=0;
+    };
+    kind.onchange=run(()=>loadPage());
+    try{await loadPage();}catch(e){box.close();throw e;}
+  }
+
+  async function workloadForm(){
+    body.innerHTML=`<div class="card"><form id="ixCapacity" class="an-toolbar rp-frow">
+      <label>${txt('Порог очереди','Waiting at least')}<input type="number" name="min_open" style="background:var(--bg-elev);color:var(--text);border:1px solid var(--border);border-radius:var(--radius-sm);width:6rem" min="1" max="1000000" value="5" required></label>
+      <label>${txt('Просрочено от, %','Overdue at least, %')}<input type="number" name="overdue_pct" style="background:var(--bg-elev);color:var(--text);border:1px solid var(--border);border-radius:var(--radius-sm);width:6rem" min="0" max="100" value="25" required></label>
+      <button class="btn primary">${txt('Пересчитать','Recalculate')}</button></form>
+      <p class="muted small">${txt('Письма считаются по фактическому ящику сотрудника за период. Очередь включает все обращения, где клиент ждёт ответа сейчас. Флаг перегрузки появляется при достижении обоих порогов.','Messages count by actual staff mailbox in this period. The queue includes all customers still waiting. The flag requires both thresholds.')}</p>
+      <div id="ixStaff"></div></div>`;
+    const controls=$('#ixCapacity',body), pane=$('#ixStaff',body);
+    let generation=0;
+    const calculate=async()=>{
+      const rev=++generation;
+      const params=new URLSearchParams({...scope(),...Object.fromEntries(new FormData(controls))});
+      const d=await api('/insights/workload?'+params);
+      if(!pane.isConnected||rev!==generation)return;
+      function table(items,team){
+        if(!items.length)return noData();
+        const cols=[team?txt('Отдел','Department'):txt('Сотрудник или ящик','Employee or mailbox'),
+          txt('Входящие','Received'),txt('Исходящие','Sent'),txt('Вне графика','Off hours'),txt('Сб и вс','Sat & Sun'),
+          txt('Первые ответы','First replies'),txt('В срок','Within SLA'),txt('Среднее','Mean'),txt('Максимум','Max'),
+          txt('Ждут','Waiting'),txt('Просрочено','Overdue'),txt('Без владельца от 3 дней','Unassigned for 3+ days')];
+        return dataTable(cols,items.map(x=>[(x.overloaded?`<span class="rp-red" title="${txt('Перегрузка','Overload')}">⚑ </span>`:'')+
+          uesc(team?x.department:x.name)+(team?'':`<div class="muted small">${uesc(x.department)}</div>`),
+          x.incoming,x.outgoing,x.afterhours,x.weekend,x.first_replies,x.on_time,fmtDur(x.mean_response_s),
+          fmtDur(x.max_response_s),x.waiting,x.overdue+(x.overdue_pct!=null?' · '+x.overdue_pct+'%':''),x.forgotten]));
+      }
+      pane.innerHTML=`${incomplete(d)}<h3>${txt('Отделы','Departments')} · ${txt('Перегрузка','Overload')} ${d.departments.filter(x=>x.overloaded).length} / ${d.departments.length}</h3>
+        ${table(d.departments,true)}<h3 style="margin-top:18px">${txt('Сотрудники','Employees')}</h3>${table(d.staff,false)}
+        <h3 style="margin-top:18px">${txt('Передачи между ответственными','Transfers between owners')} · ${d.transfer_count}</h3>
+        ${d.transfers.length?dataTable([txt('От кого','From'),txt('Кому','To'),txt('Передачи','Transfers')],d.transfers.map(x=>[uesc(x.source),uesc(x.target),x.count])):noData()}`;
+    };
+    controls.onsubmit=run(e=>{e.preventDefault();return calculate();});
+    await calculate();
+  }
 
   function analysisForm(){
     body.innerHTML=`<div class="card"><form class="an-toolbar" id="ixText">
@@ -183,6 +325,13 @@ async function renderInsights(c){
         <label>${txt('Группировка','Group by')} <select name="group_by">${named(meta.groups,'department')}</select></label>
         <label>${txt('С','From')} <input type="date" name="date_from"></label>
         <label>${txt('По','To')} <input type="date" name="date_to"></label>
+        <label>${txt('Состояние','Status as of')} <select name="cutoff">
+          ${options([['now',txt('Сейчас','Now')],['each',txt('На конец каждого периода','At each period end')],
+            ['date',txt('На дату','At a date')]])}</select></label>
+        <label id="ixAsOf" hidden>${txt('На конец дня','End of day')} · ${esc(meta.timezone)} <input type="date" name="as_of" disabled></label>
+      </div><div class="an-toolbar">
+        <label><input name="mask" type="checkbox"> ${txt('Скрыть имена, адреса и отделы','Mask names, addresses and departments')}</label>
+        <label>${txt('Водяной знак','Watermark')} <input type="text" name="watermark" maxlength="80" autocomplete="off"></label>
         <button class="btn primary">${txt('Построить','Run report')}</button>
       </div><details><summary>${txt('Показатели отчёта','Report metrics')}</summary>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;padding:16px 0">
@@ -198,8 +347,8 @@ async function renderInsights(c){
       const fields=scope(), days=Number(fields.days), group_by=fd.get('group_by');
       delete fields.days;
       if(fields.account_id)fields.account_id=Number(fields.account_id);
-      const filters={...fields,group_by,metrics};
-      const params=new URLSearchParams({...filters,days,metrics:metrics.join(','),date_from:fd.get('date_from'),date_to:fd.get('date_to')});
+      const filters={...fields,group_by,metrics,mask:fd.has('mask'),watermark:fd.get('watermark'),period_end:fd.get('cutoff')==='each'};
+      const params=new URLSearchParams({...filters,days,metrics:metrics.join(','),date_from:fd.get('date_from'),date_to:fd.get('date_to'),as_of:fd.get('as_of')||''});
       const url='/insights/report?'+params, d=await api(url);
       if(rev!==generation || !panel.isConnected)return;
       const val=(row,key)=>row?.[key]==null?'—':Number(row[key]).toLocaleString(UI_LOCALE,{maximumFractionDigits:1});
@@ -212,29 +361,53 @@ async function renderInsights(c){
         const lines=data.map((row,i)=>{
           const prev=i===items.length?d.previous:previous.get(row.group);
           const cells=metrics.map(k=>`<td>${val(row,k)}${compare?`<div class="muted small">${val(prev,k)}</div>`:''}</td>`).join('');
-          return `<tr><th>${uesc(row.group)}</th>${cells}</tr>`;
+          return `<tr><th style="text-transform:none;letter-spacing:normal;min-width:125px;max-width:280px;overflow-wrap:anywhere">${uesc(row.group)}</th>${cells}</tr>`;
         }).join('');
-        return `<div class="table-wrap"><table class="tbl"><thead><tr>${header}</tr></thead><tbody>${lines}</tbody></table></div>`;
+        return `<div class="table-wrap an-card"><table class="tbl"><thead><tr>${header}</tr></thead><tbody>${lines}</tbody></table></div>`;
       };
       const previous=new Map(d.previous_rows.map(x=>[x.group,x]));
+      const changes=['sla_pct','fcr_pct','reopen_pct','overdue_pct','first_response_s','resolution_s'].filter(k=>metrics.includes(k));
+      const indicator=k=>{
+        const a=d.summary[k], b=d.previous[k], pct=k.endsWith('_pct');
+        const delta=a==null||b==null?null:Math.round((a-b)*10)/10;
+        const change=delta==null?'—':(delta>0?'+':delta<0?'−':'')+
+          (pct?fmtNum(Math.abs(delta))+txt(' п. п.',' pp'):fmtDur(Math.abs(delta)));
+        const value=a==null?'—':(pct?fmtNum(a)+'%':fmtDur(a));
+        return `<div class="kpi"><span class="k-label">${esc(label(k,meta.metrics[k]))}</span>
+          <span class="k-value">${esc(value)}</span><span class="k-sub">Δ ${esc(change)}</span></div>`;
+      };
       panel.innerHTML=`<div class="an-toolbar">
         ${['xlsx','pdf','csv'].map(fmt=>`<a class="btn sm" href="/api${esc(url)}&amp;format=${fmt}" download>↓ ${fmt.toUpperCase()}</a>`).join('')}
-        <button class="btn sm" id="ixSchedule">${txt('Настроить рассылку','Schedule report')}</button>
+        ${fd.get('as_of')?`<span class="small">${txt('Рассылка доступна для подвижного периода.','Scheduling requires a rolling period.')}</span>`:
+          `<button class="btn sm" id="ixSchedule">${txt('Настроить рассылку','Schedule report')}</button>`}
         <span class="small muted">${date(d.since)} — ${date(d.until)} · ${d.complete?'':txt('Данные неполные','Incomplete data')}</span></div>
-        <select id="ixMetric">${options(metrics.map(k=>[k,label(k,meta.metrics[k])]))}</select>
-        <div id="ixBars" style="margin:12px 0"></div>
+        <p class="small muted">${txt('Срез на','As of')} ${date(d.as_of)}${d.period_end?' / '+date(d.previous_as_of):''}
+          ${d.mask?' · '+txt('Группы обезличены','Groups masked'):''} ${uesc(d.watermark,'')}</p>
+        <div class="an-kpis">${changes.map(indicator).join('')}</div>
+        <select id="ixMetric" style="max-width:100%">${options(metrics.map(k=>[k,label(k,meta.metrics[k])]))}</select>
+        <div id="ixBars" class="an-chart" style="margin:12px 0"></div>
         ${calendar?`<h3>${txt('Выбранный период','Selected period')}</h3>${periodTable(d.rows,d.summary)}
           <h3>${txt('Предыдущий период','Previous period')}</h3>${periodTable(d.previous_rows,d.previous)}`:
           `<p class="muted small">${txt('По дате открытия обращения. Второе число в строке относится к предыдущему периоду той же длины.','Grouped by opening date. Second values refer to the preceding period of equal duration.')}</p>
           ${periodTable(rows,d.summary,true)}`}
-        <p class="small muted">SLA · ${d.summary.on_time} / ${d.summary.sla_total} · ${txt('Расчёт','Calculated')} ${date(d.as_of)}</p>`;
+        <p class="small muted">SLA · ${d.summary.on_time} / ${d.summary.sla_total} · ${txt('Расчёт','Calculated')} ${date(d.generated_at)}</p>`;
       const pick=$('#ixMetric',panel);
       const draw=()=>{
-        chartHBars($('#ixBars',panel), d.rows.slice(0,20).map(row=>({label:row.group,value:row[pick.value]||0})),
-          {raw:true,height:Math.max(100,Math.min(20,d.rows.length)*26),labelChars:28});
+        const plot=$('#ixBars',panel);
+        if(!plot?.isConnected)return;
+        const k=pick.value;
+        if(calendar){
+          const unit=k.endsWith('_pct')?'%':'';
+          chartMulti(plot,d.rows.map(row=>row.group),[{name:label(k,meta.metrics[k]),color:CHART_COLORS[0],
+            values:d.rows.map(row=>row[k])}],{raw:true,height:210,max:unit?100:undefined,yfmt:v=>fmtNum(Math.round(v*10)/10)+unit});
+        }else{
+          const present=d.rows.filter(row=>row[k]!=null).slice(0,20);
+          chartHBars(plot,present.map(row=>({label:row.group,value:row[k]})),
+            {raw:true,height:Math.max(80,present.length*27+14),labelChars:28});
+        }
       };
-      pick.onchange=draw; draw();
-      $('#ixSchedule',panel).onclick=()=>scheduleForm(filters,days);
+      pick.onchange=draw; draw(); registerCharts([draw]);
+      if(!fd.get('as_of'))$('#ixSchedule',panel).onclick=()=>scheduleForm(filters,days);
     };
     async function listSchedules(){
       const d=await api('/reports/schedules');
@@ -256,7 +429,8 @@ async function renderInsights(c){
         <label>${txt('Время','Time')} · ${esc(meta.timezone)}<input name="clock" type="time" value="08:00" required></label>
         <label>${txt('Предыдущие полные дни','Previous full days')}<input type="number" required name="days" min="1" max="365" value="${Math.min(days,365)}"></label>
         <label>${txt('Формат','Format')}<select name="format">${options([['both','PDF + Excel'],['pdf','PDF'],['xlsx','Excel']])}</select></label>
-        <p class="muted small">${txt('Используются фильтры последнего отчёта. Проверьте получателей перед включением.','Uses the latest report filters. Review recipients before enabling.')}</p>
+        <p class="muted small">${txt('Используются фильтры последнего отчёта. Проверьте получателей перед включением.','Uses the latest report filters. Review recipients before enabling.')}
+        ${filters.mask?txt('Группы обезличены.','Groups masked.'):txt('Группы показаны открыто.','Group names visible.')} ${uesc(filters.watermark,'')}</p>
         <button class="btn primary">${txt('Включить рассылку','Enable scheduled delivery')}</button></form>`);
       $('#ixSend',box.body).onsubmit=run(async e=>{
         e.preventDefault();const data=Object.fromEntries(new FormData(e.currentTarget));
@@ -268,6 +442,12 @@ async function renderInsights(c){
         }finally{submit.disabled=false;}
       });
     }
+    builder.oninput=()=>{
+      generation++;panel.innerHTML='';
+      const choose=builder.elements.cutoff.value==='date';
+      $('#ixAsOf',builder).hidden=builder.elements.as_of.disabled=!choose;
+      builder.elements.as_of.required=choose;
+    };
     builder.onsubmit=run(async e=>{e.preventDefault();await build();});
     await Promise.all([build(),listSchedules()]);
   }

@@ -102,20 +102,58 @@ def generate_key_file(path: str) -> bytes:
     return key
 
 
-def load_key_file(path: str) -> bytes:
-    """Прочитать ключ: 64 шестнадцатеричных символа (BOM, пробелы и переводы строк допустимы)."""
-    with open(path, "rb") as fh:
-        data = fh.read(4096)
-    text = data.decode("utf-8-sig", "replace")
-    text = "".join(text.split())          # пробелы, \r\n от Windows-редакторов
+_RING = b"MAILARCHIVER-KEYS-1\n"
+MAX_KEY_FILE = 32768
+
+
+def decode_keys(data: bytes) -> tuple[bytes, ...]:
+    """Первый ключ активен. Остальные доступны только для чтения."""
     try:
-        key = binascii.unhexlify(text)
-    except (binascii.Error, ValueError):
-        key = b""
-    if len(key) != KEY_SIZE:
-        raise StorageError(f"Файл ключа шифрования повреждён: {path}",
-                           hint="Ожидается 64 шестнадцатеричных символа (32 байта). Верните файл из резервной копии.")
-    return key
+        if len(data) <= MAX_KEY_FILE and data.startswith(_RING):
+            current, sealed = data[len(_RING):].split(b"\n", 1)
+            key = binascii.unhexlify(current)
+            previous = StorageCipher(key).decrypt(sealed)
+            if not previous or len(previous) % KEY_SIZE:
+                raise ValueError
+            keys = (key, *(previous[n:n+KEY_SIZE] for n in range(0, len(previous), KEY_SIZE)))
+            if len({key_id_of(k) for k in keys}) == len(keys):
+                return keys
+        elif len(data) <= 4096:
+            key = binascii.unhexlify("".join(data.decode("utf-8-sig").split()))
+            if len(key) == KEY_SIZE:
+                return (key,)
+    except (ValueError, InvalidTag, binascii.Error, StorageError, OSError, EOFError):
+        pass
+    raise StorageError("Файл ключа шифрования повреждён.",
+                       hint="Проверьте файл из резервной копии и права службы.")
+
+
+def next_generation(previous: bytes) -> bytes:
+    active = secrets.token_bytes(KEY_SIZE)
+    sealed = StorageCipher(active).encrypt(b"".join(decode_keys(previous)))
+    data = _RING + active.hex().encode("ascii") + b"\n" + sealed
+    decode_keys(data)
+    return data
+
+
+def load_keys(path: str) -> tuple[bytes, ...]:
+    with open(path, "rb") as fh:
+        return decode_keys(fh.read(MAX_KEY_FILE + 1))
+
+
+def load_key_file(path: str) -> bytes:
+    return load_keys(path)[0]
+
+
+def load_cipher(path: str) -> StorageCipher:
+    active, *prior = load_keys(path)
+    cipher = StorageCipher(active)
+    cipher.previous = tuple(StorageCipher(k) for k in prior)
+    return cipher
+
+
+def keychain(cipher):
+    return (cipher, *getattr(cipher, "previous", ())) if cipher is not None else ()
 
 
 def key_file_warnings(path: str) -> list:
@@ -146,6 +184,7 @@ class StorageCipher:
         self._master = bytes(key)
         self._aead_v1 = AESGCM(key)
         self.key_id = key_id_of(key)
+        self.previous: tuple[StorageCipher, ...] = ()
 
     @property
     def key_id_hex(self) -> str:
@@ -257,6 +296,7 @@ class _DecryptingRaw(io.RawIOBase):
         self._fh = fh
         try:
             hdr = read_header(fh)
+            cipher = next((c for c in cipher.previous if hdr["key_id"] == c.key_id), cipher)
             if hdr["key_id"] != cipher.key_id:
                 raise StorageError(
                     "Ключ шифрования не подходит к этому письму.",

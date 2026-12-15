@@ -1,4 +1,4 @@
-"""Приёмка новых разделов в Chromium. Запуск из дерева с тестами. Данные и профиль временные."""
+"""Приёмка в Chromium, Firefox или WebKit. Запуск из дерева с тестами. Данные и профиль временные."""
 from __future__ import annotations
 
 import argparse
@@ -18,18 +18,20 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 
-def run(area, chrome, screenshots):
-    for key in ("MA_TEST_PG", "MAILARCHIVER_DATABASE_URL"):
+def run(area, chrome, screenshots, engine="chromium"):
+    for key in ("MA_TEST_PG", "MAILARCHIVER_DATABASE_URL", "MAILARCHIVER_INSIGHTS_MODEL"):
         os.environ.pop(key, None)
     root = area / "versions"
     root.mkdir()
     cfg = area / "config.yaml"
     cfg.write_text(yaml.safe_dump({"scheduler": {"enabled": False}, "history": {"roots": [str(root)]},
+                                   "search": {"enabled": True, "semantic": True},
                                    "logging": {"to_stdout": False}, "server": {"ui_language": "ru"}}))
     os.environ.update(MAILARCHIVER_CONFIG=str(cfg), MAILARCHIVER_DATA=str(area / "data"),
                       MAILARCHIVER_WORKER_PROCESS="0")
-    from mailarchiver import insights, replies
+    from mailarchiver import insights, replies, search, semantic
     from mailarchiver.replica import history
+    from mailarchiver.security import hash_password
     from mailarchiver.web.app import app
     from test_quarantine import _acc, _put, _raw
 
@@ -50,10 +52,12 @@ def run(area, chrome, screenshots):
             _put(svc, aid, "INBOX", 1, _raw("Тарифы <тест>", mid="qa@example.test"))
             replies.index_pending(svc)
             insights.refresh(svc)
+            search.index_pending(svc)
+            semantic.index(svc)
             history.capture(svc, root, aid)
             url = f"http://127.0.0.1:{sock.getsockname()[1]}"
             with sync_playwright() as pw:
-                browser = pw.chromium.launch(headless=True, executable_path=chrome)
+                browser = getattr(pw, engine).launch(headless=True, executable_path=chrome)
                 page = browser.new_page(locale="ru-RU", viewport={"width": 1370, "height": 930})
                 errors = []
                 page.on("pageerror", lambda e: errors.append(str(e)))
@@ -117,6 +121,30 @@ def run(area, chrome, screenshots):
                     page.fill("#ixOwner", "Дежурный")
                     page.click("#ixSave")
                     page.wait_for_selector("#ixSave", state="detached")
+                    page.click("[data-tab=clients]")
+                    page.wait_for_selector("[data-client]")
+                    customer = page.locator("[data-client]").first.inner_text()
+                    assert "@" in customer
+                    shot("clients")
+                    page.click("[data-client]")
+                    page.wait_for_selector("[data-original]")
+                    shot("profile")
+                    page.select_option("#ixKind", "unanswered")
+                    page.wait_for_selector("[data-original]")
+                    page.click("[data-thread]")
+                    page.click("#ixClient")
+                    page.wait_for_selector("[data-original]")
+                    page.click(".modal .x")
+                    page.click("[data-tab=workload]")
+                    page.wait_for_selector("#ixStaff table")
+                    shot("workload")
+                    page.fill("#ixCapacity [name=min_open]", "1")
+                    page.click("#ixCapacity button")
+                    page.set_viewport_size({"width": 390, "height": 900})
+                    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+                    assert page.locator("#ixStaff table").first.evaluate("el=>el.scrollWidth>el.parentNode.clientWidth")
+                    shot("workload-small")
+                    page.set_viewport_size({"width": 1370, "height": 930})
                     page.click("[data-tab=analysis]")
                     page.fill("#ixText [name=query]", "тарифы")
                     page.click("#ixText button")
@@ -125,6 +153,20 @@ def run(area, chrome, screenshots):
                     page.click("[data-tab=report]")
                     page.wait_for_selector("#ixSchedule")
                     shot("report")
+                    page.select_option("#ixBuilder [name=group_by]", "peer")
+                    page.check("#ixBuilder [name=mask]")
+                    page.fill("#ixBuilder [name=watermark]", "Ограниченная выдача")
+                    page.select_option("#ixBuilder [name=cutoff]", "date")
+                    page.fill("#ixBuilder [name=as_of]", "2025-03-01")
+                    page.click("#ixBuilder button")
+                    page.wait_for_selector("#ixReport table")
+                    assert not page.locator("#ixSchedule").count()
+                    page.select_option("#ixBuilder [name=cutoff]", "each")
+                    page.click("#ixBuilder button")
+                    page.wait_for_selector("#ixSchedule")
+                    report = page.inner_text("#ixReport")
+                    assert "Ограниченная выдача" in report and "Группа " in report and customer.lower() not in report.lower()
+                    shot("report-dated")
                     with page.expect_download() as downloaded:
                         page.locator("#ixReport a[download]").filter(has_text="PDF").click()
                     assert downloaded.value.path().read_bytes().startswith(b"%PDF-")
@@ -140,8 +182,62 @@ def run(area, chrome, screenshots):
                     page.click(".modal [data-ok]")
                     page.wait_for_selector("#ixSchedules [data-remove]", state="detached")
                     assert not svc.db.scalar("SELECT COUNT(*) FROM report_schedules")
+                    page.click('[data-view="semantic"]')
+                    page.wait_for_url("**/#/semantic")
+                    page.select_option("#sem-account", str(aid))
+                    page.fill("#sem-query", "тарифы")
+                    page.click("#sem-start")
+                    page.wait_for_selector("#sem-list a")
+                    assert "Тарифы <тест>" in page.inner_text("#sem-list")
+                    assert page.locator("#sem-list a").first.get_attribute("href").startswith(f"#/mail?open={aid}.")
+                    shot("semantic")
+                    page.locator("#sem-list a").first.click()
+                    page.locator(".rsubj").get_by_text("Тарифы <тест>").wait_for()
+                    page.click('[data-view="semantic"]')
+                    page.fill("#sem-query", "несуществующееслово")
+                    page.click("#sem-start")
+                    page.locator("#sem-list").get_by_text("Ничего не найдено").wait_for()
+                    password = os.urandom(24).hex()
+                    limited_id = svc.db.create_user("qa-observer", hash_password(password), role="limited")
+                    page.click('[data-view="control"]')
+                    page.wait_for_url("**/#/control")
+                    # Обновление заменяет всю форму, включая ещё не сохранённые значения.
+                    before_refresh = page.wait_for_selector("#ctl-form")
+                    page.click("#ctl-refresh")
+                    page.wait_for_function("el => !el.isConnected", arg=before_refresh)
+                    page.select_option("#ctl-person", str(limited_id))
+                    page.select_option("#ctl-kind", "analyst")
+                    page.select_option("#ctl-scope", str(aid))
+                    page.fill("#ctl-hours", "2")
+                    assert page.input_value("#ctl-kind") == "analyst"
+                    page.click("#ctl-form button")
+                    page.wait_for_selector("[data-gid]")
+                    assert svc.db.scalar("SELECT COUNT(*) FROM access_grants WHERE user_id=? AND kind='analyst' "
+                                         "AND scope=?", (limited_id, str(aid))) == 1
+                    shot("control")
+                    observer = browser.new_page(locale="ru-RU", viewport={"width": 390, "height": 844})
+                    observer.set_default_timeout(15000)
+                    observer.on("pageerror", lambda e: errors.append(str(e)))
+                    observer.goto(url + "/#/mail")
+                    observer.fill("#lu", "qa-observer")
+                    observer.fill("#lp", password)
+                    observer.click("#lb")
+                    observer.wait_for_selector("[data-gid]")
+                    assert observer.locator('[data-view="mail"]').count() == 0
+                    observer.click("[data-gid]")
+                    observer.locator("#ctl-detail").get_by_text("QA", exact=True).wait_for()
+                    assert "Тарифы" not in observer.inner_text("body")
+                    page.click("[data-gid]")
+                    page.wait_for_selector("[data-gid]", state="detached")
+                    observer.click("#ctl-refresh")
+                    observer.wait_for_selector("[data-gid]", state="detached")
+                    assert observer.locator("#ctl-detail table").count() == 0
+                    assert not svc.db.scalar("SELECT COUNT(*) FROM access_grants")
+                    observer.close()
                     assert not errors, errors
-                    print("OK: setup, versions, dates, cancel, restore, compare, mobile, board, analysis, PDF, schedules")
+                    print(f"OK {engine}: setup, versions, dates, cancel, restore, compare, mobile, board, "
+                          "customer profile, workload, analysis, masking, historical report, PDF, schedules, "
+                          "semantic search, grant and revoke")
                 except Exception:
                     shot("failure")
                     print("Browser errors", errors, "Page:", page.locator("body").inner_text()[-650:])
@@ -155,10 +251,14 @@ def run(area, chrome, screenshots):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", choices=("chromium", "firefox", "webkit"), default="chromium",
+                        help="Браузер Playwright (по умолчанию Chromium)")
     parser.add_argument("--chrome", help="Готовый исполняемый файл Chromium")
     parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
+    if args.chrome and args.engine != "chromium":
+        parser.error("--chrome можно использовать только с --engine chromium")
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="mail-browser-") as tmp:
-        run(Path(tmp), args.chrome, args.screenshots)
+        run(Path(tmp), args.chrome, args.screenshots, args.engine)

@@ -52,6 +52,8 @@ DEFAULTS: Dict[str, Any] = {
         "ui_language": "ru",
     },
     "security": {
+        "dual_control": False,         # два администратора для выгрузки и опасных групповых действий
+        "downloads_per_minute": 0,     # за 60 секунд для одного владельца, 0 без ограничения
         "auth_enabled": True,          # требовать вход в веб-интерфейс
         "session_ttl_hours": 12,       # срок жизни сессии
         "session_idle_minutes": 60,    # авто-выход при бездействии
@@ -157,6 +159,7 @@ DEFAULTS: Dict[str, Any] = {
         "webhook_secret": "",          # подпись HMAC-SHA256 в заголовке X-MailArchiver-Signature
     },
     "search": {
+        "semantic": False,             # отдельный локальный индекс с цитатами из разрешённых полей
         "enabled": True,               # индексировать письма для поиска (раздел «Почта» → поиск)
         "index_bodies": True,          # искать и по тексту писем (иначе — тема, адреса, вложения)
         "index_bodies_encrypted": False,  # индексировать текст, даже если копия шифруется (текст ляжет в базу открыто)
@@ -368,6 +371,7 @@ DEFAULTS: Dict[str, Any] = {
     },
     # Только из файла. Через HTTP нельзя задать произвольный путь к хранилищу.
     "history": {
+        "s3_lock_days": 0, "s3_lock_mode": "GOVERNANCE",
         "roots": [], "cron": "", "compression": "gzip", "heal_live": False, "verify_after": True,
         "rpo_hours": 24, "rto_minutes": 60, "native": [], "trial_after": False, "cold_cron": "",
     },
@@ -450,6 +454,7 @@ VALUE_RANGES: Dict[str, tuple] = {
     "server.port": (1, 65535),
     "server.workers": (1, 64),
     # security
+    "security.downloads_per_minute": (0, 100000),
     "security.session_ttl_hours": (1, 8760),
     "security.session_idle_minutes": (1, 10080),
     "security.min_password_length": (4, 128),
@@ -518,6 +523,7 @@ VALUE_RANGES: Dict[str, tuple] = {
     "replica.db_snapshot_keep": (0, 365),
     "settings_backup.keep": (1, 365),
     "history.rpo_hours": (1, 8760),
+    "history.s3_lock_days": (0, 3650),
     "history.rto_minutes": (1, 525600),
     "replica.max_delete_percent": (0, 100),
     "replica.parallel": (1, 32),
@@ -604,6 +610,7 @@ def check_value_range(full_key: str, value):
 #: съезжали на 3 часа, а неизвестный движок экспорта ронял каждый экспорт.
 VALUE_CHOICES: Dict[str, tuple] = {
     "history.compression": ("gzip", "zstd"),
+    "history.s3_lock_mode": ("GOVERNANCE", "COMPLIANCE"),
     "logging.level": ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
     "export.default_engine": ("auto", "aspose", "native", "mbox", "eml"),
     "export.pst_format": ("unicode", "ansi"),
@@ -631,6 +638,7 @@ VALUE_CHOICES: Dict[str, tuple] = {
 #: интерфейс недоступным после перезапуска, а исправить это из него же нельзя.
 FILE_ONLY_SETTINGS = frozenset({
     *("history." + key for key in DEFAULTS["history"]),
+    "search.semantic", "security.dual_control", "security.downloads_per_minute",
     "replies.holidays", "replies.extra_workdays",
     "server.host", "server.port", "server.workers", "logging.to_stdout",
     "paths.data_dir", "database.busy_timeout_ms", "database.wal", "database.url", "database.pool_size",

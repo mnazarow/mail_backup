@@ -399,6 +399,41 @@ class S3Client:
                 pass
             raise
 
+    def protect_version(self, key: str, mode: str, until: datetime, *, apply: bool) -> bool:
+        """Подтвердить Object Lock для конкретной версии. Не сокращать срок и не ослаблять режим."""
+        def probe():
+            _, headers, _ = self._call("HEAD", key, what="проверка S3 Object Lock")
+            version = headers.get("x-amz-version-id", "")
+            if not version or version == "null":
+                raise ReplicaError("S3 не подтвердил идентификатор версии объекта.")
+            current = headers.get("x-amz-object-lock-mode")
+            stamp = headers.get("x-amz-object-lock-retain-until-date")
+            try:
+                expires = datetime.fromisoformat(stamp.replace("Z", "+00:00")) if stamp else None
+                if bool(current) != bool(stamp) or (expires and not expires.tzinfo):
+                    raise ValueError
+                if current and current not in ("GOVERNANCE", "COMPLIANCE"):
+                    raise ValueError
+            except ValueError as exc:
+                raise ReplicaError("Не удалось проверить срок S3 Object Lock.") from exc
+            sufficient = bool(expires and expires >= until and current in (mode, "COMPLIANCE"))
+            return version, current, expires, sufficient
+
+        version, current, expires, sufficient = probe()
+        if sufficient or not apply:
+            return sufficient
+        final_mode = "COMPLIANCE" if current == "COMPLIANCE" else mode
+        date = max(expires, until) if expires else until
+        payload = ('<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                   f'<Mode>{final_mode}</Mode><RetainUntilDate>{date.isoformat()}</RetainUntilDate>'
+                   '</Retention>').encode()
+        self._call("PUT", key, query={"retention": "", "versionId": version}, body=payload,
+                   extra_signed={"content-md5": _md5_b64(payload)}, what="продление S3 Object Lock")
+        after, _, _, ok = probe()
+        if not ok or version != after:
+            raise ReplicaError("S3 не подтвердил защиту требуемой версии после записи.")
+        return True
+
     def head(self, key: str) -> Optional[int]:
         """Размер объекта или None, если его нет."""
         status, headers, _b = self._call("HEAD", key, what=f"проверка {key}", ok=(200, 404))

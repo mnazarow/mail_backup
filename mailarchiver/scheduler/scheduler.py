@@ -614,7 +614,8 @@ class SchedulerService:
             if not bool(svc.rt("search", "enabled")):
                 return None
             from ..search import fts_available, pending_count
-            if not fts_available(svc.db) or pending_count(svc.db) <= 0:
+            from ..semantic import needs_pass as semantic_pending
+            if not fts_available(svc.db) or (pending_count(svc.db) <= 0 and not semantic_pending(svc)):
                 return None
             if any(job["type"] == JobType.SEARCH_INDEX for job in svc.db.active_jobs()):
                 return None

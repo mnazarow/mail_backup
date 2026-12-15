@@ -22,7 +22,7 @@ from ..accountops import after_account_retention_change, after_hold_set, credent
 from ..imap.client import diagnose_folders, probe_account
 from ..models import Account, AuthType, JobStatus, JobType, Security
 from ..queue.manager import LOCAL_JOB_TYPES
-from .. import roles
+from .. import cases, control, roles
 from ..util import human_size, safe_filename
 from . import auth as auth_mod
 
@@ -306,7 +306,7 @@ def delete_account(request: Request, account_id: int, user: dict = Depends(auth_
     acc = svc.db.get_account(account_id)
     if acc is None:
         raise HTTPException(404, "Ящик не найден")
-    if acc.on_hold():
+    if acc.on_hold() or cases.hold_cases_text(svc, account_id):
         # Без ящика и индекса архив недоступен ни в просмотре, ни в поиске, ни для
         # выгрузки — удержание (увольнение, проверка) защищает и от этого.
         raise ValidationError(f"Архив ящика удерживается ({hold_label(acc.hold_until)}) — ящик не удаляется.",
@@ -317,6 +317,7 @@ def delete_account(request: Request, account_id: int, user: dict = Depends(auth_
         # каждом письме, а файлы оставались бы сиротами.
         raise ValidationError("По ящику выполняется задание — дождитесь его окончания или отмените.",
                               hint="Ящик может копироваться в проходе «все ящики по очереди».")
+    control.approval(svc, user, "delete", accounts=[account_id])
     svc.db.delete_account(account_id)
     svc.db.add_audit(user["username"], "account_delete", acc.name)
     return {"ok": True}
@@ -369,7 +370,7 @@ def purge_account(request: Request, account_id: int, body: PurgeBody, user: dict
     acc = svc.require_account(account_id)
     if (body.confirm_name or "").strip() != acc.name.strip():
         raise ValidationError("Для подтверждения введите название ящика точно.")
-    if acc.on_hold():
+    if acc.on_hold() or cases.hold_cases_text(svc, account_id):
         raise ValidationError(f"Архив ящика удерживается ({hold_label(acc.hold_until)}) — удалить его нельзя.",
                               hint="Если удержание больше не нужно, сначала снимите его (меню ящика → «Удержание архива»).")
     if any(j["account_id"] == account_id for j in svc.db.active_jobs()) or \
@@ -379,6 +380,7 @@ def purge_account(request: Request, account_id: int, body: PurgeBody, user: dict
     if not svc.queue.acquire_account(account_id, -account_id):
         raise ValidationError("По ящику выполняется задание — дождитесь его окончания или отмените.")
     try:
+        control.approval(svc, user, "purge", accounts=[account_id])
         files, size = svc.store.delete_account_files(account_id)
         try:
             import shutil
@@ -588,6 +590,7 @@ def delete_account_quarantine(request: Request, account_id: int, body: Quarantin
     if not safe and not body.force:
         raise ValidationError(f"Прежнюю копию не удаляем: {why}.",
                               hint="Если письма из неё точно не нужны, удалите с подтверждением потери писем.")
+    control.approval(svc, user, "quarantine_delete", accounts=[account_id], options=body.model_dump())
     # Удаление сотен тысяч файлов — минуты: фоновым заданием, как у группового действия.
     item = {"account_id": account_id, "name": acc.name, "what": "quarantine", "paths": [body.path],
             "only_safe": not body.force}
@@ -665,6 +668,7 @@ def start_backup(request: Request, account_id: int, body: Optional[BackupBody] =
             raise ValidationError(f"Архив ящика удерживается ({hold_label(acc.hold_until)}) — копию «с нуля» не делаем.",
                                   hint="Если удержание больше не нужно, снимите его (меню ящика → "
                                        "«Удержание архива»). Потерянные письма вернёт режим «Докачать потерянные».")
+        control.approval(svc, user, "rebuild_full", accounts=[account_id])
         svc.db.add_audit(user["username"], "backup_rebuild_full_request", acc.name)
     _mailbox_flood_guard(svc, user, JobType.BACKUP, account_id)
     _operator_job_guard(svc, user, JobType.BACKUP, account_id, need_enabled=True, rebuild=rebuild)
@@ -741,6 +745,7 @@ def start_export(request: Request, account_id: int, body: ExportBody, user: dict
     params.pop("outlook_target", None)        # параметр ни на что не влиял
     if params.get("date_from") or params.get("date_to"):
         svc.day_bounds_utc(params.get("date_from"), params.get("date_to"))   # проверка формата дат
+    control.approval(svc, user, "export", accounts=[account_id], options=params)
     jid = svc.queue.enqueue(JobType.EXPORT, account_id, params, created_by=user["username"])
     svc.db.add_audit(user["username"], "export_start", f"account={account_id} engine={params.get('engine')}")
     return {"ok": True, "job_id": jid}
@@ -1162,6 +1167,7 @@ def download_attachment(request: Request, account_id: int, pk: int, idx: int,
     # Вложение отдаётся ПОТОКОМ: у крупного письма (любого размера) память
     # расходуется порциями, а не десятикратным объёмом файла, как при разборе
     # модулем email целиком.
+    control.download(svc, user)
     att = attachment_from_source(lambda: svc.store.open_message(account_id, stored), size, idx)
     if att is None:
         raise HTTPException(404, "Вложение не найдено")
@@ -1216,6 +1222,7 @@ def download_message_raw(request: Request, account_id: int, pk: int, user: dict 
         raise HTTPException(404, "Письмо не найдено")
     stored = row["stored_path"]
     size = svc.store.message_size(account_id, stored)
+    control.download(svc, user)
     _audit_view(svc, user, account_id, pk, "скачан исходный файл .eml")
     # Файл открывается до ответа: без ключа или при пропавшем файле клиент
     # получает понятную ошибку, а не «200 OK» с оборванным телом.

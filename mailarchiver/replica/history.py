@@ -19,14 +19,15 @@ import tempfile
 import uuid
 import zlib
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, time, timezone
+from functools import wraps
 from pathlib import Path
 
 import zstandard
 
 from ..errors import JobCancelled, MailArchiverError, StorageError, ValidationError
-from ..storage.crypto import StorageCipher
+from ..storage.crypto import StorageCipher, keychain
 from ..util import utcnow_iso
 from . import snapshots
 
@@ -76,6 +77,41 @@ def _marker_key(root):
     return "history_root:" + hashlib.sha256(os.fsencode(os.path.normpath(root))).hexdigest()
 
 
+@contextmanager
+def store_lock(root, *, exclusive=False):
+    """Общий замок защищает весь проход, включая ещё не опубликованные блоки.
+
+    На каталоге, без создания файлов в режиме просмотра. Очистка и восстановление
+    с журналом требуют поддержки flock, при занятом замке нет ожидания в очереди.
+    """
+    if os.name != "posix":
+        if exclusive:
+            raise StorageError("Для этой операции нужна файловая система с flock.")
+        yield
+        return
+    import fcntl
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise StorageError("Не удалось открыть каталог хранилища для блокировки.") from exc
+    try:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise StorageError("Хранилище занято или не поддерживает блокировку. Повторите позже.") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def _shared(fn):
+    @wraps(fn)
+    def guarded(svc, root, *args, **kwargs):
+        with store_lock(root):
+            return fn(svc, root, *args, **kwargs)
+    return guarded
+
+
 def _folder(root, *parts, create=False):
     current = Path(root)
     for part in parts:
@@ -119,7 +155,7 @@ def _cipher(svc, kid=None):
     fallback = StorageCipher(svc.db.secret.derive("history-v1-data"))
     if kid is None:
         return snapshots.snapshot_cipher(svc) or fallback
-    for cipher in (svc.store.cipher, fallback):
+    for cipher in (*keychain(svc.store.cipher), fallback):
         if cipher is not None and cipher.key_id_hex == kid:
             return cipher
     raise StorageError("Ключ этой версии недоступен. Верните исходный ключ шифрования.")
@@ -184,17 +220,29 @@ def _receipt(svc, vault, aid, point):
                 or info["account_id"] != aid or info["point"] != point):
             raise ValueError
         return info
-    except (ValueError, TypeError, KeyError, OSError) as exc:
+    except (ValueError, TypeError, KeyError, OSError, RecursionError) as exc:
         raise StorageError(f"Отсутствует версия {point} или нарушена подпись описи.") from exc
 
 
+@_shared
 def list_points(svc, root, account_id):
-    vault = _vault(svc, root)
+    """Повреждённые квитанции видны отдельно, без доверия данным из них."""
+    return _list_points(svc, _vault(svc, root), account_id)
+
+
+def _list_points(svc, vault, account_id):
     directory = _point_dir(vault, account_id)
     if not directory.exists():
         return []
-    return [_receipt(svc, vault, account_id, p.stem) for p in sorted(directory.iterdir(), reverse=True)
-            if p.suffix == ".json"]
+    entries = []
+    for path in sorted(directory.iterdir(), reverse=True):
+        if path.suffix != ".json":
+            continue
+        try:
+            entries.append(_receipt(svc, vault, account_id, path.stem))
+        except (StorageError, ValidationError):
+            entries.append({"point": path.stem if _ID.fullmatch(path.stem) else "?", "damaged": True})
+    return entries
 
 
 def _select(svc, root, aid, point):
@@ -210,6 +258,12 @@ def _select(svc, root, aid, point):
     except ValueError as exc:
         raise ValidationError("Нужен идентификатор точки, дата или время ISO 8601.") from exc
     for info in list_points(svc, root, aid):
+        if info.get("damaged"):
+            # Имя файла не даёт права восстановить письмо. Запрещаем
+            # молча откатывать выбор на более старую версию.
+            if not _ID.fullmatch(info["point"]) or info["point"][:22] <= at.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"):
+                raise StorageError("Подпись версии не подтверждена. Выберите исправную версию по идентификатору.")
+            continue
         if datetime.fromisoformat(info["created_at"]) <= at:
             return info
     raise ValidationError("На указанную дату нет завершённой версии этого ящика.")
@@ -399,7 +453,7 @@ def _from_peers(svc, vault, peers, row, cipher):
             other = _vault(svc, root)
             if not other.is_dir() or other.samefile(vault):
                 continue
-            for key in (cipher, svc.store.cipher, StorageCipher(svc.db.secret.derive("history-v1-data"))):
+            for key in (cipher, *keychain(svc.store.cipher), StorageCipher(svc.db.secret.derive("history-v1-data"))):
                 if key is not None:
                     try:
                         return _raw(other, key, row)
@@ -410,6 +464,7 @@ def _from_peers(svc, vault, peers, row, cipher):
     raise StorageError(f"Нет проверенного экземпляра письма №{row['mid']} в другом хранилище.")
 
 
+@_shared
 def capture(svc, root, account_id, *, peers=(), cancelled=None, compression=None):
     """Снять полную версию индекса. Повторяющиеся EML хранятся один раз на ключ и хранилище."""
     aid = _check_account(account_id)
@@ -483,6 +538,7 @@ def capture(svc, root, account_id, *, peers=(), cancelled=None, compression=None
     return result
 
 
+@_shared
 def browse(svc, root, account_id, point, *, folder=None, offset=0, limit=100):
     info = _select(svc, root, account_id, point)
     items, count = [], 0
@@ -500,6 +556,7 @@ def _key(row):
     return row["folder"], row["uidvalidity"], row["uid"]
 
 
+@_shared
 def compare(svc, root, account_id, point, other=None):
     """Изменения от point к other. Без other — сравнение с текущим индексом ящика."""
     vault = _vault(svc, root)
@@ -598,6 +655,7 @@ def _heal(svc, info, row, live, raw):
             svc.store.verify_message(aid, current)
 
 
+@_shared
 def verify(svc, root, account_id, point, repair=False, *, peers=(), heal_live=False, cancelled=None):
     """Проверка объектов и, по явному запросу, файлов текущего ящика."""
     _check_cancel(cancelled)
@@ -662,9 +720,11 @@ def _destination(row, aid, prefix, separate):
     return folder, -5, uid
 
 
+@_shared
 def restore(svc, root, account_id, point, *, folder=None, prefix="", dry_run=True, peers=(),
             mid=None, target_id=None, cancelled=None, expected_plan=None):
     """Добавить отсутствующие письма. Конфликты не затираются. По умолчанию только прогноз."""
+    from .history_restore import staging
     _check_cancel(cancelled)
     info = _select(svc, root, account_id, point)
     vault = _vault(svc, root)
@@ -683,11 +743,8 @@ def restore(svc, root, account_id, point, *, folder=None, prefix="", dry_run=Tru
     plan = hashlib.sha256(_json([info["point"], info["index_sha256"], target, source, prefix, folder, mid]))
     result = {"point": info["point"], "target_id": target, "matched": 0, "restored": 0, "planned": 0,
               "skipped": 0, "conflicts": 0, "dry_run": bool(dry_run)}
-    staged = []
     _stable(svc, target)
-    if not dry_run:
-        snapshots.snapshot_cipher(svc)
-    try:
+    with (nullcontext() if dry_run else staging(svc, target, plan.hexdigest())) as staged:
         for row in _index(svc, vault, info):
             _check_cancel(cancelled)
             if (folder and row["folder"] != folder) or (mid is not None and row["mid"] != mid):
@@ -709,55 +766,46 @@ def restore(svc, root, account_id, point, *, folder=None, prefix="", dry_run=Tru
                 result[state] += 1
                 continue
             plan.update(_json([row["mid"], "add", name, validity, uid, row["sha256"]]))
+            result["planned"] += 1
+            if staged is not None and staged.resume(row):
+                continue
             try:
                 raw = _raw(vault, cipher, row)
             except StorageError:
                 raw = _from_peers(svc, vault, peers, row, cipher)
-            result["planned"] += 1
-            if dry_run:
+            if staged is None:
                 continue
             flags = row["flags"] or ""
-            rel, digest, size = svc.store.store_message(target, name, "/", uid, raw, flags=flags.split(","))
-            staged.append((target, name, validity, uid, row["message_id"], size, row["internaldate"],
-                           flags, rel, digest, row["subject"], row["from_addr"], row["has_attach"],
-                           utcnow_iso(), 1 if separate else row["gone"]))
+            rel, digest, size = staged.write(name, uid, raw, flags.split(","))
             svc.store.check_index(row, digest, size)
-            svc.store.verify_message(target, {**row, "stored_path": rel})
+            staged.add(row["mid"], (target, name, validity, uid, row["message_id"], size, row["internaldate"],
+                                    flags, rel, digest, row["subject"], row["from_addr"], row["has_attach"],
+                                    utcnow_iso(), 1 if separate else row["gone"]))
         result["plan_hash"] = plan.hexdigest()
         if expected_plan is not None and not hmac.compare_digest(expected_plan, result["plan_hash"]):
             raise ValidationError("Состав восстановления изменился. Повторите предварительный расчёт.")
-        if not staged:
-            return result
-        _check_cancel(cancelled)
-        with svc.db.transaction() as conn:
-            _stable(svc, target)
-            if source != _source(svc, target, conn):
-                raise StorageError("Целевой ящик изменился в ходе восстановления.")
-            conn.executemany(
-                "INSERT INTO messages(account_id,folder,uidvalidity,uid,message_id,size,internaldate,flags,"
-                "stored_path,sha256,subject,from_addr,has_attach,backed_up_at,gone) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", staged)
-        result["restored"] = len(staged)
+        if staged is not None and result["planned"]:
+            staged.publish(result["planned"], source, cancelled)
+            result["restored"] = staged.count
+            result["resumed"] = staged.reused
         return result
-    except BaseException:
-        # Если результат фиксации транзакции неизвестен, не удалять файлы, на которые ссылается индекс.
-        for entry in staged:
-            rel = entry[8]
-            if not svc.db.scalar("SELECT 1 FROM messages WHERE account_id=? AND stored_path=?", (target, rel)):
-                svc.store.delete_message(target, rel)
-        raise
 
 
 def add_cli(subparsers):
     command = subparsers.add_parser("history", help="Независимые версии локального архива")
     actions = command.add_subparsers(dest="action", required=True)
-    for name in ("capture", "list", "browse", "compare", "restore", "verify"):
+    for name in ("capture", "list", "browse", "compare", "restore", "verify", "prune"):
         parser = actions.add_parser(name)
         parser.add_argument("--root", required=True, help="каталог хранилища")
         parser.add_argument("--account", required=True, type=int, help="номер ящика")
         if name == "capture":
             parser.add_argument("--compression", choices=tuple(_CODECS), help="сжатие новых объектов")
-        if name not in ("capture", "list"):
+        if name == "prune":
+            for period, count in (("daily", 7), ("weekly", 4), ("monthly", 12), ("yearly", 3)):
+                parser.add_argument("--" + period, type=int, default=count, help=f"число периодов (по умолчанию {count})")
+            parser.add_argument("--expected-plan", help="поле plan_hash из предварительного расчёта")
+            parser.add_argument("--apply", action="store_true", help="удалить только версии из подтверждённого плана")
+        if name not in ("capture", "list", "prune"):
             parser.add_argument("--point", required=True, help="версия или дата ISO 8601")
         if name in ("capture", "restore", "verify"):
             parser.add_argument("--peer", action="append", default=[], help="другая копия (повторяемый ключ)")
@@ -786,6 +834,7 @@ def _command(args):
     from ..config import load_config
     from ..service import Services
     from .runner import preview_deletions
+    from .history_gfs import prune
 
     cfg = load_config(args.config)
     if not os.path.isfile(cfg.secret_key_path) or (not cfg.db_url and not os.path.isfile(cfg.db_path)):
@@ -800,7 +849,7 @@ def _command(args):
             result = preview_deletions(svc)
         else:
             funcs: dict[str, Callable[..., dict | list]] = {
-                "capture": capture, "list": list_points, "verify": verify,
+                "capture": capture, "list": list_points, "verify": verify, "prune": prune,
                 "compare": compare, "restore": restore, "browse": browse,
             }
             opts = {key: value for key, value in vars(args).items()

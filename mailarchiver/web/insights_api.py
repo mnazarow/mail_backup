@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from .. import insight_text, insights, reports
+from .. import insight_clients, insight_text, insight_workload, insights, reports
 from ..errors import ValidationError
 from . import auth
 from .api_common import _bounded_id
-from .replies_api import _period
+from .replies_api import _period as _reply_period
 
 router = APIRouter(prefix="/api/insights")
 _MAX_ID = 2**63 - 1
@@ -39,8 +40,30 @@ class LocalAnalysis(BaseModel):
     limit: int = Field(default=50, ge=1, le=300)
 
 
+class Clients(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(default="", max_length=256)
+    days: int = Field(default=30, ge=0, le=3660)
+    account_id: Optional[int] = Field(default=None, ge=1, le=_MAX_ID)
+    department: str = Field(default="", max_length=256)
+    after: Optional[int] = Field(default=None, ge=1, le=_MAX_ID)
+    idle_days: int = Field(default=30, ge=1, le=3650)
+    focus: str = Field(default="", max_length=24)
+    with_text: bool = False
+    limit: int = Field(default=50, ge=1, le=100)
+
+
 def _svc(request):
     return request.app.state.services
+
+
+def _period(svc, days, first, last):
+    try:
+        if len(first) > 10 or len(last) > 10:
+            raise ValidationError("Для периода нужны календарные даты без времени.")
+        return _reply_period(svc, days, first, last)
+    except (OverflowError, OSError):
+        raise ValidationError("Период за пределами календаря.") from None
 
 
 @router.get("/meta")
@@ -82,6 +105,38 @@ def card(request: Request, card_id: int, user: dict = Depends(auth.require_admin
     return insights.detail(_svc(request), _bounded_id(card_id))
 
 
+@router.post("/clients")
+def clients(request: Request, body: Clients, user: dict = Depends(auth.require_admin)):
+    svc = _svc(request)
+    start, _ = _period(svc, body.days, "", "")
+    data = insight_clients.clients(svc, since=start, **body.model_dump(exclude={"days"}))
+    svc.db.add_audit(user["username"], "insight_clients", f"{len(data['items'])} body={data['with_text']}")
+    return data
+
+
+@router.get("/clients/{anchor}")
+def profile(request: Request, anchor: int, days: int = 30, idle_days: int = Query(30, ge=1, le=3650),
+            with_text: bool = False, kind: str = "", offset: int = Query(0, ge=0, le=100000000),
+            limit: int = Query(50, ge=1, le=100), user: dict = Depends(auth.require_admin)):
+    svc = _svc(request)
+    start, _ = _period(svc, days, "", "")
+    data = insight_clients.profile(svc, _bounded_id(anchor), since=start, idle_days=idle_days,
+                                   with_text=with_text, kind=kind, limit=limit, offset=offset)
+    svc.db.add_audit(user["username"], "insight_client", f"#{anchor} body={data['with_text']}")
+    return data
+
+
+@router.get("/workload")
+def workload(request: Request, days: int = 30, date_from: str = "", date_to: str = "",
+             account_id: Optional[int] = Query(None, ge=1, le=_MAX_ID), department: str = "",
+             min_open: int = Query(5, ge=1, le=1000000), overdue_pct: int = Query(25, ge=0, le=100),
+             user: dict = Depends(auth.require_admin)):
+    svc = _svc(request)
+    start, end = _period(svc, days, date_from, date_to)
+    return insight_workload.workload(svc, since=start, until=end, account_id=account_id,
+                                     department=department, min_open=min_open, overdue_pct=overdue_pct)
+
+
 @router.patch("/cards/{card_id}")
 def update(request: Request, card_id: int, body: Update, user: dict = Depends(auth.require_admin)):
     svc = _svc(request)
@@ -105,14 +160,21 @@ def analyze(request: Request, body: LocalAnalysis, user: dict = Depends(auth.req
 def report(request: Request, days: int = 30, date_from: str = "", date_to: str = "",
            account_id: Optional[int] = Query(None, ge=1, le=_MAX_ID), department: str = "", state: str = "",
            owner: str = "", priority: str = "", group_by: str = "department", metrics: str = "",
-           format: str = "json", user: dict = Depends(auth.require_admin)):
+           format: str = "json", mask: bool = False, watermark: str = Query("", max_length=80),
+           as_of: str = "", period_end: bool = False, user: dict = Depends(auth.require_admin)):
     svc = _svc(request)
     since, until = _period(svc, days, date_from, date_to)
     if since is None:
         raise ValidationError("Выберите начало периода.")
+    cutoff = _period(svc, None, "", as_of)[1] - 1 if as_of else None
+    if as_of:
+        now = datetime.now(svc.local_tz())
+        if as_of == now.date().isoformat():
+            cutoff = int(now.timestamp())
     result = insights.report(svc, since=since, until=until, account_id=account_id, department=department,
                              group_by=group_by, metrics=[k.strip() for k in metrics.split(",") if k.strip()],
-                             owner=owner, priority=priority, state=state)
+                             owner=owner, priority=priority, state=state, mask=mask, watermark=watermark,
+                             as_of=cutoff, period_end=period_end)
     if format == "json":
         return result
     if format == "pdf":
@@ -123,7 +185,8 @@ def report(request: Request, days: int = 30, date_from: str = "", date_to: str =
         content, mime = insights.csv_bytes(result), "text/csv; charset=utf-8"
     else:
         raise HTTPException(400, "Неизвестный формат отчёта.")
-    svc.db.add_audit(user["username"], "insight_report", f"{format} {group_by} {since} {until}")
+    svc.db.add_audit(user["username"], "insight_report",
+                     f"{format} {group_by} {since} {until} as_of={result['as_of']} mask={mask} mark={bool(watermark)}")
     return Response(content, media_type=mime, headers={
         "Content-Disposition": f'attachment; filename="report-{since}-{until}.{format}"',
         "Cache-Control": "no-store",

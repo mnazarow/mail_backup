@@ -13,9 +13,10 @@ from .transport import Transport, decode64, require
 GMAIL_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 IMMUTABLE = {"Prefer": 'IdType="ImmutableId"'}
 MAX_PAGES = 100000
+GRAPH_PASSES = 4
 
 
-def connection(svc, acc, provider):
+def connection(svc, acc, provider, *, gmail_scope=GMAIL_SCOPE):
     require(acc.server_id, "У ящика не выбрано подключение к почтовому серверу.")
     cfg = service.get(svc, acc.server_id)
     require(cfg.enabled and cfg.type == {"graph": "m365", "gmail": "google"}[provider],
@@ -27,7 +28,7 @@ def connection(svc, acc, provider):
         client = Transport(microsoft.GRAPH_URL, lambda: "Bearer " + microsoft.token())
         return client, [cfg.id, cfg.settings["tenant_id"], acc.username]
     google = cast(GoogleDriver, driver)
-    client = Transport(google.GMAIL_URL, lambda: "Bearer " + google.token(acc.username, GMAIL_SCOPE))
+    client = Transport(google.GMAIL_URL, lambda: "Bearer " + google.token(acc.username, gmail_scope))
     return client, [cfg.id, acc.username]
 
 
@@ -101,23 +102,48 @@ def graph(archive, api, account, previous):
     prior: dict[str, dict[str, dict]] = {}
     for key, item in previous["items"].items():
         prior.setdefault(item["folder_id"], {})[key] = item
-    items, state = {}, {}
-    for fid, names in _folders(api, owner):
-        path = owner + "/mailFolders/" + quote(fid, safe="") + "/messages/delta"
-        changes, state[fid], incremental = _delta(api, path, previous["state"].get(fid))
-        folder = prior.get(fid, {}) if incremental else {}
-        for mid, entry in changes.items():
-            if "@removed" in entry:
-                folder.pop(mid, None)
-                continue
-            raw = api.request(owner + "/messages/" + quote(mid, safe="") + "/$value",
-                              headers={**IMMUTABLE, "Accept": "*/*"}).body
-            folder[mid] = archive.put(_mime(raw), metadata=entry, folder_id=fid)
-        for mid, item in folder.items():
-            # У перемещённого письма исходный ID неизменен. Не теряем
-            # предыдущее состояние, даже если источник изменился во время обхода.
-            require(mid not in items, "Письмо переместили при копировании. Повторите снимок.")
+    folders = dict(_folders(api, owner))
+    observed = set(previous["items"])
+    state = {fid: url for fid, url in previous["state"].items() if fid in folders}
+    # Дельта относится к конкретной папке. Если письмо переместили в уже пройденную
+    # папку, UID может временно не быть ни в одной из них. Не публикуем эту стадию.
+    for attempt in range(GRAPH_PASSES):
+        changed = False
+        for fid in folders:
+            path = owner + "/mailFolders/" + quote(fid, safe="") + "/messages/delta"
+            changes, state[fid], incremental = _delta(api, path, state.get(fid))
+            if not incremental:
+                prior[fid] = {}
+                changed = True
+            folder = prior.setdefault(fid, {})
+            observed.update(changes)
+            for mid, entry in changes.items():
+                if "@removed" in entry:
+                    if folder.pop(mid, None) is not None:
+                        changed = True
+                    continue
+                if mid in folder and folder[mid]["metadata"] == entry:
+                    continue
+                raw = api.request(owner + "/messages/" + quote(mid, safe="") + "/$value",
+                                  headers={**IMMUTABLE, "Accept": "*/*"}).body
+                folder[mid] = archive.put(_mime(raw), metadata=entry, folder_id=fid)
+                changed = True
+        require(dict(_folders(api, owner)) == folders, "Дерево папок изменилось. Повторите снимок.")
+        if attempt and not changed:
+            break
+    else:
+        require(False, "Изменения Microsoft Graph не удалось согласовать. Повторите снимок.")
+    items = {}
+    for fid, names in folders.items():
+        for mid, item in prior[fid].items():
+            require(mid not in items, "Письмо оказалось в двух папках. Повторите снимок.")
             items[mid] = dict(item, folders=names)
+    # Для удалённых из папки записей проверяем постоянный ID на уровне ящика.
+    # Если сообщение ещё доступно, дельта целевой папки могла задержаться.
+    for mid in sorted(observed.difference(items)):
+        url = owner + "/messages/" + quote(mid, safe="")
+        found = api.document(url, params={"$select": "id"}, headers=IMMUTABLE, expect=(200, 404))
+        require(found is None, "Письмо переместили при копировании. Повторите снимок.")
     return items, state
 
 

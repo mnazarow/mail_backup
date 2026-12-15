@@ -63,9 +63,19 @@ def pdf(report: dict) -> bytes:
         canvas.drawString(36, height - 34, "MailArchiver    /    Обращения")
         canvas.setFont("MA", 9)
         canvas.setFillColor(ink)
-        canvas.drawRightString(width - 36, height - 34, "Сформировано " + _stamp(report['as_of']) + " UTC")
+        canvas.drawRightString(width - 36, height - 34, "Сформировано " + _stamp(report.get('generated_at', report['as_of'])) + " UTC")
         canvas.drawString(36, 23, "Для внутреннего использования")
         canvas.drawRightString(width - 36, 23, str(canvas.getPageNumber()))
+        if report.get("watermark"):
+            mark = report["watermark"]
+            canvas.setFillColor(blue)
+            canvas.setFont("MA-Bold", min(10, 4500 / max(1, pdfmetrics.stringWidth(mark, "MA-Bold", 10))))
+            canvas.drawCentredString(width * .59, 23, mark)
+            canvas.setFillAlpha(0.11)
+            canvas.translate(width / 2, height / 2)
+            canvas.rotate(26)
+            canvas.setFont("MA-Bold", min(56, 6500 / max(1, pdfmetrics.stringWidth(mark, "MA-Bold", 10))))
+            canvas.drawCentredString(0, 0, mark)
         canvas.restoreState()
 
     def cell(v, bold=False, header=False, numeric=False, size=9):
@@ -98,6 +108,9 @@ def pdf(report: dict) -> bytes:
                     period_end = report["since"]
                 if period_start and period_end:
                     content.extend([Spacer(1, 4), cell(_stamp(period_start) + " — " + _stamp(period_end) + " UTC")])
+                cutoff = report.get("previous_as_of" if period else "as_of")
+                if cutoff:
+                    content.append(cell("Состояние на " + _stamp(cutoff) + " UTC"))
                 if not report.get("complete", False):
                     content.extend([Spacer(1, 5), cell("Индекс неполный. Результаты могут измениться.", True)])
                 content.append(Spacer(1, 14))
@@ -161,7 +174,8 @@ def create(svc, data, author):
     if not name or any(ord(ch) < 32 for ch in name):
         raise ValidationError("Укажите название отчёта без переносов строк.")
     filters = {k: v for k, v in data["filters"].items() if v is not None}
-    if set(filters) - {"department", "account_id", "group_by", "metrics", "state", "owner", "priority"}:
+    if set(filters) - {"department", "account_id", "group_by", "metrics", "state", "owner", "priority",
+                       "mask", "watermark", "period_end"}:
         raise ValidationError("Недопустимые параметры отчёта.")
     if filters.get("account_id"):
         svc.require_account(int(filters["account_id"]))
@@ -207,7 +221,8 @@ def dispatch(svc, now=None):
             end = due.replace(hour=0, minute=0)
             if item['filters'].get("account_id"):
                 svc.require_account(item['filters']['account_id'])
-            report = insights.report(svc, since=int(start.timestamp()), until=int(end.timestamp()), **item["filters"])
+            report = insights.report(svc, since=int(start.timestamp()), until=int(end.timestamp()),
+                                     now=int(now.timestamp()), **item["filters"])
             files = []
             if item["format"] in ("pdf", "both"):
                 files.append((f"report-{slot}.pdf", "application/pdf", pdf(report)))

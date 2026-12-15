@@ -17,12 +17,14 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
 from itertools import chain
 from pathlib import Path
 
 import zstandard
 
 from ..errors import MailArchiverError, ReplicaError, StorageError, ValidationError
+from ..native.archive import Archive, EXTENSIONS, SNAPSHOT
 from . import history, runner
 from .targets import DirTarget, MARKER_NAME, RsyncTarget, S3Target
 
@@ -31,14 +33,37 @@ _CHUNK = 8 * 1024 * 1024
 _SHA = re.compile(r"[0-9a-f]{64}")
 _OBJECT = re.compile(r"objects/[0-9a-f]{16}/[0-9a-f]{2}/[0-9a-f]{64}(?:\.parts)?\.(?:gz|zst)\.enc(?:\.repair-[0-9a-f]{32})?")
 _POINT = re.compile(r"points/[1-9][0-9]{0,18}/" + history._ID.pattern + r"\.(idx|json)")
+_NATIVE_PATH = r"[1-9][0-9]{0,18}/(?:" + "|".join(map(re.escape, EXTENSIONS)) + ")/"
+_NATIVE_POINT = re.compile(_NATIVE_PATH + SNAPSHOT.pattern + r"\.snapshot")
+_NATIVE_OBJECT = re.compile(_NATIVE_PATH + r"objects/([a-f0-9]{2})/\1[a-f0-9]{62}")
+_NATIVE_CHECKPOINT = "history_cold_native_v1"
+
+
+def native_present(svc):
+    """Недоступное или повреждённое хранилище нельзя тихо принять за пустое."""
+    if svc.db.get_meta(_NATIVE_CHECKPOINT):
+        return True
+    path = Path(svc.cfg.data_dir) / "native"
+    try:
+        return path.is_symlink() or next(path.iterdir(), None) is not None
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
 
 
 def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _category(path):
+def _category(path, native=False):
     """Белый список одновременно задаёт порядок передачи и допустимые пути восстановления."""
+    if native:
+        if _NATIVE_OBJECT.fullmatch(path):
+            return "blocks"
+        if _NATIVE_POINT.fullmatch(path):
+            return "points"
+        raise StorageError("Недопустимый путь снимка дополнительного источника.")
     if path == "identity":
         return "identity"
     if _OBJECT.fullmatch(path):
@@ -55,7 +80,61 @@ def _stat(path):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def _inventory(svc, root, cancelled=None):
+def _native_inventory(svc, root, cancelled=None):
+    """Сверяем каждую опись и только её достижимые зашифрованные объекты."""
+    if root.is_symlink() or not root.is_dir():
+        raise StorageError("Нет каталога снимков дополнительных источников или обнаружена ссылка.")
+    files: dict[str, tuple] = {}
+    latest = {}
+    total = 0
+
+    def read(path, fetch, arg):
+        rel = path.relative_to(root).as_posix()
+        _category(rel, True)
+        before = _stat(path)
+        data = fetch(arg)
+        if _stat(path) != before:
+            raise StorageError("Снимок источника изменился во время проверки.")
+        files[rel] = before
+        return data
+
+    for account in sorted(root.iterdir()):
+        if (account.is_symlink() or not account.is_dir()
+                or not re.fullmatch(r"[1-9][0-9]{0,18}", account.name)):
+            raise StorageError("Неизвестный каталог ящика в снимках источников.")
+        for folder in sorted(account.iterdir()):
+            history._check_cancel(cancelled)
+            if folder.is_symlink() or not folder.is_dir() or folder.name not in EXTENSIONS:
+                raise StorageError("Неизвестный каталог дополнительного источника.")
+            archive = Archive(svc, int(account.name), folder.name, cancelled=cancelled)
+            archive.root = folder  # при получении проверять только временную копию
+            checked: dict[str, int] = {}
+            for path in sorted(folder.iterdir()):
+                if path.suffix != ".snapshot":
+                    continue
+                history._check_cancel(cancelled)
+                doc = read(path, archive.load, path.stem)
+                dt = datetime.strptime(path.stem[:20], "%Y%m%d%H%M%S%f").replace(tzinfo=timezone.utc)
+                for item in doc["items"].values():
+                    history._check_cancel(cancelled)
+                    sha = item["sha256"]
+                    if sha in checked:
+                        if checked[sha] != item["size"]:
+                            raise StorageError("Противоречивые размеры одного объекта снимка.")
+                        continue
+                    obj = archive._object(sha)
+                    history._folder(folder, "objects", sha[:2])
+                    read(obj, archive.read, item)
+                    checked[sha] = item["size"]
+                total += 1
+                latest[account.name + ":" + folder.name] = {
+                    "point": path.stem, "created_at": dt.isoformat(), "source": doc["source"]}
+    if not total:
+        raise StorageError("Нет завершённых снимков дополнительных источников.")
+    return root, files, total, latest
+
+
+def _inventory(svc, root, cancelled=None, *, exclude=frozenset()):
     """Только достижимые объекты подписанных версий. Незавершённые захваты и мусор не копируются."""
     vault = history._vault(svc, root)
     files = {"identity": _stat(vault / "identity")}
@@ -105,7 +184,7 @@ def _inventory(svc, root, cancelled=None):
         # glob скрывает ошибки обхода. Недоступный ящик должен оборвать публикацию,
         # иначе успешная квитанция может не содержать ни одной из его версий.
         for receipt in sorted(directory.iterdir()):
-            if not receipt.name.endswith(".json"):
+            if not receipt.name.endswith(".json") or (int(directory.name), receipt.stem) in exclude:
                 continue
             history._check_cancel(cancelled)
             index = receipt.with_suffix(".idx")
@@ -225,11 +304,15 @@ def _digest(target, rel):
     return target.digest(rel)
 
 
-def _create(target, rel, data):
+def _create(target, rel, data, *, lock=None):
     if isinstance(target, DirTarget):
         history._publish(_local(target, rel, create=True), data)
     elif isinstance(target, S3Target):
-        headers = {"if-none-match": "*"}
+        from .s3 import _md5_b64
+        headers = {"if-none-match": "*", "content-md5": _md5_b64(data)}
+        if lock:
+            mode, until = lock
+            headers.update({"x-amz-object-lock-mode": mode, "x-amz-object-lock-retain-until-date": until.isoformat()})
         if target.client.cfg.storage_class:
             headers["x-amz-storage-class"] = target.client.cfg.storage_class
         # При повторе после потери ответа 412 допустим только после повторного чтения и проверки.
@@ -277,11 +360,14 @@ def _destination(svc, store):
     choices = roots(svc)
     if not store and len(choices) == 1:
         store = next(iter(choices))
-    for key, root in choices.items():
-        if str(store) in (key, str(root)):
-            break
+    if store == "native":
+        key, root = "native", Path(svc.cfg.data_dir) / "native"
     else:
-        raise ValidationError("Выберите одно из хранилищ history.roots.")
+        for key, root in choices.items():
+            if str(store) in (key, str(root)):
+                break
+        else:
+            raise ValidationError("Выберите одно из хранилищ history.roots или native.")
     cfg = runner.settings(svc)
     if svc.db.get_meta(runner._META_CONFIRMED) != runner.fingerprint(cfg):
         raise ReplicaError("Это место реплики ещё не подтверждено.")
@@ -328,8 +414,8 @@ def _receipt(svc, target, prefix, marker, snapshot):
         raise StorageError("Не подтверждена квитанция холодной копии.") from exc
 
 
-def _path(vault, name):
-    _category(name)
+def _path(vault, name, native=False):
+    _category(name, native)
     *dirs, file = name.split("/")
     return history._folder(vault, *dirs) / file
 
@@ -346,16 +432,78 @@ def _chunks(path, token):
         raise StorageError("Файл версии изменился после проверки.")
 
 
+def _native_previous(svc, target, prefix, marker, fp, vault, files, cancelled):
+    """До первой записи проверить прежние описи, включая удалённые вместе со всем каталогом."""
+    saved = svc.db.get_meta(_NATIVE_CHECKPOINT)
+    scheduled = svc.db.get_meta("history_cold_native")
+    if not saved and not scheduled:
+        return
+    try:
+        if saved:
+            doc = json.loads(saved)
+            prior = doc["checkpoint"]
+            if not hmac.compare_digest(_sign(svc, prior), doc["signature"]):
+                raise ValueError
+        else:
+            # Для прежних версий приложения есть только отметка планировщика.
+            prior = json.loads(scheduled)
+        if prior["marker"] != marker or prior["target"] != _sha(fp.encode()):
+            return
+        snapshot = prior["snapshot"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise StorageError("Повреждена отметка предыдущей внешней копии источников.") from exc
+    info = _receipt(svc, target, prefix, marker, snapshot)
+    count = 0
+    for name, kind, size, hashes in _entries(svc, target, info):
+        history._check_cancel(cancelled)
+        if kind != "points":
+            continue
+        count += 1
+        if name not in files or files[name][2] != size:
+            raise StorageError("Пропал или изменился ранее сохранённый снимок источника. Проверьте диск.")
+        chunks = _chunks(_path(vault, name, True), files[name])
+        if [_sha(data) for data in chunks] != hashes:
+            raise StorageError("Изменилась опись ранее сохранённого снимка источника.")
+    if count != info["points"]:
+        raise StorageError("Не подтверждён состав предыдущей копии источников.")
+
+
 def push(svc, store=None, *, apply=False, cancelled=None, expected_target=None):
     """Проверить и при явном apply дописать недостающее. Никаких изменений состояния обычной реплики."""
-    with _destination(svc, store) as (target, root, prefix, marker, fp):
+    native = store == "native"
+    with (_destination(svc, store) as (target, root, prefix, marker, fp),
+          history.store_lock(root, exclusive=native and apply)):
         if expected_target is not None and _sha(fp.encode()) != expected_target:
             raise ValidationError("Изменилось назначение внешней копии.")
         history._check_cancel(cancelled)
-        vault, files, points, latest = _inventory(svc, root, cancelled)
+        inventory = _native_inventory if native else _inventory
+        vault, files, points, latest = inventory(svc, root, cancelled)
+        if native:
+            _native_previous(svc, target, prefix, marker, fp, vault, files, cancelled)
         cipher = _catalog_cipher(svc)
         stats = {"apply": apply, "files": len(files), "points": points, "new": 0, "new_bytes": 0, "existing": 0}
         seen = set()
+        days = int(svc.cfg.get("history", "s3_lock_days", 0))
+        lock = None
+        if days:
+            if not isinstance(target, S3Target):
+                raise ValidationError("Для history.s3_lock_days нужно хранилище S3 с Object Lock.")
+            until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=days)
+            lock = (svc.cfg.get("history", "s3_lock_mode", "GOVERNANCE"), until)
+            # Без версии самой метки невозможно подтвердить назначение даже
+            # при наличии всех зашифрованных блоков и квитанций.
+            _guard(svc, target, marker, fp)
+            protected = target.client.protect_version(target._key(MARKER_NAME), *lock, apply=apply)
+            if apply and not protected:
+                raise ReplicaError("S3 не подтвердил защиту метки внешней реплики.")
+            stats.update(retain_until=until.isoformat(), marker_protected=protected,
+                         protected=int(protected), require_lock=int(not protected))
+
+        def guard_publication():
+            _guard(svc, target, marker, fp)
+            if apply and lock and isinstance(target, S3Target):
+                if not target.client.protect_version(target._key(MARKER_NAME), *lock, apply=False):
+                    raise ReplicaError("Защита метки реплики изменилась во время передачи в S3.")
 
         def put(kind, data):
             history._check_cancel(cancelled)
@@ -374,13 +522,24 @@ def push(svc, store=None, *, apply=False, cancelled=None, expected_target=None):
                         current = target.read_marker()
                         if not current or current.get("id") != marker:
                             raise ReplicaError("Не подтверждена метка внешней реплики. Проверьте место назначения.")
-                    _create(target, name, data)
+                    if lock:
+                        _create(target, name, data, lock=lock)
+                    else:
+                        _create(target, name, data)
                     if _digest(target, name) != digest:
                         raise ReplicaError("Не прошла проверка чтением после записи в холодную копию.")
             elif found != digest:
                 raise ReplicaError("В холодной копии обнаружен повреждённый блок. Перезапись запрещена.")
             else:
                 stats["existing"] += 1
+            if lock and isinstance(target, S3Target):
+                if (found is not None or apply) and target.client.protect_version(
+                        target._key(name), *lock, apply=apply):
+                    stats["protected"] += 1
+                elif apply:
+                    raise ReplicaError("S3 не подтвердил защиту объекта внешней копии.")
+                else:
+                    stats["require_lock"] += 1
             seen.add(name)
             return digest
 
@@ -406,9 +565,9 @@ def push(svc, store=None, *, apply=False, cancelled=None, expected_target=None):
             receipts = {}
             for kind in ("blocks", "identity", "parts", "indexes", "points"):
                 _guard(svc, target, marker, fp)
-                for name in sorted(n for n in files if _category(n) == kind):
+                for name in sorted(n for n in files if _category(n, native) == kind):
                     history._check_cancel(cancelled)
-                    chunks = _chunks(_path(vault, name), files[name])
+                    chunks = _chunks(_path(vault, name, native), files[name])
                     if kind == "points":
                         hashes = [_sha(data) for data in chunks]
                         receipts[name] = hashes
@@ -422,15 +581,19 @@ def push(svc, store=None, *, apply=False, cancelled=None, expected_target=None):
                 pages.append(put("catalog", catalog.read(int.from_bytes(header, "big"))))
         _guard(svc, target, marker, fp)
         for name, hashes in receipts.items():
-            if [put("points", data) for data in _chunks(_path(vault, name), files[name])] != hashes:
+            if [put("points", data) for data in _chunks(_path(vault, name, native), files[name])] != hashes:
                 raise StorageError("Квитанция изменена во время передачи.")
-        _guard(svc, target, marker, fp)
+        guard_publication()
         newest = max(Path(name).stem for name in receipts)
         info = {"version": 1, "marker": marker, "prefix": prefix, "pages": pages, "newest": newest,
                 "files": len(files), "points": points, "bytes": sum(token[2] for token in files.values())}
         doc = history._json({"info": info, "signature": _sign(svc, info)})
         snapshot = put("receipts", doc)
-        _guard(svc, target, marker, fp)
+        guard_publication()
+        if native and apply:
+            checkpoint = {"snapshot": snapshot, "marker": marker, "target": _sha(fp.encode())}
+            svc.db.set_meta(_NATIVE_CHECKPOINT, json.dumps({
+                "checkpoint": checkpoint, "signature": _sign(svc, checkpoint)}))
         result = {**stats, "ok": True, "snapshot": snapshot, "store": prefix.rsplit("/", 1)[-1],
                   "published": apply, "newest": newest}
         # Подробная привязка к ящикам остаётся в БД службы, не попадает в открытый
@@ -471,7 +634,7 @@ def _entries(svc, target, info):
             page = cipher.decrypt(raw, [prefix.encode(), info["marker"].encode()])
             for line in page.splitlines():
                 name, size, hashes = json.loads(line)
-                kind = _category(name)
+                kind = _category(name, prefix == PREFIX + "/native")
                 if (name in seen or not isinstance(size, int) or size <= 0 or not isinstance(hashes, list)
                         or not hashes or any(not _SHA.fullmatch(v) for v in hashes)):
                     raise ValueError
@@ -503,13 +666,14 @@ def pull(svc, store, snapshot, destination, *, apply=False, cancelled=None):
         files = total = points = 0
         area = tempfile.TemporaryDirectory(prefix=".cold-", dir=dest.parent) if apply else nullcontext(None)
         with area as work:
-            vault = (Path(work) if work else dest) / history._VAULT
+            native = store == "native"
+            vault = (Path(work) if work else dest) / ("native" if native else history._VAULT)
             if apply:
                 vault.mkdir(mode=0o700)
             for rel, kind, size, hashes in _entries(svc, target, info):
                 history._check_cancel(cancelled)
 
-                def receive(out):
+                def receive(out, hashes=hashes, kind=kind, size=size):
                     written = 0
                     for digest in hashes:
                         history._check_cancel(cancelled)
@@ -533,7 +697,10 @@ def pull(svc, store, snapshot, destination, *, apply=False, cancelled=None):
             if (files, points, total) != (info["files"], info["points"], info["bytes"]):
                 raise StorageError("В холодной копии отсутствуют файлы.")
             if apply:
-                _, restored, verified, _ = _inventory(svc, vault.parent, cancelled)
+                if native:
+                    _, restored, verified, _ = _native_inventory(svc, vault, cancelled)
+                else:
+                    _, restored, verified, _ = _inventory(svc, vault.parent, cancelled)
                 if verified != points or len(restored) != files:
                     raise StorageError("Полученная копия не прошла проверку состава.")
             history._check_cancel(cancelled)
@@ -542,11 +709,12 @@ def pull(svc, store, snapshot, destination, *, apply=False, cancelled=None):
                 dest.mkdir(mode=0o700)
                 # Сам каталог никогда не переименовывается поверх чужого пути.
                 # mkdir без exist_ok резервирует его только для текущей операции.
-                os.rename(vault, dest / history._VAULT)
+                os.rename(vault, dest / vault.name)
                 history._sync_dir(dest)
                 history._sync_dir(dest.parent)
+        verified_key = "verified_native" if native else "verified_history"
         return {"ok": True, "snapshot": snapshot, "files": files, "points": points, "bytes": total,
-                "applied": apply, "verified_history": apply}
+                "applied": apply, verified_key: apply}
 
 
 def main(argv=None):
@@ -555,7 +723,7 @@ def main(argv=None):
     cli = argparse.ArgumentParser(description="Копии зашифрованных версий в выделенном префиксе внешней реплики")
     cli.add_argument("action", choices=["push", "list", "pull"])
     cli.add_argument("--config")
-    cli.add_argument("--store", "--root", help="Путь из history.roots или его идентификатор")
+    cli.add_argument("--store", "--root", help="Путь из history.roots, его идентификатор или native")
     cli.add_argument("--snapshot", help="Идентификатор из list")
     cli.add_argument("--dest", help="Абсолютный путь к новому каталогу получения")
     cli.add_argument("--apply", action="store_true", help="Выполнить запись после проверки")

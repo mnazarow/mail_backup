@@ -684,6 +684,7 @@ function monitoringCard(card, rows, set, secretsSet){
 // ===================================================================
 /** Что может роль — для подсказок на странице пользователей. */
 const ROLE_HELP = {
+  limited:'Права и срок нужно назначить в разделе «Доступ»',
   admin:'всё: ящики, письма, настройки, пользователи, удаление',
   operator:'следит за копированием и запускает его: копия ящиков, «Докачать потерянные», проверки входа, папок и целостности, отмена и повтор этих заданий, журнал. Писем не читает, настроек не меняет, ничего не удаляет и не выгружает',
 };
@@ -701,7 +702,8 @@ async function viewUsers(c){
     const roleCell = self ? `<span class="tag ${u.role==='admin'?'ok':''}" title="Свою роль поменять нельзя">${esc(ROLE_LABELS[u.role]||u.role)}</span>`
       : `<select data-role aria-label="Роль пользователя ${esc(u.username)}" title="Сменить роль (сеансы пользователя будут завершены)">
           <option value="admin" ${u.role==='admin'?'selected':''}>администратор</option>
-          <option value="operator" ${u.role==='operator'?'selected':''}>оператор</option></select>`;
+          <option value="operator" ${u.role==='operator'?'selected':''}>оператор</option>
+          <option value="limited" ${u.role==='limited'?'selected':''}>ограниченный доступ</option></select>`;
     const tr=h(`<tr><td><strong>${esc(u.username)}</strong>${u.auth_source==='ldap'?' <span class="tag" title="Входит доменным паролем; роль — по группе каталога LDAP">🏢 из каталога</span>':''}${u.auth_source==='oidc'?' <span class="tag" title="Входит через единый вход (OpenID Connect); роль — по группам у поставщика">🔑 единый вход</span>':''}${u.auth_source==='saml'?' <span class="tag" title="Входит через единый вход (SAML 2.0); роль — по группам у поставщика">🪪 SAML</span>':''}${u.disabled?(u.disabled_by==='ldap'?' <span class="tag" title="Отключён сверкой с каталогом: нет в каталоге, отключён в нём или вне групп архива. Включится сам при входе, если права вернут.">выключен каталогом</span>':(u.disabled_by==='oidc'||u.disabled_by==='saml')?' <span class="tag" title="У поставщика единого входа больше нет групп архива. Включится сам при входе, если права вернут.">выключен единым входом</span>':' <span class="tag" title="Отключён администратором: вход через каталог его не включит">выключен</span>'):''}</td><td>${roleCell}</td>
       <td>${u.totp_enabled?'<span class="tag ok">🔐 вкл.</span>':'<span class="tag">нет</span>'}</td>
       <td class="small muted">${fmtDate(u.created_at)}</td><td class="small muted">${fmtDate(u.last_login)}</td>
@@ -715,7 +717,7 @@ async function viewUsers(c){
     if(rs) rs.onchange=async()=>{
       const role=rs.value;
       const ok=await confirmDlg('Сменить роль?', `«${u.username}» станет: ${ROLE_LABELS[role]||role}. `+
-        (role==='operator'?'Оператор не читает письма, не меняет настроек и ничего не удаляет. ':'Администратору доступно всё. ')+
+        (role==='limited'?'Права и срок нужно назначить в разделе «Доступ». ':role==='operator'?'Оператор не читает письма, не меняет настроек и ничего не удаляет. ':'Администратору доступно всё. ')+
         'Открытые сеансы пользователя будут завершены.', {okText:'Сменить', okClass:'primary'});
       if(!ok){ rs.value=u.role; return; }
       try{ await api(`/users/${u.id}/role`,{method:'POST',body:{role}}); toast('Роль изменена'); route(); }
@@ -749,7 +751,7 @@ async function apiTokensCard(c, users){
   if(!tb.children.length) tb.innerHTML='<tr><td colspan="8" class="empty">Токенов нет</td></tr>';
   card.querySelector('[data-new]').onclick=()=>{
     const m=modal('Выпустить API-токен', `<div class="form-row"><label>Имя — для чего токен</label><input id="tk-name" maxlength="100" placeholder="Например: Zabbix, скрипт ночной выгрузки"></div>
-      <div class="form-row"><label>Владелец</label><select id="tk-user">${users.filter(u=>!u.disabled).map(u=>`<option value="${u.id}" ${u.id===State.user.id?'selected':''}>${esc(u.username)} (${esc(ROLE_LABELS[u.role]||u.role)})</option>`).join('')}</select></div>
+      <div class="form-row"><label>Владелец</label><select id="tk-user">${users.filter(u=>!u.disabled&&u.role!=='limited').map(u=>`<option value="${u.id}" ${u.id===State.user.id?'selected':''}>${esc(u.username)} (${esc(ROLE_LABELS[u.role]||u.role)})</option>`).join('')}</select></div>
       <div class="form-row"><label>Роль токена</label><select id="tk-role"><option value="operator">Оператор — смотреть состояние и запускать копирование</option><option value="admin">Администратор — всё, что может владелец</option></select></div>
       <div class="form-row"><label>Срок действия</label><select id="tk-days"><option value="30">30 дней</option><option value="90">90 дней</option><option value="365" selected>1 год</option><option value="0">Бессрочно</option></select></div>`,
       {footer:'<button class="btn" data-c>Отмена</button><button class="btn primary" data-ok>Выпустить</button>'});
@@ -776,6 +778,7 @@ function userModal(){
     <div class="form-row"><label>Пароль</label><input id="u-pass" type="password" autocomplete="new-password"></div>
     <div class="form-row"><label>Роль</label><select id="u-role">
       <option value="operator">Оператор — следит за копированием и запускает его</option>
+      <option value="limited">Ограниченный доступ — права назначаются отдельно</option>
       <option value="admin">Администратор — всё</option></select></div>
     <div class="hint small" id="u-role-help"></div>`,{footer:`<button class="btn ghost" data-c>Отмена</button><button class="btn primary" data-ok>Создать</button>`});
   const help=()=>{ const t=ROLE_HELP[m.body.querySelector('#u-role').value]||'';

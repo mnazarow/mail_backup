@@ -92,7 +92,7 @@ async function viewRecovery(c, tab='health', initialId=0) {
   page.innerHTML=`<div class="card"><div class="rc-fields">${accountField}
     ${field('Хранилище','store',`<select id="rc-store">${history.map(x=>`<option translate="no" value="${esc(x.id)}">${x.available?'':'⚠ ' }${esc(x.path)}</option>`).join('')}</select>`)}
     </div><div class="btn-row">${btn('capture','Создать версию','primary')}${history.length>1?btn('all','Во все хранилища'):''}</div>
-    <p class="small muted" id="rc-evidence"></p><div id="rc-result" role="status"></div></div>
+    <p class="small muted" id="rc-evidence"></p><div id="rc-damaged" role="alert"></div><div id="rc-result" role="status"></div></div>
     <div class="card" id="rc-options"></div><div id="rc-list"></div>`;
   if(initialId)box('account').value=String(initialId);
   const store=()=>box('store').value;
@@ -106,17 +106,25 @@ async function viewRecovery(c, tab='health', initialId=0) {
     box('options').innerHTML='<div class="spinner"></div>';
     box('list').innerHTML='';
     const item=accounts.find(a=>a.id===current()).versions[store()];
-    const trial=item.trial, offsite=item.cold;
-    const evidence=latest=>t('Последняя версия')+' · '+dates(latest)+'   /   '+t('Пробное восстановление')+' · '+dates(trial?.at)+
-      (trial?' · '+trial.verified+' / '+trial.seconds+' s · RTO '+state.rto_minutes+' min '+(trial.seconds<=state.rto_minutes*60?'✓':'⚠'):'')+
-      '   /   '+t('Внешняя копия версий')+' · '+dates(offsite?.created_at)+
-      (offsite?' · '+t('Выгружено')+' · '+dates(offsite.transferred_at):'');
-    box('evidence').textContent=evidence(item.last_capture);
-    const {items}=await query('points',{});
+    box('evidence').textContent='';
+    box('damaged').textContent='';
+    const {items,damaged=[]}=await query('points',{});
     if(seq!==version)return;
-    box('evidence').textContent=evidence(items[0]?.created_at);
-    if(!items.length){box('options').innerHTML='<div class="muted">Нет версий. Создайте первую копию.</div>';return;}
-    const opts=items.map(v=>`<option value="${esc(v.point)}">${dates(v.created_at)} · ${fmtNum(v.messages)} · ${fmtBytes(v.bytes)}</option>`).join('');
+    if(damaged.length)box('damaged').textContent='⚠ '+t('Подпись не подтверждена. Выберите исправную версию вручную.')+' '+damaged.slice(0,10).join(', ');
+    if(!items.length){
+      box('options').textContent=damaged.length?t('Нет версий с подтверждённой подписью.'):t('Нет версий. Создайте первую копию.');
+      return;
+    }
+    const showEvidence=()=>{
+      const chosen=items.find(v=>v.point===point());
+      if(!chosen){box('evidence').textContent='';return;}
+      const trial=chosen.current_source?chosen.trial:null;
+      const offsite=chosen.current_source&&item.cold?.point===chosen.point?item.cold:null;
+      box('evidence').textContent=t('Пробное восстановление')+' · '+
+        (trial?dates(trial.at)+' · '+trial.verified+' / '+trial.seconds+' s · RTO '+state.rto_minutes+' min '+(trial.seconds<=state.rto_minutes*60?'✓':'⚠'):t('Нет подтверждения для выбранной версии'))+
+        '   /   '+t('Внешняя копия версий')+' · '+(offsite?t('Выгружено')+' · '+dates(offsite.transferred_at):t('Нет подтверждения для выбранной версии'));
+    };
+    const opts=items.map(v=>`<option value="${esc(v.point)}">${dates(v.created_at)} · ${fmtNum(v.messages)} · ${fmtBytes(v.bytes)}${v.current_source?'':' · '+t('Прежний источник')}</option>`).join('');
     box('options').innerHTML=`<h3>Точка восстановления</h3>
       <div class="rc-fields">${field('На конец дня UTC','day','<input id="rc-day" type="date">')}
       ${field('Версия','point',`<select id="rc-point">${opts}</select>`)}
@@ -129,7 +137,16 @@ async function viewRecovery(c, tab='health', initialId=0) {
       ${btn('plan','Рассчитать восстановление','primary')}`;
     box('target').value=String(current());
     const resetList=()=>{request++;box('list').innerHTML='';};
-    const toggleActions=()=>['verify','trial','heal','browse','compare','plan'].forEach(k=>box(k).disabled=!point());
+    const toggleActions=()=>{
+      ['verify','trial','heal','browse','compare','plan'].forEach(k=>box(k).disabled=!point());
+      showEvidence();
+    };
+    if(damaged.length){
+      box('point').insertBefore(new Option(t('Выберите версию'),''),box('point').firstChild);
+      box('point').value='';
+      box('day').disabled=true;
+    }
+    toggleActions();
     box('day').onchange=()=>{
       const d=box('day').value;
       const v=items.find(x=>!d||x.created_at.slice(0,10)<=d);

@@ -43,9 +43,22 @@ os._exit(83)
         raise RuntimeError("Не удалось воспроизвести аварийное завершение")
 
 
+def space_check(area, rows):
+    # При 10 млн строк на схеме 1.27.2 измерено около 575 байт на строку.
+    # Оставляем запас для индексов, журнала и временных файлов SQLite.
+    required = rows * 1024 + 1024**3
+    available = shutil.disk_usage(area).free
+    return dict(rows=rows, required_bytes=required, free_bytes=available, enough=available >= required)
+
+
+def _require_space(area, remaining):
+    space = space_check(area, remaining)
+    if not space["enough"]:
+        raise RuntimeError(f"Для теста нужно ещё {space['required_bytes']} байт, доступно {space['free_bytes']}")
+
+
 def benchmark(area, rows, hours):
-    if shutil.disk_usage(area).free < rows * 2048 + 512 * 1024**2:
-        raise RuntimeError("Для теста недостаточно свободного места")
+    _require_space(area, rows)
     path = area / "synthetic.db"
     secret = SecretBox(os.urandom(32))
     db = Database(str(path), secret)
@@ -54,6 +67,8 @@ def benchmark(area, rows, hours):
         aid = db.create_account(Account(name="Load", host="example.test", username="load"))
         start = time.monotonic()
         for n in range(1, rows + 1, 2000):
+            if n > 1 and (n - 1) % 100000 == 0:
+                _require_space(area, rows - n + 1)
             part = list(batch(aid, n, min(rows + 1, n + 2000)))
             if db.add_message_index_batch(part) != len(part):
                 raise RuntimeError("Пачка записана не целиком")
@@ -80,6 +95,7 @@ def benchmark(area, rows, hours):
                 raise RuntimeError("Неверная страница писем")
             count += 1
             if count % 500 == 0:
+                _require_space(area, 0)
                 db.close_all()
                 db = Database(str(path), secret)
                 if db.count_messages(aid) != rows:
@@ -97,10 +113,12 @@ def benchmark(area, rows, hours):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rows", type=int, default=1000, help="1…10000000")
+    parser.add_argument("--rows", type=int, default=1000, help="1…100000000")
+    parser.add_argument("--check-space", action="store_true", help="только оценить диск без записи базы")
     parser.add_argument("--hours", type=float, default=0, help="циклическое чтение после записи, до 72 часов")
     args = parser.parse_args()
-    if not 1 <= args.rows <= 10_000_000 or not 0 <= args.hours <= 72:
+    if not 1 <= args.rows <= 100_000_000 or not 0 <= args.hours <= 72:
         parser.error("Проверьте --rows и --hours")
     with tempfile.TemporaryDirectory(prefix="ma-load-") as tmp:
-        print(json.dumps(benchmark(Path(tmp), args.rows, args.hours)))
+        print(json.dumps(space_check(Path(tmp), args.rows) if args.check_space
+                         else benchmark(Path(tmp), args.rows, args.hours)))

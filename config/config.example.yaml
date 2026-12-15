@@ -29,6 +29,8 @@ server:                  # задаётся ТОЛЬКО здесь; после 
 
 security:
   auth_enabled: true
+  dual_control: false        # для согласования нужны два разных администратора
+  downloads_per_minute: 0    # 0 отключает ограничение, иначе от 1 до 100000
   session_ttl_hours: 12
   session_idle_minutes: 60
   min_password_length: 8
@@ -149,6 +151,8 @@ employees:
 
 # Версии создаются только при явной настройке. См. docs/ru/25-recovery-center.md
 history:
+  s3_lock_days: 0           # 0 отключает запрос Object Lock для внешних версий
+  s3_lock_mode: GOVERNANCE  # COMPLIANCE запрещает сокращать уже установленный срок
   roots: []                 # например ["/mnt/history-a", "/mnt/history-b"] вне paths.data_dir
   cron: ""                  # например "0 3 * * *" для версий и дополнительных источников
   cold_cron: ""             # отдельная отправка версий в подготовленную replica
@@ -201,6 +205,7 @@ search:                      # поиск по письмам (docs/ru/15-search
   attachment_max_kb: 10240   # вложения крупнее не разбираются
   attachment_text_kb: 64     # текста вложений одного письма в индексе, КБ
   attachment_time_s: 10      # предел времени на разбор одного вложения, секунд
+  semantic: false            # локальный индекс и ссылки на письма, см. docs/ru/15-search.md
   ocr: false                 # распознавать сканы и картинки (нужны tesseract-ocr, tesseract-ocr-rus, poppler-utils)
   ocr_lang: "rus+eng"
   ocr_max_pages: 5           # страниц скана в PDF, не больше
@@ -210,6 +215,8 @@ replies:                     # раздел «Ответы на письма» (
   enabled: true              # вести индекс ответов (фоновое задание читает заголовки новых писем)
   sla_hours: 24              # срок ответа на входящее письмо, часов
   sla_business: false        # срок считать в рабочих часах
+  holidays: []               # нерабочие даты в формате ГГГГ-ММ-ДД
+  extra_workdays: []         # рабочие выходные в том же формате
   work_days: "1-5"           # рабочие дни: 1 — понедельник … 7 — воскресенье
   work_hours: "09:00-18:00"  # рабочее время (часовой пояс планировщика)
   internal_domains: []       # свои домены сверх доменов ящиков архива, напр. ["spb.company.ru"]
